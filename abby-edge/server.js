@@ -7,6 +7,10 @@ const {
   normalizeSaveToDriveSpec,
   createDriveAssetSink
 } = require('./drive_asset_sink.js');
+const {
+  GrokImageError,
+  createGrokImageService
+} = require('./grok_image.js');
 
 const STOP_WORDS = new Set([
   'about', 'after', 'again', 'against', 'also', 'because', 'been', 'before', 'being', 'between', 'both',
@@ -188,9 +192,12 @@ function buildConfig(env, overrides) {
     vllmModelsUrl: vllmBase + '/models',
     geminiBaseUrl: o.geminiBaseUrl || 'https://generativelanguage.googleapis.com/v1beta/models',
     grokUrl: o.grokUrl || 'https://api.x.ai/v1/chat/completions',
+    grokImageUrl: o.grokImageUrl || e.ABBY_GROK_IMAGE_URL || 'https://api.x.ai/v1/images/generations',
     qwenModel: o.qwenModel || e.ABBY_QWEN_MODEL || 'qwen4-35b-a3b',
     geminiModel: o.geminiModel || e.ABBY_GEMINI_MODEL || 'gemini-3.8-flash',
     grokModel: o.grokModel || e.ABBY_GROK_MODEL || 'grok-4.3',
+    grokImageModel: o.grokImageModel || e.ABBY_GROK_IMAGE_MODEL || 'grok-imagine-image',
+    grokImageTimeoutMs: o.grokImageTimeoutMs || Number(e.ABBY_GROK_IMAGE_TIMEOUT_MS || 60000),
     surrealRpcUrl: o.surrealRpcUrl || ('http://' + surrealBind + '/rpc'),
     surrealNs: o.surrealNs || 'abby_reef',
     surrealDb: o.surrealDb || 'reef',
@@ -418,6 +425,14 @@ function createEdgeApp(overrides) {
         cfg.driveRefreshToken
       ];
     }
+  });
+
+  const grokImageService = (overrides && overrides.grokImageService) || createGrokImageService({
+    nowFn: cfg.nowFn,
+    endpointUrl: cfg.grokImageUrl,
+    defaultModel: cfg.grokImageModel,
+    timeoutMs: cfg.grokImageTimeoutMs,
+    getApiKey: function () { return cfg.xaiKey; }
   });
 
   async function commitD028Reef(correlationId, routeName, queryText, branchList, stitchedReply, mediaPointers, explicitSubjects) {
@@ -744,30 +759,24 @@ function createEdgeApp(overrides) {
     }
   }
 
-  async function callOpenClawWithFallback(query, correlationId, explicitTopMaxTokens) {
+  async function callOpenClawDirect(query, correlationId) {
     const t0 = cfg.nowFn();
-    try {
-      const r = await fetch(cfg.gatewayUrl, {
-        method: 'POST',
-        headers: {
-          'Authorization': 'Bearer ' + cfg.gatewayToken,
-          'Content-Type': 'application/json',
-          'x-openclaw-session-key': cfg.sessionKey,
-          'X-Correlation-Id': correlationId
-        },
-        body: JSON.stringify({ model: 'openclaw', stream: false, messages: [{ role: 'user', content: query }] }),
-        signal: AbortSignal.timeout(cfg.gatewayTimeoutMs)
-      });
-      if (!r.ok) throw new Error('gateway_' + r.status);
-      const d = await r.json();
-      const reply = d && d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content;
-      if (typeof reply !== 'string' || !reply.trim()) throw new Error('gateway_no_reply');
-      return { reply: reply.trim(), leg: 'openclaw', fallbackUsed: false, durationMs: cfg.nowFn() - t0 };
-    } catch (err) {
-      const fb = await runSingleLeg('gemini', query, correlationId, explicitTopMaxTokens);
-      if (fb.ok) return { reply: fb.reply, leg: 'gemini-fallback', fallbackUsed: true, durationMs: cfg.nowFn() - t0 };
-      throw err;
-    }
+    const r = await fetch(cfg.gatewayUrl, {
+      method: 'POST',
+      headers: {
+        'Authorization': 'Bearer ' + cfg.gatewayToken,
+        'Content-Type': 'application/json',
+        'x-openclaw-session-key': cfg.sessionKey,
+        'X-Correlation-Id': correlationId
+      },
+      body: JSON.stringify({ model: 'openclaw', stream: false, messages: [{ role: 'user', content: query }] }),
+      signal: AbortSignal.timeout(cfg.gatewayTimeoutMs)
+    });
+    if (!r.ok) throw new Error('openclaw_http_' + r.status);
+    const d = await r.json();
+    const reply = d && d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content;
+    if (typeof reply !== 'string' || !reply.trim()) throw new Error('openclaw_no_reply');
+    return { reply: reply.trim(), leg: 'openclaw', fallbackUsed: false, durationMs: cfg.nowFn() - t0 };
   }
 
   function handleSseEvents(req, res, url, startedAt) {
@@ -876,8 +885,12 @@ function createEdgeApp(overrides) {
     const now = cfg.nowFn();
     sendJson(res, 200, {
       status: 'ok',
-      version: 'd058',
+      version: 'd059',
       workflows: ['cr'],
+      grokImage: {
+        configured: grokImageService.isConfigured(),
+        defaultModel: grokImageService.defaultModel
+      },
       driveAssetSink: {
         adapterMode: driveSink.adapterMode,
         configured: driveSink.isConfigured(),
@@ -926,6 +939,16 @@ function createEdgeApp(overrides) {
     });
   }
 
+  function sendGrokImageError(res, err, correlationId, startedAt) {
+    if (err instanceof GrokImageError) {
+      const payload = { ok: false, error: err.errorCode };
+      if (err.detail) payload.detail = err.detail;
+      sendJson(res, err.httpStatus, payload, correlationId, startedAt, { route: 'images_grok', error: err.errorCode });
+      return;
+    }
+    sendJson(res, 502, { ok: false, error: 'gkimage_internal_error' }, correlationId, startedAt, { route: 'images_grok', error: 'gkimage_internal_error' });
+  }
+
   const server = http.createServer(function (req, res) {
     const startedAt = cfg.nowFn();
     const url = new URL(req.url || '/', 'http://127.0.0.1');
@@ -946,9 +969,10 @@ function createEdgeApp(overrides) {
 
     const isCrWorkflow = (cleanPath === '/workflow/cr' || cleanPath === '/v1/workflows/cr');
     const isDriveAssetPost = (cleanPath === '/v1/assets/drive' || cleanPath === '/assets/drive');
+    const isGrokImagePost = (cleanPath === '/v1/images/grok' || cleanPath === '/images/grok');
     const isStandardPost = (cleanPath === '/query' || cleanPath === '/fanout');
 
-    if (req.method !== 'POST' || (!isStandardPost && !isCrWorkflow && !isDriveAssetPost)) {
+    if (req.method !== 'POST' || (!isStandardPost && !isCrWorkflow && !isDriveAssetPost && !isGrokImagePost)) {
       sendJson(res, 404, { error: 'not_found' }, '', startedAt);
       return;
     }
@@ -995,6 +1019,54 @@ function createEdgeApp(overrides) {
       const correlationId = (typeof hdrCid === 'string' && hdrCid.trim()) ? hdrCid.trim() : (parsed && parsed.correlationId);
       if (typeof correlationId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(correlationId)) {
         sendJson(res, 400, { error: 'correlationId_invalid' }, '', startedAt);
+        return;
+      }
+
+      // --- GROK IMAGE RENDERING (D-059: returns direct download URL, XAI_API_KEY stays on claw-vm) ---
+      if (isGrokImagePost) {
+        inFlight += 1;
+        try {
+          const promptText = typeof parsed.prompt === 'string' ? parsed.prompt.trim() : '';
+          const rendered = await grokImageService.generateImage({
+            correlationId: correlationId,
+            prompt: promptText,
+            aspectRatio: parsed.aspectRatio !== undefined ? parsed.aspectRatio : parsed.aspect_ratio,
+            resolution: parsed.resolution,
+            model: parsed.model
+          });
+          const urlSha = sha256Hex(rendered.url);
+          const ptr = { sha256: urlSha, driveUri: rendered.url, mimeType: rendered.mimeType, sourceRoute: 'images_grok' };
+          const branchWrap = [{
+            leg: 'grok_image:' + rendered.model,
+            ok: true,
+            status: 'ok',
+            timeoutMs: cfg.grokImageTimeoutMs,
+            durationMs: rendered.durationMs,
+            reply: rendered.url
+          }];
+          let reef = { committed: false };
+          try {
+            reef = await commitD028Reef(correlationId, 'images_grok', 'GROK IMAGE [' + rendered.model + ']: ' + promptText, branchWrap, rendered.url, [ptr], parsed.subjects);
+          } catch (re) {
+            reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
+          }
+          emitSseEvent('grok.image.rendered', {
+            correlationId: correlationId,
+            model: rendered.model,
+            aspectRatio: rendered.aspectRatio,
+            urlSha256: urlSha,
+            historyId: (reef && reef.historyId) || ''
+          });
+          sendJson(res, 200, Object.assign({ correlationId: correlationId }, rendered, { reef: reef }), correlationId, startedAt, {
+            route: 'images_grok',
+            model: rendered.model,
+            reefCommitted: Boolean(reef && reef.committed)
+          });
+        } catch (gErr) {
+          sendGrokImageError(res, gErr, correlationId, startedAt);
+        } finally {
+          inFlight = Math.max(0, inFlight - 1);
+        }
         return;
       }
 
@@ -1284,8 +1356,8 @@ function createEdgeApp(overrides) {
           return;
         }
 
-        const gw = await callOpenClawWithFallback(query, correlationId, explicitTopMaxTokens);
-        const branchWrap = [{ leg: gw.leg, ok: true, status: 'ok', timeoutMs: cfg.gatewayTimeoutMs, durationMs: gw.durationMs, reply: gw.reply }];
+        const gw = await callOpenClawDirect(query, correlationId);
+        const branchWrap = [{ leg: 'openclaw', ok: true, status: 'ok', timeoutMs: cfg.gatewayTimeoutMs, durationMs: gw.durationMs, reply: gw.reply }];
         let reef = { committed: false };
         try {
           reef = await commitD028Reef(correlationId, 'query', query, branchWrap, gw.reply, mediaPointers, parsed.subjects);
@@ -1295,12 +1367,12 @@ function createEdgeApp(overrides) {
         sendJson(res, 200, {
           correlationId: correlationId,
           reply: gw.reply,
-          fallbackUsed: gw.fallbackUsed,
+          fallbackUsed: false,
           reef: reef
-        }, correlationId, startedAt, { route: 'query', fallbackUsed: gw.fallbackUsed, reefCommitted: reef.committed });
+        }, correlationId, startedAt, { route: 'query', fallbackUsed: false, reefCommitted: reef.committed });
       } catch (e) {
-        const isTo = Boolean(e && e.name === 'TimeoutError');
-        sendJson(res, 502, { error: isTo ? 'gateway_timeout' : 'gateway_error' }, correlationId, startedAt);
+        const isTo = Boolean(e && (e.name === 'TimeoutError' || e.name === 'AbortError'));
+        sendJson(res, 502, { error: isTo ? 'openclaw_timeout' : 'openclaw_unavailable' }, correlationId, startedAt);
       } finally {
         inFlight = Math.max(0, inFlight - 1);
       }
@@ -1314,6 +1386,7 @@ function createEdgeApp(overrides) {
     cfg: cfg,
     server: server,
     driveSink: driveSink,
+    grokImageService: grokImageService,
     surrealQuery: surrealQuery,
     ensureReefIndexes: ensureReefIndexes,
     emitSseEvent: emitSseEvent,
@@ -1333,7 +1406,7 @@ if (require.main === module) {
   app.server.listen(app.cfg.port, app.cfg.host, function () {
     console.log(JSON.stringify({
       ts: new Date().toISOString(),
-      msg: 'abby-edge listening (d058)',
+      msg: 'abby-edge listening (d059)',
       host: app.cfg.host,
       port: app.cfg.port,
       workflows: ['cr'],

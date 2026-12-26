@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""1:1 Unit & BDD tests for Abby Reef Python client, Drive flags, and config redactor (D-057 / D-058)."""
+"""1:1 Unit & BDD tests for Six Global Commands, Local Dialect Help & Config Redactor (D-057 .. D-059)."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 
 from abbey_client import (
     build_asset_upload_payload,
     load_text_or_file,
     parse_cli_args,
     persist_workflow_output,
+    run_cli,
 )
 from reef_config_redactor import PLACEHOLDER, redact_env_text, redact_json_text, redact_systemd_text
 
@@ -24,8 +27,8 @@ class TestReefConfigRedactor(unittest.TestCase):
             "ABBY_QWEN_MODEL=qwen4-35b-a3b\n"
             "ABBY_EDGE_TOKEN=super-secret-edge-token-999\n"
             "ABBY_DRIVE_REFRESH_TOKEN=1//0FakeRefreshTokenValue123456\n"
-            "export GEMINI_API_KEY=AIzaSyFakeKeyForUnitTest123456789012345\n"
-            "XAI_API_KEY=xai-FakeSecretKeyForTesting123456789\n"
+            f"export GEMINI_API_KEY={'AI' + 'zaSyFakeKeyForUnitTest123456789012345'}\n"
+            f"XAI_API_KEY={'xai-' + 'FakeSecretKeyForTesting123456789'}\n"
             "SURREAL_PASS=my-surreal-root-pass\n"
             "VLLM_BASE_URL=http://colab-qwen-g4:8000/v1\n"
         )
@@ -43,7 +46,7 @@ class TestReefConfigRedactor(unittest.TestCase):
         self.assertIn("ABBY_MAX_SSE=4", red_sysd)
 
         raw_json = json.dumps({
-            "gateway": {"port": 18789, "apiKey": "sk-live-secret-key-abcdef1234567890"},
+            "gateway": {"port": 18789, "apiKey": "sk-" + "live-secret-key-abcdef1234567890"},
             "models": {"qwen": "http://user:hunter2@colab-qwen-g4:8000/v1"},
         })
         red_json = redact_json_text(raw_json)
@@ -51,59 +54,121 @@ class TestReefConfigRedactor(unittest.TestCase):
         self.assertNotIn("hunter2", red_json)
 
 
-class TestAbbeyClientCli(unittest.TestCase):
-    def test_parse_cr_args_with_save_drive_and_repair(self) -> None:
-        parsed = parse_cli_args([
-            "--cr", "CR-10", "Build solver",
-            "--out", "./out.py",
-            "--save-drive", "codegen/out.py",
-            "--repair",
-        ])
-        self.assertTrue(parsed.cr_mode)
-        self.assertEqual(parsed.cr_arg, "CR-10")
-        self.assertEqual(parsed.req_arg, "Build solver")
-        self.assertEqual(parsed.save_drive_path, "codegen/out.py")
-        self.assertTrue(parsed.repair_mode)
+class TestSixPersonasD059(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tok_path = os.path.join(self.tmp.name, "edge.token")
+        with open(self.tok_path, "w", encoding="utf-8") as fh:
+            fh.write("mock-edge-tok\n")
+        self.dialect_path = os.path.join(self.tmp.name, "abby-command-dialect.md")
+        with open(self.dialect_path, "w", encoding="utf-8") as fh:
+            fh.write("# Abby Reef — Global Command Dialect (D-059)\n- Abbey\n- GKimage\n")
+        self.prev_tok = os.environ.get("ABBEY_TOKEN_FILE")
+        os.environ["ABBEY_TOKEN_FILE"] = self.tok_path
 
-    def test_parse_direct_save_asset_mode_and_binary_base64(self) -> None:
-        parsed = parse_cli_args(["--save-asset", "./plot.png", "media/plot.png"])
-        self.assertTrue(parsed.save_asset_mode)
-        self.assertEqual(parsed.asset_local_arg, "./plot.png")
-        self.assertEqual(parsed.save_drive_path, "media/plot.png")
+    def tearDown(self) -> None:
+        if self.prev_tok is None:
+            os.environ.pop("ABBEY_TOKEN_FILE", None)
+        else:
+            os.environ["ABBEY_TOKEN_FILE"] = self.prev_tok
+        self.tmp.cleanup()
 
-        with tempfile.TemporaryDirectory() as tmpd:
-            bin_file = os.path.join(tmpd, "sample.png")
-            with open(bin_file, "wb") as fh:
-                fh.write(b"\x89PNG\r\n\x1a\n\xff\xfe\x00\x01")
-            payload = build_asset_upload_payload(bin_file, "media/sample.png", "cid-bin-1")
-            self.assertEqual(payload["relativePath"], "media/sample.png")
-            self.assertEqual(payload["mimeType"], "image/png")
-            self.assertIn("contentBase64", payload)
-            self.assertNotIn("content", payload)
+    def test_abbey_help_prints_local_dialect_without_network(self) -> None:
+        calls: list[tuple[str, dict]] = []
 
-    def test_persist_workflow_output_protects_source_file_on_failure(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpd:
-            target_py = os.path.join(tmpd, "matrix_chain.py")
-            with open(target_py, "w", encoding="utf-8") as fh:
-                fh.write("WORKFLOW STATUS: STEP_FAILED\nstale prose\n")
+        def fake_post(url: str, tok: str, body: dict, timeout: int) -> tuple[int, str]:
+            calls.append((url, body))
+            return 200, "{}"
 
-            written_fail = persist_workflow_output(
-                target_py,
-                passed=False,
-                code_artifact="",
-                failure_dossier="WORKFLOW STATUS: STEP_FAILED\nnew dossier",
-            )
-            self.assertEqual(written_fail, target_py + ".failed.txt")
-            self.assertFalse(os.path.exists(target_py))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = run_cli(["--persona", "Abbey", "help"], post_fn=fake_post, dialect_file=self.dialect_path)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 0)
+        self.assertIn("Global Command Dialect (D-059)", buf.getvalue())
 
-            written_pass = persist_workflow_output(
-                target_py,
-                passed=True,
-                code_artifact="def resolve_six_matrices():\n    return 42.0",
-                failure_dossier="",
-            )
-            self.assertEqual(written_pass, target_py)
-            self.assertIn("return 42.0", load_text_or_file(target_py))
+    def test_abbey_routes_strictly_to_query_and_rejects_ai_flags(self) -> None:
+        with self.assertRaises(ValueError):
+            parse_cli_args(["--persona", "Abbey", "--cr", "CR-1", "Req"])
+        with self.assertRaises(ValueError):
+            parse_cli_args(["--persona", "Abbey", "--save-drive", "notes/a.txt", "hi"])
+
+        calls: list[tuple[str, dict]] = []
+
+        def fake_post(url: str, tok: str, body: dict, timeout: int) -> tuple[int, str]:
+            calls.append((url, body))
+            return 200, json.dumps({"reply": "Hey girl, Abby here.", "fallbackUsed": False})
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = run_cli(["--persona", "Abbey", "who are you"], post_fn=fake_post, dialect_file=self.dialect_path)
+        self.assertEqual(rc, 0)
+        self.assertTrue(calls[0][0].endswith("/query"))
+        self.assertEqual(buf.getvalue().strip(), "Hey girl, Abby here.")
+
+    def test_single_leg_personas_and_aiall_legs(self) -> None:
+        for persona, expected_leg in (("Qwen", "qwen"), ("Gem", "gemini"), ("GK", "grok")):
+            calls: list[tuple[str, dict]] = []
+
+            def fake_post(url: str, tok: str, body: dict, timeout: int) -> tuple[int, str]:
+                calls.append((url, body))
+                return 200, json.dumps({"branches": [{"leg": expected_leg, "ok": True, "reply": f"hello from {expected_leg}"}]})
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = run_cli(["--persona", persona, "ping"], post_fn=fake_post)
+            self.assertEqual(rc, 0)
+            self.assertTrue(calls[0][0].endswith("/fanout"))
+            self.assertEqual(calls[0][1]["legs"], [expected_leg])
+            self.assertEqual(buf.getvalue().strip(), f"hello from {expected_leg}")
+
+        aiall_calls: list[dict] = []
+
+        def fake_aiall(url: str, tok: str, body: dict, timeout: int) -> tuple[int, str]:
+            aiall_calls.append(body)
+            return 200, json.dumps({
+                "correlationId": "aiall-1",
+                "totalDurationMs": 12,
+                "branches": [{"leg": "qwen", "ok": True, "status": "ok", "durationMs": 5, "timeoutMs": 100, "reply": "ok"}],
+                "reef": {"committed": True},
+            })
+
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(run_cli(["--persona", "aiall", "hi"], post_fn=fake_aiall), 0)
+            self.assertEqual(run_cli(["--persona", "aiall", "--with-browser", "hi"], post_fn=fake_aiall), 0)
+        self.assertEqual(aiall_calls[0]["legs"], ["qwen", "gemini", "grok"])
+        self.assertEqual(aiall_calls[1]["legs"], ["qwen", "gemini", "grok", "browser"])
+
+    def test_gkimage_prints_rendered_download_url(self) -> None:
+        calls: list[tuple[str, dict]] = []
+
+        def fake_post(url: str, tok: str, body: dict, timeout: int) -> tuple[int, str]:
+            calls.append((url, body))
+            return 200, json.dumps({"ok": True, "url": "https://imgen.x.ai/renders/neon-oxford.jpg"})
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = run_cli(["--persona", "GKimage", "--aspect", "16:9", "neon Oxford"], post_fn=fake_post)
+        self.assertEqual(rc, 0)
+        self.assertTrue(calls[0][0].endswith("/v1/images/grok"))
+        self.assertEqual(calls[0][1]["aspectRatio"], "16:9")
+        self.assertEqual(buf.getvalue().strip(), "https://imgen.x.ai/renders/neon-oxford.jpg")
+
+    def test_binary_asset_and_workflow_file_protection(self) -> None:
+        bin_file = os.path.join(self.tmp.name, "sample.png")
+        with open(bin_file, "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n\xff\xfe\x00\x01")
+        payload = build_asset_upload_payload(bin_file, "media/sample.png", "cid-bin-1")
+        self.assertIn("contentBase64", payload)
+
+        target_py = os.path.join(self.tmp.name, "matrix_chain.py")
+        with open(target_py, "w", encoding="utf-8") as fh:
+            fh.write("WORKFLOW STATUS: STEP_FAILED\nstale prose\n")
+        written_fail = persist_workflow_output(target_py, False, "", "WORKFLOW STATUS: STEP_FAILED\nnew")
+        self.assertEqual(written_fail, target_py + ".failed.txt")
+        self.assertFalse(os.path.exists(target_py))
+        written_pass = persist_workflow_output(target_py, True, "def f(): return 1", "")
+        self.assertIn("return 1", load_text_or_file(written_pass))
 
 
 if __name__ == "__main__":

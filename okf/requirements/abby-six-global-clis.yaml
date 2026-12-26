@@ -1,0 +1,76 @@
+okf_version: "0.1"
+type: "requirement"
+id: "abby-six-global-clis"
+project: "abby-reef"
+status: "verified"
+updated_at: "2026-12-26T18:46:00Z"
+
+feature:
+  name: "Six Global Shell Commands and Ongoing Local Command-Dialect Help File"
+  description: >
+    Delete legacy abbey/abby commands, expose six dedicated global commands
+    (Abbey, aiall, Qwen, Gem, GK, GKimage), ensure Abbey talks strictly to
+    OpenClaw Abby with zero raw-AI fallback, and serve a living local Markdown
+    dialect help file (docs/abby-command-dialect.md).
+
+context:
+  application_state: "edge-communication"
+  role: "principal architect (SK) from any ThinkPad terminal directory"
+
+scenarios:
+  - number: 1
+    id: "abbey-routes-strictly-to-openclaw-abby-with-no-raw-ai-fallback"
+    name: "Abbey talks exclusively to OpenClaw Abby and legacy abbey/abby are deleted"
+    status: "verified"
+    given:
+      - "D-059 CLI wrappers are installed in /usr/local/bin and abby-edge is online"
+    when:
+      - "SK runs Abbey with a message"
+    then:
+      - "Abbey posts strictly to OpenClaw Abby (no multi-AI --cr pipeline and no silent Gemini fallback if OpenClaw is down)"
+      - "Legacy /usr/local/bin/abbey, /usr/local/bin/abbey.sh, /usr/local/bin/abby, and cli/abbey do not exist"
+
+  - number: 2
+    id: "abbey-returns-local-command-dialect-help-file"
+    name: "Abbey help or dialect prints the local Markdown command-dialect file"
+    status: "verified"
+    given:
+      - "docs/abby-command-dialect.md exists locally"
+    when:
+      - "SK runs Abbey help, Abbey --help, or Abbey dialect"
+    then:
+      - "Abbey prints docs/abby-command-dialect.md locally with exit code 0"
+
+  - number: 3
+    id: "aiall-qwen-gem-gk-target-expected-legs"
+    name: "aiall fans out while Qwen, Gem, and GK call only their single engine"
+    status: "verified"
+    given:
+      - "abby-edge /fanout is online"
+    when:
+      - "SK runs aiall, Qwen, Gem, or GK with a prompt"
+    then:
+      - "aiall dispatches multi-engine fan-out, Qwen dispatches ['qwen'], Gem dispatches ['gemini'], and GK dispatches ['grok']"
+
+  - number: 4
+    id: "gkimage-returns-rendered-image-download-link"
+    name: "GKimage renders an image on claw-vm and prints the download URL"
+    status: "verified"
+    given:
+      - "claw-vm holds XAI_API_KEY and POST /v1/images/grok is online"
+    when:
+      - "SK runs GKimage with a prompt"
+    then:
+      - "abby-edge calls xAI images/generations, logs D-028 provenance, and GKimage prints the download URL"
+
+  - number: 5
+    id: "invalid-inputs-and-openclaw-offline-fail-cleanly"
+    name: "Bad GKimage prompts or OpenClaw downtime fail plainly without silent AI substitution or key leaks"
+    type: "negative"
+    status: "verified"
+    given:
+      - "abby-edge is online"
+    when:
+      - "GKimage receives an invalid prompt, or OpenClaw is offline during an Abbey call"
+    then:
+      - "abby-edge returns a clear error status without falling back to raw Gemini or exposing XAI_API_KEY"

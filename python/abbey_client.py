@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Abby Reef ThinkPad Python CLI & Library Client (D-055 .. D-058).
+"""Abby Reef ThinkPad Python CLI Router for the Six Global Commands (D-059).
 
-Supports:
-  - 4-leg parallel fan-out (/abby-edge/fanout) with optional --save-drive
-  - 3-stage gated CR coding workflow (/abby-edge/workflow/cr) with --save-drive
-  - Direct jailed Google Drive asset save (/abby-edge/v1/assets/drive) via --save-asset
+Personas (--persona <name>):
+  - Abbey   : Direct OpenClaw Abby chat ONLY (/abby-edge/query) + local dialect help file.
+  - aiall   : Multi-engine fan-out (/abby-edge/fanout), 3-stage CR gate (--cr), & Drive upload (--save-asset).
+  - Qwen    : Single-leg self-hosted Colab G4 Qwen (/abby-edge/fanout, legs=["qwen"]).
+  - Gem     : Single-leg Gemini (/abby-edge/fanout, legs=["gemini"]).
+  - GK      : Single-leg Grok chat (/abby-edge/fanout, legs=["grok"]).
+  - GKimage : Grok image render (/abby-edge/v1/images/grok) returning a direct download URL.
 """
 from __future__ import annotations
 
@@ -17,14 +20,25 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 DEFAULT_BASE_URL = "https://claw.codebabe.dev/abby-edge"
 DEFAULT_TOKEN_FILE = os.path.expanduser("~/.config/abby-reef/edge.token")
+VALID_PERSONAS = ("Abbey", "aiall", "Qwen", "Gem", "GK", "GKimage")
+SINGLE_LEG_MAP = {"Qwen": "qwen", "Gem": "gemini", "GK": "grok"}
+DIALECT_TRIGGERS = {"help", "--help", "-h", "dialect", "--dialect", "commands"}
+
+
+def default_dialect_path() -> str:
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.normpath(os.path.join(here, "..", "docs", "abby-command-dialect.md"))
 
 
 @dataclasses.dataclass(frozen=True)
 class ParsedCliArgs:
+    persona: str = "aiall"
+    help_dialect: bool = False
+    refresh_token: Optional[str] = None
     cr_mode: bool = False
     cr_arg: Optional[str] = None
     req_arg: Optional[str] = None
@@ -34,11 +48,22 @@ class ParsedCliArgs:
     save_drive_leg: Optional[str] = None
     out_path: Optional[str] = None
     repair_mode: bool = False
-    no_browser: bool = False
+    with_browser: bool = False
     as_json: bool = False
     max_tokens: Optional[int] = None
     qwen_max_tokens: Optional[int] = None
+    aspect_ratio: Optional[str] = None
+    resolution: Optional[str] = None
+    image_model: Optional[str] = None
     query: str = ""
+
+
+def normalize_persona(raw_name: str) -> str:
+    cleaned = str(raw_name or "").strip()
+    for p in VALID_PERSONAS:
+        if cleaned == p or cleaned.lower() == p.lower():
+            return p
+    raise ValueError(f"Unknown persona '{raw_name}'. Expected one of: {', '.join(VALID_PERSONAS)}")
 
 
 def load_text_or_file(val: Optional[str]) -> str:
@@ -58,7 +83,10 @@ def load_text_or_file(val: Optional[str]) -> str:
     return s
 
 
-def parse_cli_args(raw_args: list[str]) -> ParsedCliArgs:
+def parse_cli_args(raw_args: list[str], default_persona: str = "aiall") -> ParsedCliArgs:
+    persona = normalize_persona(default_persona)
+    help_dialect = False
+    refresh_token: Optional[str] = None
     cr_mode = False
     cr_arg: Optional[str] = None
     req_arg: Optional[str] = None
@@ -68,16 +96,33 @@ def parse_cli_args(raw_args: list[str]) -> ParsedCliArgs:
     save_drive_leg: Optional[str] = None
     out_path: Optional[str] = None
     repair_mode = False
-    no_browser = False
+    with_browser = False
     as_json = False
     max_tokens: Optional[int] = None
     qwen_max_tokens: Optional[int] = None
+    aspect_ratio: Optional[str] = None
+    resolution: Optional[str] = None
+    image_model: Optional[str] = None
     words: list[str] = []
 
     i = 0
     while i < len(raw_args):
         a = raw_args[i]
-        if a == "--cr":
+        if a == "--persona":
+            if i + 1 >= len(raw_args):
+                raise ValueError("--persona requires a command name")
+            persona = normalize_persona(raw_args[i + 1])
+            i += 1
+        elif a.startswith("--persona="):
+            persona = normalize_persona(a.split("=", 1)[1])
+        elif a in ("--help", "-h", "--dialect"):
+            help_dialect = True
+        elif a == "--refresh-token":
+            if i + 1 >= len(raw_args):
+                raise ValueError("--refresh-token requires a token value")
+            refresh_token = raw_args[i + 1].strip()
+            i += 1
+        elif a == "--cr":
             cr_mode = True
             if i + 1 < len(raw_args) and not raw_args[i + 1].startswith("--"):
                 cr_arg = raw_args[i + 1]
@@ -122,8 +167,10 @@ def parse_cli_args(raw_args: list[str]) -> ParsedCliArgs:
             out_path = os.path.expanduser(a.split("=", 1)[1])
         elif a == "--repair":
             repair_mode = True
+        elif a == "--with-browser":
+            with_browser = True
         elif a == "--no-browser":
-            no_browser = True
+            with_browser = False
         elif a == "--json":
             as_json = True
         elif a == "--qwen-max-tokens":
@@ -140,17 +187,53 @@ def parse_cli_args(raw_args: list[str]) -> ParsedCliArgs:
             i += 1
         elif a.startswith("--max-tokens="):
             max_tokens = int(a.split("=", 1)[1])
+        elif a in ("--aspect", "--aspect-ratio"):
+            if i + 1 >= len(raw_args):
+                raise ValueError("--aspect requires a ratio such as 16:9, 9:16, or 1:1")
+            aspect_ratio = raw_args[i + 1].strip()
+            i += 1
+        elif a.startswith("--aspect=") or a.startswith("--aspect-ratio="):
+            aspect_ratio = a.split("=", 1)[1].strip()
+        elif a == "--resolution":
+            if i + 1 >= len(raw_args):
+                raise ValueError("--resolution requires 1k or 2k")
+            resolution = raw_args[i + 1].strip()
+            i += 1
+        elif a.startswith("--resolution="):
+            resolution = a.split("=", 1)[1].strip()
+        elif a == "--model":
+            if i + 1 >= len(raw_args):
+                raise ValueError("--model requires a model slug")
+            image_model = raw_args[i + 1].strip()
+            i += 1
+        elif a.startswith("--model="):
+            image_model = a.split("=", 1)[1].strip()
         else:
             words.append(a)
         i += 1
 
     if cr_mode:
+        if persona != "aiall":
+            raise ValueError("--cr belongs to aiall (Abbey talks strictly to Abby on OpenClaw)")
         if cr_arg is None and words:
             cr_arg = words.pop(0)
         if req_arg is None and words:
             req_arg = " ".join(words).strip()
 
+    if save_asset_mode and persona != "aiall":
+        raise ValueError("--save-asset belongs to aiall (Abbey talks strictly to Abby on OpenClaw)")
+
+    if persona == "Abbey" and (save_drive_path or with_browser or aspect_ratio or resolution or image_model):
+        raise ValueError("Abbey talks strictly to Abby on OpenClaw — use aiall, Qwen, Gem, GK, or GKimage for AI flags")
+
+    query = " ".join(words).strip()
+    if persona == "Abbey" and query.lower() in DIALECT_TRIGGERS:
+        help_dialect = True
+
     return ParsedCliArgs(
+        persona=persona,
+        help_dialect=help_dialect,
+        refresh_token=refresh_token,
         cr_mode=cr_mode,
         cr_arg=cr_arg,
         req_arg=req_arg,
@@ -160,11 +243,14 @@ def parse_cli_args(raw_args: list[str]) -> ParsedCliArgs:
         save_drive_leg=save_drive_leg,
         out_path=out_path,
         repair_mode=repair_mode,
-        no_browser=no_browser,
+        with_browser=with_browser,
         as_json=as_json,
         max_tokens=max_tokens,
         qwen_max_tokens=qwen_max_tokens,
-        query=" ".join(words).strip(),
+        aspect_ratio=aspect_ratio,
+        resolution=resolution,
+        image_model=image_model,
+        query=query,
     )
 
 
@@ -195,7 +281,7 @@ def build_asset_upload_payload(local_or_text: str, drive_rel_path: str, correlat
     payload: dict[str, Any] = {
         "correlationId": correlation_id,
         "relativePath": drive_rel_path,
-        "sourceRoute": "abbey_cli_direct",
+        "sourceRoute": "aiall_cli_direct",
     }
     if guessed_mime:
         payload["mimeType"] = guessed_mime
@@ -220,7 +306,7 @@ def post_edge_json(url: str, token: str, payload: dict[str, Any], timeout_sec: i
         headers={
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
-            "User-Agent": "abbey-python-client/1.6-d058",
+            "User-Agent": "abbyreef-cli/1.7-d059",
         },
     )
     try:
@@ -244,8 +330,40 @@ def _print_drive_asset_summary(drive_asset: Optional[dict[str, Any]]) -> None:
         print(f"\nDrive Asset Save Failed: {drive_asset.get('error')} (rule={drive_asset.get('rule')})")
 
 
-def run_cli(argv: list[str]) -> int:
+def print_dialect_help(dialect_file: Optional[str] = None) -> int:
+    target = dialect_file or os.environ.get("ABBY_DIALECT_FILE") or default_dialect_path()
+    if not os.path.isfile(target):
+        print(f"Error: command dialect file missing at {target}", file=sys.stderr)
+        return 1
+    with open(target, "r", encoding="utf-8") as fh:
+        print(fh.read().rstrip())
+    return 0
+
+
+def run_cli(
+    argv: list[str],
+    default_persona: str = "aiall",
+    post_fn: Callable[[str, str, dict[str, Any], int], tuple[int, str]] = post_edge_json,
+    dialect_file: Optional[str] = None,
+) -> int:
+    try:
+        args = parse_cli_args(argv, default_persona=default_persona)
+    except ValueError as err:
+        print(f"Error: {err}", file=sys.stderr)
+        return 1
+
+    if args.help_dialect:
+        return print_dialect_help(dialect_file)
+
     token_file = os.environ.get("ABBEY_TOKEN_FILE", DEFAULT_TOKEN_FILE)
+    if args.refresh_token:
+        os.makedirs(os.path.dirname(token_file), mode=0o700, exist_ok=True)
+        with open(token_file, "w", encoding="utf-8") as tf:
+            tf.write(args.refresh_token + "\n")
+        os.chmod(token_file, 0o600)
+        print(f"Updated edge token at {token_file} (0600).")
+        return 0
+
     base_url = os.environ.get("ABBEY_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
     if not os.path.isfile(token_file):
         print(f"Error: token file missing at {token_file}", file=sys.stderr)
@@ -253,16 +371,67 @@ def run_cli(argv: list[str]) -> int:
     with open(token_file, "r", encoding="utf-8") as tf:
         token = tf.read().strip()
 
-    try:
-        args = parse_cli_args(argv)
-    except ValueError as err:
-        print(f"Error: {err}", file=sys.stderr)
-        return 1
+    # 1. Abbey — Strictly OpenClaw Abby (/query), zero AI fan-out or fallback
+    if args.persona == "Abbey":
+        if not args.query:
+            print('Usage: Abbey "<message>"  (or: Abbey help)', file=sys.stderr)
+            return 1
+        q_body = {
+            "correlationId": f"abbey-chat-{int(time.time())}",
+            "query": args.query,
+        }
+        status, raw_body = post_fn(f"{base_url}/query", token, q_body, 65)
+        try:
+            data = json.loads(raw_body)
+        except json.JSONDecodeError:
+            print(f"HTTP {status}: {raw_body}", file=sys.stderr)
+            return 1
+        if args.as_json:
+            print(json.dumps(data, indent=2))
+            return 0 if status == 200 else 1
+        if status != 200:
+            print(f"Abby error (HTTP {status}): {data.get('error', raw_body)}", file=sys.stderr)
+            return 1
+        print(data.get("reply", ""))
+        return 0
 
+    # 2. GKimage — Grok Image Renderer (/v1/images/grok) returning direct download URL
+    if args.persona == "GKimage":
+        if not args.query:
+            print('Usage: GKimage [--aspect 16:9|9:16|1:1] [--resolution 1k|2k] "<image prompt>"', file=sys.stderr)
+            return 1
+        img_body: dict[str, Any] = {
+            "correlationId": f"gkimage-{int(time.time())}",
+            "prompt": args.query,
+        }
+        if args.aspect_ratio:
+            img_body["aspectRatio"] = args.aspect_ratio
+        if args.resolution:
+            img_body["resolution"] = args.resolution
+        if args.image_model:
+            img_body["model"] = args.image_model
+
+        status, raw_body = post_fn(f"{base_url}/v1/images/grok", token, img_body, 75)
+        try:
+            data = json.loads(raw_body)
+        except json.JSONDecodeError:
+            print(f"HTTP {status}: {raw_body}", file=sys.stderr)
+            return 1
+        if args.as_json:
+            print(json.dumps(data, indent=2))
+            return 0 if status == 200 and data.get("ok") else 1
+        if status != 200 or not data.get("ok"):
+            detail = f" ({data.get('detail')})" if data.get("detail") else ""
+            print(f"GKimage error (HTTP {status}): {data.get('error', 'failed')}{detail}", file=sys.stderr)
+            return 1
+        print(data.get("url", ""))
+        return 0
+
+    # 3. aiall --save-asset
     if args.save_asset_mode:
-        cid = f"abbey-asset-{int(time.time())}"
+        cid = f"aiall-asset-{int(time.time())}"
         payload = build_asset_upload_payload(args.asset_local_arg or "", args.save_drive_path or "", cid)
-        status, raw_body = post_edge_json(f"{base_url}/v1/assets/drive", token, payload, timeout_sec=90)
+        status, raw_body = post_fn(f"{base_url}/v1/assets/drive", token, payload, 90)
         try:
             data = json.loads(raw_body)
         except json.JSONDecodeError:
@@ -275,6 +444,7 @@ def run_cli(argv: list[str]) -> int:
         print(f"  Reef committed: {data.get('reef', {}).get('committed')}")
         return 0
 
+    # 4. aiall --cr (3-stage Gemini -> Qwen -> Gemini CR pipeline)
     if args.cr_mode:
         try:
             cr_text = load_text_or_file(args.cr_arg)
@@ -284,13 +454,13 @@ def run_cli(argv: list[str]) -> int:
             return 1
         if not cr_text or not req_text:
             print(
-                'Usage: abbey --cr "<cr-or-file>" "<req-or-file>" [--out FILE] [--save-drive REL_PATH] [--repair] [--json]',
+                'Usage: aiall --cr "<cr-or-file>" "<req-or-file>" [--out FILE] [--save-drive REL_PATH] [--repair] [--json]',
                 file=sys.stderr,
             )
             return 1
 
         wf_body: dict[str, Any] = {
-            "correlationId": f"abbey-cr-{int(time.time())}",
+            "correlationId": f"aiall-cr-{int(time.time())}",
             "cr": cr_text,
             "requirement": req_text,
             "repair": args.repair_mode,
@@ -301,15 +471,12 @@ def run_cli(argv: list[str]) -> int:
         if explicit_cap is not None:
             wf_body["qwenMaxTokens"] = explicit_cap
 
-        status, raw_body = post_edge_json(
+        status, raw_body = post_fn(
             f"{base_url}/workflow/cr",
             token,
             wf_body,
-            timeout_sec=390 if args.repair_mode else 260,
+            390 if args.repair_mode else 260,
         )
-        if status == 401:
-            print("HTTP 401 Unauthorized — refresh cached token with: abbey --refresh-token ...", file=sys.stderr)
-            return 1
         try:
             data = json.loads(raw_body)
         except json.JSONDecodeError:
@@ -367,34 +534,34 @@ def run_cli(argv: list[str]) -> int:
             print(f"\nSaved STEP_FAILED dossier to: {written} (left {args.out_path} protected)")
         return 2
 
+    # 5. Single-leg (Qwen, Gem, GK) or multi-leg (aiall) /fanout
     if not args.query:
-        print(
-            "Usage:\n"
-            "  abbey [--no-browser] [--save-drive REL_PATH] [--save-leg LEG] <question>\n"
-            "  abbey --cr <cr> <req> [--out FILE] [--save-drive REL_PATH] [--repair]\n"
-            "  abbey --save-asset <local-file-or-text> <drive-rel-path>",
-            file=sys.stderr,
-        )
+        print(f'Usage: {args.persona} "<prompt>"  (run "Abbey help" for full command dialect)', file=sys.stderr)
         return 1
 
-    legs = ["qwen", "gemini", "grok"] if args.no_browser else ["qwen", "gemini", "grok", "browser"]
+    single_leg = SINGLE_LEG_MAP.get(args.persona)
+    if single_leg:
+        legs = [single_leg]
+    else:
+        legs = ["qwen", "gemini", "grok", "browser"] if args.with_browser else ["qwen", "gemini", "grok"]
+
     fan_body: dict[str, Any] = {
-        "correlationId": f"abbey-{int(time.time())}",
+        "correlationId": f"{args.persona.lower()}-{int(time.time())}",
         "query": args.query,
         "legs": legs,
     }
-    if args.max_tokens is not None:
+    if single_leg == "qwen" and args.qwen_max_tokens is not None:
+        fan_body["branches"] = {"qwen": {"prompt": args.query, "maxTokens": args.qwen_max_tokens}}
+    elif args.max_tokens is not None:
         fan_body["maxTokens"] = args.max_tokens
+
     if args.save_drive_path:
         fan_body["saveToDrive"] = {
             "relativePath": args.save_drive_path,
-            "leg": args.save_drive_leg or "",
+            "leg": single_leg or (args.save_drive_leg or ""),
         }
 
-    status, raw_body = post_edge_json(f"{base_url}/fanout", token, fan_body, timeout_sec=95)
-    if status == 401:
-        print("HTTP 401 Unauthorized — refresh cached token with: abbey --refresh-token ...", file=sys.stderr)
-        return 1
+    status, raw_body = post_fn(f"{base_url}/fanout", token, fan_body, 95)
     try:
         data = json.loads(raw_body)
     except json.JSONDecodeError:
@@ -404,6 +571,15 @@ def run_cli(argv: list[str]) -> int:
     if args.as_json or "branches" not in data:
         print(json.dumps(data, indent=2))
         return 0 if status == 200 else 1
+
+    if single_leg:
+        branch = (data.get("branches") or [{}])[0]
+        if not branch.get("ok"):
+            print(f"{args.persona} error: {branch.get('error', 'branch_failed')}", file=sys.stderr)
+            return 1
+        print(branch.get("reply", ""))
+        _print_drive_asset_summary(data.get("driveAsset"))
+        return 0
 
     reef = data.get("reef", {})
     mt = data.get("maxTokens", "default")
@@ -421,4 +597,6 @@ def run_cli(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_cli(sys.argv[1:]))
+    invoked = os.path.basename(sys.argv[0])
+    inferred = invoked if invoked in VALID_PERSONAS else "aiall"
+    raise SystemExit(run_cli(sys.argv[1:], default_persona=inferred))
