@@ -1,0 +1,91 @@
+okf_version: "0.1"
+type: "requirement"
+id: "abby-drive-asset-sink"
+project: "abby-reef"
+status: "approved"
+updated_at: "2026-12-26T16:20:00Z"
+
+feature:
+  name: "Hardened Jailed Google Drive Asset Sink (drive.file REST-Only)"
+  description: >
+    Provide a single audited asset-persistence boundary on claw-vm restricted
+    solely to OAuth2 drive.file REST calls inside a pinned rootFolderId
+    (Abby Reef — Assets), with decoded-byte and base64 secret scanning,
+    (relativePath, sha256) idempotency, compensating delete on D-028 8812
+    History commit failure, OpenClaw direct-save endpoint, and Stage-3-gated
+    CR workflow uploads.
+
+context:
+  application_state: "edge-communication"
+  role: "principal architect (SK) via OpenClaw chat, ThinkPad abbey CLI, or Android client"
+
+scenarios:
+  - number: 1
+    id: "direct-asset-save-uploads-via-pinned-root-and-commits-d028"
+    name: "OpenClaw or CLI saves clean asset under pinned rootFolderId and commits D-028 pointer"
+    status: "verified"
+    given:
+      - "abby-edge has a configured OAuth2 drive.file adapter with pinned rootFolderId and SurrealDB /rpc online"
+    when:
+      - "Caller posts correlationId, relativePath = codegen/matrix_chain.py, and clean code to POST /v1/assets/drive"
+    then:
+      - "drive_asset_sink resolves subfolder codegen under pinned rootFolderId with concurrency locking and uploads matrix_chain.py"
+      - "abby-edge records gdrive://file/<fileId>?path=... and assetKeys in sequence=1 history (8812) before sequence=2 cache (8811) and emits drive.asset.saved"
+
+  - number: 2
+    id: "duplicate-path-and-sha256-deduplicates-without-reupload"
+    name: "Retrying identical relativePath and sha256 returns existing fileId without duplicate Drive upload"
+    status: "verified"
+    given:
+      - "codegen/matrix_chain.py with sha256 H was already committed to SurrealDB 8812 history"
+    when:
+      - "A retry submits the identical relativePath and bytes"
+    then:
+      - "drive_asset_sink returns deduplicated=true and the existing gdrive://file/<fileId> URI with zero new Drive multipart uploads"
+
+  - number: 3
+    id: "cr-workflow-uploads-only-after-stage-3-pass"
+    name: "CR workflow with saveToDrive uploads verified code on PASSED and skips Drive on STEP_FAILED"
+    status: "verified"
+    given:
+      - "SK submits POST /workflow/cr with saveToDrive.relativePath = codegen/solver.py"
+    when:
+      - "Stage 3 returns PASS (or rejects with FAIL)"
+    then:
+      - "Drive upload runs strictly when workflowStatus=PASSED and is skipped completely when workflowStatus=STEP_FAILED"
+
+  - number: 4
+    id: "path-traversal-credential-filenames-and-archives-blocked"
+    name: "Path traversal, secret filenames, and opaque archive containers fail at HTTP 400"
+    type: "negative"
+    status: "verified"
+    given:
+      - "Caller requests relativePath with ../, leading /, .env/.key/.token, or .zip/.tar.gz/.7z"
+    when:
+      - "drive_asset_sink validates relativePath"
+    then:
+      - "abby-edge rejects with HTTP 400 drive_path_invalid or drive_archive_blocked before LLM or Drive calls"
+
+  - number: 5
+    id: "decoded-bytes-base64-and-runtime-env-secrets-fail-closed-without-echo"
+    name: "Raw or base64-encoded secrets and live env tokens fail with HTTP 422 without echoing secret text"
+    type: "negative"
+    status: "verified"
+    given:
+      - "Payload bytes or embedded base64 contain an API key, OAuth token, JWT, PEM key, or live runtime secret"
+    when:
+      - "drive_asset_sink scans outbound content"
+    then:
+      - "Upload aborts with HTTP 422 error=drive_secret_detected and rule=<label> while omitting the matched secret value"
+
+  - number: 6
+    id: "history-8812-failure-triggers-compensating-drive-delete"
+    name: "Failure to commit sequence=1 8812 History rolls back the newly uploaded Drive object"
+    type: "negative"
+    status: "verified"
+    given:
+      - "A fresh file uploaded to Drive receives fileId F, and SurrealDB /rpc fails on sequence=1 history"
+    when:
+      - "abby-edge catches the unindexed 8812 write failure"
+    then:
+      - "abby-edge invokes deleteFile(F) on the Drive adapter so no unindexed orphan remains and returns HTTP 502"

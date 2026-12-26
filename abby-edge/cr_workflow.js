@@ -270,7 +270,7 @@ function buildFailureDossier(state) {
  *   Stage 1 (Gemini Pre-Pass, 8192 maxOutputTokens)
  *   -> Stage 2 (Unleashed Local Qwen Coding, max_tokens omitted unless explicitly overridden, temp=0.6, top_p=0.95)
  *   -> Stage 3 (Gemini Gate Review, 8192 maxOutputTokens)
- *   [Optional opt-in: 1 repair pass if input.repair === true and Stage 3 rejects]
+ *   -> Optional Post-Gate Drive Sink (D-058: runs strictly when Stage 3 === PASSED)
  */
 async function executeCrWorkflow(input, deps) {
   const nowFn = deps.nowFn || Date.now;
@@ -280,6 +280,7 @@ async function executeCrWorkflow(input, deps) {
   const rawRequirement = input.rawRequirement;
   const qwenMaxTokens = input.qwenMaxTokens !== undefined ? input.qwenMaxTokens : null;
   const allowRepair = Boolean(input.repair);
+  const saveToDriveSpec = input.saveToDrive || null;
   const geminiReviewMaxTokens = deps.geminiReviewMaxTokens || 8192;
   const stage1TimeoutMs = deps.stage1TimeoutMs || 60000;
   const stage2TimeoutMs = deps.stage2TimeoutMs || 180000;
@@ -290,6 +291,7 @@ async function executeCrWorkflow(input, deps) {
   let codeArtifact = '';
   let gateReview = null;
   let repairUsed = false;
+  let driveAsset = null;
 
   function notifyStage(stageName, status, extra) {
     if (typeof deps.emitSseEvent === 'function') {
@@ -303,15 +305,78 @@ async function executeCrWorkflow(input, deps) {
   }
 
   async function finalizeAndCommit(ok, failedStage, failureReason) {
-    const workflowStatus = ok ? 'PASSED' : 'STEP_FAILED';
-    const augmentedFailureReport = ok ? '' : buildFailureDossier({
-      failedStage: failedStage,
-      failureReason: failureReason,
+    let finalOk = ok;
+    let finalFailedStage = failedStage;
+    let finalFailureReason = failureReason;
+    const mediaPointers = Array.isArray(input.mediaPointers) ? input.mediaPointers.slice() : [];
+    let uploadedForRollback = null;
+
+    // D-058 Gate Rule: Drive upload executes STRICTLY when Stage 3 passed!
+    if (finalOk && saveToDriveSpec && deps.driveSink) {
+      notifyStage('drive_asset_sink', 'running');
+      const td = nowFn();
+      try {
+        const saved = await deps.driveSink.saveAsset({
+          correlationId: correlationId,
+          relativePath: saveToDriveSpec.relativePath,
+          mimeType: saveToDriveSpec.mimeType,
+          content: codeArtifact,
+          sourceRoute: 'workflow_cr_verified'
+        });
+        uploadedForRollback = saved;
+        driveAsset = saved;
+        mediaPointers.push({
+          sha256: saved.sha256,
+          driveUri: saved.driveUri,
+          fileId: saved.fileId,
+          relativePath: saved.relativePath,
+          mimeType: saved.mimeType,
+          sourceRoute: 'workflow_cr_verified'
+        });
+        stages.push({
+          stage: 'drive_asset_sink',
+          engine: 'drive_file_rest',
+          ok: true,
+          status: saved.deduplicated ? 'deduplicated' : 'ok',
+          durationMs: nowFn() - td,
+          timeoutMs: 30000,
+          error: '',
+          preview: saved.driveUri
+        });
+      } catch (dErr) {
+        const dReason = dErr && dErr.errorCode
+          ? (dErr.rule ? (dErr.errorCode + ':' + dErr.rule) : dErr.errorCode)
+          : String((dErr && dErr.message) || 'drive_upload_failed');
+        finalOk = false;
+        finalFailedStage = 'drive_asset_sink';
+        finalFailureReason = dReason;
+        driveAsset = {
+          ok: false,
+          error: (dErr && dErr.errorCode) || 'drive_upload_failed',
+          rule: (dErr && dErr.rule) || null
+        };
+        stages.push({
+          stage: 'drive_asset_sink',
+          engine: 'drive_file_rest',
+          ok: false,
+          status: 'error',
+          durationMs: nowFn() - td,
+          timeoutMs: 30000,
+          error: dReason,
+          preview: ''
+        });
+      }
+    }
+
+    const workflowStatus = finalOk ? 'PASSED' : 'STEP_FAILED';
+    const augmentedFailureReport = finalOk ? '' : buildFailureDossier({
+      failedStage: finalFailedStage,
+      failureReason: finalFailureReason,
       prepass: prepass,
       gateReview: gateReview,
       codeArtifact: codeArtifact
     });
-    const stitchedSummary = ok
+    const stitchedSummary = finalOk
       ? ('[WORKFLOW:PASSED] ' + (gateReview ? gateReview.summary : '') + '\n' + codeArtifact)
       : augmentedFailureReport;
 
@@ -337,25 +402,60 @@ async function executeCrWorkflow(input, deps) {
           reefQueryText,
           branchRecords,
           stitchedSummary,
-          input.mediaPointers || [],
+          mediaPointers,
           input.subjects
         );
+        if (uploadedForRollback && reef.committed && typeof deps.emitSseEvent === 'function') {
+          deps.emitSseEvent('drive.asset.saved', {
+            correlationId: correlationId,
+            sourceRoute: 'workflow_cr_verified',
+            relativePath: uploadedForRollback.relativePath,
+            fileId: uploadedForRollback.fileId,
+            sha256: uploadedForRollback.sha256,
+            driveUri: uploadedForRollback.driveUri,
+            deduplicated: uploadedForRollback.deduplicated,
+            historyId: reef.historyId || ''
+          });
+        }
       } catch (re) {
-        reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
+        let orphanCleaned = false;
+        if (uploadedForRollback && !re.historyCommitted && deps.driveSink) {
+          orphanCleaned = await deps.driveSink.rollbackUnindexedAsset(uploadedForRollback);
+          finalOk = false;
+          finalFailedStage = 'reef_history_commit';
+          finalFailureReason = 'reef_history_commit_failed_drive_rolled_back';
+          driveAsset = { ok: false, error: 'reef_history_commit_failed_drive_rolled_back', orphanCleaned: orphanCleaned };
+        }
+        reef = {
+          committed: false,
+          historyCommitted: Boolean(re && re.historyCommitted),
+          orphanCleaned: orphanCleaned,
+          error: String((re && re.message) || 'reef_commit_failed')
+        };
       }
     }
 
-    notifyStage('completed', workflowStatus, {
-      failedStage: failedStage || null,
+    const finalWorkflowStatus = finalOk ? 'PASSED' : 'STEP_FAILED';
+    const finalReport = finalOk ? null : (augmentedFailureReport || buildFailureDossier({
+      failedStage: finalFailedStage,
+      failureReason: finalFailureReason,
+      prepass: prepass,
+      gateReview: gateReview,
+      codeArtifact: codeArtifact
+    }));
+
+    notifyStage('completed', finalWorkflowStatus, {
+      failedStage: finalFailedStage || null,
       repairUsed: repairUsed,
+      driveSaved: Boolean(driveAsset && driveAsset.ok),
       reefCommitted: Boolean(reef && reef.committed)
     });
 
     return {
-      ok: ok,
-      workflowStatus: workflowStatus,
-      failedStage: failedStage || null,
-      failureReason: failureReason || null,
+      ok: finalOk,
+      workflowStatus: finalWorkflowStatus,
+      failedStage: finalFailedStage || null,
+      failureReason: finalFailureReason || null,
       repairUsed: repairUsed,
       correlationId: correlationId,
       totalDurationMs: nowFn() - startedAt,
@@ -370,8 +470,9 @@ async function executeCrWorkflow(input, deps) {
       implementationTraps: prepass ? prepass.implementationTraps : [],
       codeArtifact: codeArtifact,
       gateReview: gateReview,
-      reply: ok ? codeArtifact : augmentedFailureReport,
-      augmentedFailureReport: ok ? null : augmentedFailureReport,
+      driveAsset: driveAsset,
+      reply: finalOk ? codeArtifact : finalReport,
+      augmentedFailureReport: finalReport,
       stages: stages,
       reef: reef
     };
@@ -479,7 +580,6 @@ async function executeCrWorkflow(input, deps) {
     const codeStageName = stageSuffix ? ('qwen_coding_' + stageSuffix) : 'qwen_coding';
     const gateStageName = stageSuffix ? ('gemini_gate_review_' + stageSuffix) : 'gemini_gate_review';
 
-    // --- STAGE 2: Unleashed Qwen Coding Pass (No Gemini coder fallback!) ---
     notifyStage(codeStageName, 'running');
     const t2 = nowFn();
     const s2Res = await deps.callQwenCoder({
@@ -548,7 +648,6 @@ async function executeCrWorkflow(input, deps) {
       return { done: true, result: await finalizeAndCommit(false, codeStageName, qMsg) };
     }
 
-    // --- STAGE 3: Gemini Adversarial Post-Coding Gate Review (8192 maxOutputTokens) ---
     notifyStage(gateStageName, 'running');
     const t3 = nowFn();
     const s3Res = await deps.callGeminiJson({
@@ -662,7 +761,6 @@ async function executeCrWorkflow(input, deps) {
     return await finalizeAndCommit(false, firstAttempt.gateStageName, firstAttempt.failReason);
   }
 
-  // Opt-in single self-repair pass (--repair)
   repairUsed = true;
   const repairAttempt = await runCodingAndGateAttempt('repair1', {
     summary: gateReview.summary,

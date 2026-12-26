@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Abby Reef ThinkPad Python CLI & Library Client (D-055 / D-056 / D-057).
+"""Abby Reef ThinkPad Python CLI & Library Client (D-055 .. D-058).
 
 Supports:
-  - 4-leg parallel fan-out (/abby-edge/fanout)
-  - 3-stage gated CR coding workflow (/abby-edge/workflow/cr)
-  - Safe --out artifact persistence (writes runnable code on PASSED, and
-    FILE.failed.txt on STEP_FAILED so prose never clobbers source files).
+  - 4-leg parallel fan-out (/abby-edge/fanout) with optional --save-drive
+  - 3-stage gated CR coding workflow (/abby-edge/workflow/cr) with --save-drive
+  - Direct jailed Google Drive asset save (/abby-edge/v1/assets/drive) via --save-asset
 """
 from __future__ import annotations
 
+import base64
 import dataclasses
 import json
+import mimetypes
 import os
 import sys
 import time
@@ -27,6 +28,10 @@ class ParsedCliArgs:
     cr_mode: bool = False
     cr_arg: Optional[str] = None
     req_arg: Optional[str] = None
+    save_asset_mode: bool = False
+    asset_local_arg: Optional[str] = None
+    save_drive_path: Optional[str] = None
+    save_drive_leg: Optional[str] = None
     out_path: Optional[str] = None
     repair_mode: bool = False
     no_browser: bool = False
@@ -57,6 +62,10 @@ def parse_cli_args(raw_args: list[str]) -> ParsedCliArgs:
     cr_mode = False
     cr_arg: Optional[str] = None
     req_arg: Optional[str] = None
+    save_asset_mode = False
+    asset_local_arg: Optional[str] = None
+    save_drive_path: Optional[str] = None
+    save_drive_leg: Optional[str] = None
     out_path: Optional[str] = None
     repair_mode = False
     no_browser = False
@@ -76,6 +85,27 @@ def parse_cli_args(raw_args: list[str]) -> ParsedCliArgs:
         elif a.startswith("--cr="):
             cr_mode = True
             cr_arg = a.split("=", 1)[1]
+        elif a == "--save-asset":
+            save_asset_mode = True
+            if i + 2 >= len(raw_args):
+                raise ValueError("--save-asset requires <local-file-or-text> <drive-relative-path>")
+            asset_local_arg = raw_args[i + 1]
+            save_drive_path = raw_args[i + 2]
+            i += 2
+        elif a == "--save-drive":
+            if i + 1 >= len(raw_args):
+                raise ValueError("--save-drive requires a relative path inside 'Abby Reef — Assets'")
+            save_drive_path = raw_args[i + 1]
+            i += 1
+        elif a.startswith("--save-drive="):
+            save_drive_path = a.split("=", 1)[1]
+        elif a == "--save-leg":
+            if i + 1 >= len(raw_args):
+                raise ValueError("--save-leg requires a leg name (qwen, gemini, grok, browser)")
+            save_drive_leg = raw_args[i + 1].strip().lower()
+            i += 1
+        elif a.startswith("--save-leg="):
+            save_drive_leg = a.split("=", 1)[1].strip().lower()
         elif a in ("--req", "--requirement"):
             if i + 1 >= len(raw_args):
                 raise ValueError("--req requires text or a file path")
@@ -124,6 +154,10 @@ def parse_cli_args(raw_args: list[str]) -> ParsedCliArgs:
         cr_mode=cr_mode,
         cr_arg=cr_arg,
         req_arg=req_arg,
+        save_asset_mode=save_asset_mode,
+        asset_local_arg=asset_local_arg,
+        save_drive_path=save_drive_path,
+        save_drive_leg=save_drive_leg,
         out_path=out_path,
         repair_mode=repair_mode,
         no_browser=no_browser,
@@ -135,7 +169,6 @@ def parse_cli_args(raw_args: list[str]) -> ParsedCliArgs:
 
 
 def persist_workflow_output(out_path: str, passed: bool, code_artifact: str, failure_dossier: str) -> str:
-    """Write runnable code to out_path on PASSED; write failure dossier to .failed.txt on STEP_FAILED."""
     if passed:
         with open(out_path, "w", encoding="utf-8") as fh:
             fh.write(code_artifact + "\n")
@@ -156,6 +189,29 @@ def persist_workflow_output(out_path: str, passed: bool, code_artifact: str, fai
     return fail_out
 
 
+def build_asset_upload_payload(local_or_text: str, drive_rel_path: str, correlation_id: str) -> dict[str, Any]:
+    expanded = os.path.expanduser(local_or_text[1:] if local_or_text.startswith("@") else local_or_text)
+    guessed_mime, _ = mimetypes.guess_type(drive_rel_path)
+    payload: dict[str, Any] = {
+        "correlationId": correlation_id,
+        "relativePath": drive_rel_path,
+        "sourceRoute": "abbey_cli_direct",
+    }
+    if guessed_mime:
+        payload["mimeType"] = guessed_mime
+
+    if "\n" not in local_or_text and os.path.isfile(expanded):
+        with open(expanded, "rb") as fh:
+            raw_bytes = fh.read()
+        try:
+            payload["content"] = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            payload["contentBase64"] = base64.b64encode(raw_bytes).decode("ascii")
+    else:
+        payload["content"] = local_or_text
+    return payload
+
+
 def post_edge_json(url: str, token: str, payload: dict[str, Any], timeout_sec: int) -> tuple[int, str]:
     req = urllib.request.Request(
         url,
@@ -164,7 +220,7 @@ def post_edge_json(url: str, token: str, payload: dict[str, Any], timeout_sec: i
         headers={
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
-            "User-Agent": "abbey-python-client/1.5-d057",
+            "User-Agent": "abbey-python-client/1.6-d058",
         },
     )
     try:
@@ -172,6 +228,20 @@ def post_edge_json(url: str, token: str, payload: dict[str, Any], timeout_sec: i
             return resp.status, resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read().decode("utf-8", "replace")
+
+
+def _print_drive_asset_summary(drive_asset: Optional[dict[str, Any]]) -> None:
+    if not drive_asset:
+        return
+    if drive_asset.get("ok"):
+        dedup_note = " (deduplicated)" if drive_asset.get("deduplicated") else ""
+        print(
+            f"\nDrive Asset Saved{dedup_note}: {drive_asset.get('driveUri')}\n"
+            f"  View URL: {drive_asset.get('viewUrl')}\n"
+            f"  SHA-256:  {drive_asset.get('sha256')}"
+        )
+    else:
+        print(f"\nDrive Asset Save Failed: {drive_asset.get('error')} (rule={drive_asset.get('rule')})")
 
 
 def run_cli(argv: list[str]) -> int:
@@ -189,6 +259,22 @@ def run_cli(argv: list[str]) -> int:
         print(f"Error: {err}", file=sys.stderr)
         return 1
 
+    if args.save_asset_mode:
+        cid = f"abbey-asset-{int(time.time())}"
+        payload = build_asset_upload_payload(args.asset_local_arg or "", args.save_drive_path or "", cid)
+        status, raw_body = post_edge_json(f"{base_url}/v1/assets/drive", token, payload, timeout_sec=90)
+        try:
+            data = json.loads(raw_body)
+        except json.JSONDecodeError:
+            print(f"HTTP {status}: {raw_body}", file=sys.stderr)
+            return 1
+        if args.as_json or not data.get("ok"):
+            print(json.dumps(data, indent=2))
+            return 0 if data.get("ok") else 2
+        _print_drive_asset_summary(data)
+        print(f"  Reef committed: {data.get('reef', {}).get('committed')}")
+        return 0
+
     if args.cr_mode:
         try:
             cr_text = load_text_or_file(args.cr_arg)
@@ -197,7 +283,10 @@ def run_cli(argv: list[str]) -> int:
             print(f"Error: {fnf}", file=sys.stderr)
             return 1
         if not cr_text or not req_text:
-            print('Usage: abbey --cr "<cr-text-or-file>" "<requirement-text-or-file>" [--out FILE] [--repair] [--json]', file=sys.stderr)
+            print(
+                'Usage: abbey --cr "<cr-or-file>" "<req-or-file>" [--out FILE] [--save-drive REL_PATH] [--repair] [--json]',
+                file=sys.stderr,
+            )
             return 1
 
         wf_body: dict[str, Any] = {
@@ -206,6 +295,8 @@ def run_cli(argv: list[str]) -> int:
             "requirement": req_text,
             "repair": args.repair_mode,
         }
+        if args.save_drive_path:
+            wf_body["saveToDrive"] = {"relativePath": args.save_drive_path}
         explicit_cap = args.qwen_max_tokens if args.qwen_max_tokens is not None else args.max_tokens
         if explicit_cap is not None:
             wf_body["qwenMaxTokens"] = explicit_cap
@@ -262,6 +353,7 @@ def run_cli(argv: list[str]) -> int:
             print(gate.get("summary", ""))
             print("\n=== VERIFIED CODE ARTIFACT (QWEN) ===")
             print(data.get("codeArtifact", ""))
+            _print_drive_asset_summary(data.get("driveAsset"))
             if args.out_path:
                 written = persist_workflow_output(args.out_path, True, data.get("codeArtifact", ""), "")
                 print(f"\nSaved verified runnable code artifact to: {written}")
@@ -269,13 +361,20 @@ def run_cli(argv: list[str]) -> int:
 
         dossier = data.get("augmentedFailureReport") or f"Failed: {data.get('failureReason')}"
         print("\n" + dossier)
+        _print_drive_asset_summary(data.get("driveAsset"))
         if args.out_path:
             written = persist_workflow_output(args.out_path, False, "", dossier)
             print(f"\nSaved STEP_FAILED dossier to: {written} (left {args.out_path} protected)")
         return 2
 
     if not args.query:
-        print("Usage: abbey [--no-browser] [--max-tokens N] [--json] <your question>", file=sys.stderr)
+        print(
+            "Usage:\n"
+            "  abbey [--no-browser] [--save-drive REL_PATH] [--save-leg LEG] <question>\n"
+            "  abbey --cr <cr> <req> [--out FILE] [--save-drive REL_PATH] [--repair]\n"
+            "  abbey --save-asset <local-file-or-text> <drive-rel-path>",
+            file=sys.stderr,
+        )
         return 1
 
     legs = ["qwen", "gemini", "grok"] if args.no_browser else ["qwen", "gemini", "grok", "browser"]
@@ -286,8 +385,13 @@ def run_cli(argv: list[str]) -> int:
     }
     if args.max_tokens is not None:
         fan_body["maxTokens"] = args.max_tokens
+    if args.save_drive_path:
+        fan_body["saveToDrive"] = {
+            "relativePath": args.save_drive_path,
+            "leg": args.save_drive_leg or "",
+        }
 
-    status, raw_body = post_edge_json(f"{base_url}/fanout", token, fan_body, timeout_sec=85)
+    status, raw_body = post_edge_json(f"{base_url}/fanout", token, fan_body, timeout_sec=95)
     if status == 401:
         print("HTTP 401 Unauthorized — refresh cached token with: abbey --refresh-token ...", file=sys.stderr)
         return 1
@@ -312,6 +416,7 @@ def run_cli(argv: list[str]) -> int:
         tcap = b.get("timeoutMs", 0)
         content = b.get("reply") if ok else b.get("error")
         print(f"\n--- {leg} ({state}, {dur}ms / cap {tcap}ms) ---\n{content}")
+    _print_drive_asset_summary(data.get("driveAsset"))
     return 0 if status == 200 else 1
 
 

@@ -2,6 +2,11 @@
 const http = require('http');
 const crypto = require('crypto');
 const { normalizeCrText, executeCrWorkflow } = require('./cr_workflow.js');
+const {
+  DriveSinkError,
+  normalizeSaveToDriveSpec,
+  createDriveAssetSink
+} = require('./drive_asset_sink.js');
 
 const STOP_WORDS = new Set([
   'about', 'after', 'again', 'against', 'also', 'because', 'been', 'before', 'being', 'between', 'both',
@@ -18,6 +23,7 @@ const REEF_INDEX_STATEMENTS_V3 = [
   'DEFINE INDEX IF NOT EXISTS idx_history_link ON TABLE adhesive_token FIELDS historyId;',
   'DEFINE INDEX IF NOT EXISTS idx_query_sha ON TABLE adhesive_token FIELDS querySha256;',
   'DEFINE INDEX IF NOT EXISTS idx_subject ON TABLE adhesive_token FIELDS subject;',
+  'DEFINE INDEX IF NOT EXISTS idx_asset_keys ON TABLE adhesive_token FIELDS assetKeys;',
   'DEFINE ANALYZER IF NOT EXISTS reef_analyzer TOKENIZERS blank, class, camel, punct FILTERS lowercase, snowball(english);',
   'DEFINE INDEX IF NOT EXISTS idx_reef_ft ON TABLE adhesive_token FIELDS searchText FULLTEXT ANALYZER reef_analyzer BM25;'
 ];
@@ -76,11 +82,15 @@ function sanitizeMediaPointers(list) {
       ? m.sha256.toLowerCase()
       : (m.rawBase64 ? sha256Hex(m.rawBase64) : '');
     if (!hash && !driveUri) return null;
-    return {
+    const out = {
       sha256: hash,
       driveUri: driveUri,
       mimeType: String(m.mimeType || 'application/octet-stream').slice(0, 120)
     };
+    if (typeof m.fileId === 'string' && m.fileId) out.fileId = m.fileId.slice(0, 128);
+    if (typeof m.relativePath === 'string' && m.relativePath) out.relativePath = m.relativePath.slice(0, 480);
+    if (typeof m.sourceRoute === 'string' && m.sourceRoute) out.sourceRoute = m.sourceRoute.slice(0, 64);
+    return out;
   }).filter(Boolean);
 }
 
@@ -188,6 +198,8 @@ function buildConfig(env, overrides) {
     maxQuery: 8000,
     maxBody: 65536,
     maxWorkflowBody: o.maxWorkflowBody || 131072,
+    maxAssetHttpBody: o.maxAssetHttpBody || (36 * 1024 * 1024),
+    maxAssetBytes: o.maxAssetBytes || Number(e.ABBY_DRIVE_MAX_BYTES || (25 * 1024 * 1024)),
     maxCrChars: o.maxCrChars || 48000,
     maxRequirementChars: o.maxRequirementChars || 24000,
     workflowGeminiReviewMaxTokens: o.workflowGeminiReviewMaxTokens || Number(e.ABBY_WF_GEMINI_MAX_TOKENS || 8192),
@@ -203,10 +215,11 @@ function buildConfig(env, overrides) {
     browserTimeoutMs: o.browserTimeoutMs || Number(e.ABBY_BROWSER_TIMEOUT_MS || 25000),
     gatewayTimeoutMs: o.gatewayTimeoutMs || 45000,
     surrealTimeoutMs: o.surrealTimeoutMs || 5000,
+    driveTimeoutMs: o.driveTimeoutMs || Number(e.ABBY_DRIVE_TIMEOUT_MS || 30000),
     qwenConnectTimeoutMs: o.qwenConnectTimeoutMs || Number(e.ABBY_QWEN_CONNECT_MS || 2500),
     qwenCbThreshold: o.qwenCbThreshold || Number(e.ABBY_QWEN_CB_THRESHOLD || 2),
     qwenCbCooldownMs: o.qwenCbCooldownMs || Number(e.ABBY_QWEN_CB_COOLDOWN_MS || 60000),
-    defaultMaxTokens: clampInt(o.defaultMaxTokens || e.ABBY_DEFAULT_MAX_TOKENS, 1024, 64, 8192),
+    defaultMaxTokens: clampInt(o.defaultMaxTokens || e.ABBY_DEFAULT_MAX_TOKENS, 4096, 64, 8192),
     maxTokensCeiling: clampInt(o.maxTokensCeiling || e.ABBY_MAX_TOKENS_CEILING, 8192, 256, 32768),
     grokCharCap: 600000,
     clientToken: o.clientToken !== undefined ? o.clientToken : (e.ABBY_EDGE_TOKEN || ''),
@@ -218,6 +231,18 @@ function buildConfig(env, overrides) {
     browserToken: o.browserToken !== undefined ? o.browserToken : (e.AGENT_ACCESS_TOKEN || ''),
     surrealUser: o.surrealUser !== undefined ? o.surrealUser : (e.SURREAL_USER || 'root'),
     surrealPass: o.surrealPass !== undefined ? o.surrealPass : (e.SURREAL_PASS || ''),
+    driveRootFolderName: o.driveRootFolderName || e.ABBY_DRIVE_ROOT_FOLDER || 'Abby Reef — Assets',
+    driveRootFolderId: o.driveRootFolderId !== undefined ? o.driveRootFolderId : (e.ABBY_DRIVE_ROOT_FOLDER_ID || ''),
+    driveRootFolderIdCacheFile: o.driveRootFolderIdCacheFile !== undefined
+      ? o.driveRootFolderIdCacheFile
+      : (e.ABBY_DRIVE_ROOT_ID_FILE || '/etc/abby-reef/drive-root-folder.id'),
+    driveClientId: o.driveClientId !== undefined ? o.driveClientId : (e.ABBY_DRIVE_CLIENT_ID || ''),
+    driveClientSecret: o.driveClientSecret !== undefined ? o.driveClientSecret : (e.ABBY_DRIVE_CLIENT_SECRET || ''),
+    driveRefreshToken: o.driveRefreshToken !== undefined ? o.driveRefreshToken : (e.ABBY_DRIVE_REFRESH_TOKEN || ''),
+    driveTokenUrl: o.driveTokenUrl || e.ABBY_DRIVE_TOKEN_URL || 'https://oauth2.googleapis.com/token',
+    driveApiBaseUrl: o.driveApiBaseUrl || e.ABBY_DRIVE_API_BASE_URL || 'https://www.googleapis.com/drive/v3',
+    driveUploadBaseUrl: o.driveUploadBaseUrl || e.ABBY_DRIVE_UPLOAD_BASE_URL || 'https://www.googleapis.com/upload/drive/v3',
+    driveStorageAdapter: o.driveStorageAdapter || null,
     nowFn: o.nowFn || Date.now,
     quietLogs: Boolean(o.quietLogs)
   };
@@ -330,8 +355,9 @@ function createEdgeApp(overrides) {
       'querySha256 = querySha256 ?? $emptyStr, ' +
       'subject = subject ?? $emptyStr, ' +
       'keywords = keywords ?? $emptyArr, ' +
+      'assetKeys = assetKeys ?? $emptyArr, ' +
       'searchText = searchText ?? $emptyStr ' +
-      'WHERE historyId IS NONE OR querySha256 IS NONE OR subject IS NONE OR keywords IS NONE OR searchText IS NONE;',
+      'WHERE historyId IS NONE OR querySha256 IS NONE OR subject IS NONE OR keywords IS NONE OR assetKeys IS NONE OR searchText IS NONE;',
       { emptyStr: '', emptyArr: [] }
     );
     for (let i = 0; i < REEF_INDEX_STATEMENTS_V3.length; i += 1) {
@@ -349,11 +375,59 @@ function createEdgeApp(overrides) {
     return { indexed: true };
   }
 
+  async function findExistingAssetInReef(lookup) {
+    if (!cfg.surrealPass || !lookup || !lookup.assetKey) return null;
+    const stmts = await surrealQuery(
+      'SELECT mediaPointers FROM adhesive_token WHERE facet = $facet AND assetKeys CONTAINS $assetKey LIMIT 1;',
+      { facet: 'history', assetKey: lookup.assetKey }
+    );
+    const last = stmts.length ? stmts[stmts.length - 1].result : null;
+    const row = Array.isArray(last) ? last[0] : last;
+    const ptrs = row && Array.isArray(row.mediaPointers) ? row.mediaPointers : [];
+    const hit = ptrs.find(function (m) {
+      return m && m.relativePath === lookup.relativePath && m.sha256 === lookup.sha256 && m.fileId && m.driveUri;
+    });
+    return hit || null;
+  }
+
+  const driveSink = createDriveAssetSink({
+    nowFn: cfg.nowFn,
+    rootFolderName: cfg.driveRootFolderName,
+    rootFolderId: cfg.driveRootFolderId,
+    rootFolderIdCacheFile: cfg.driveRootFolderIdCacheFile,
+    clientId: cfg.driveClientId,
+    clientSecret: cfg.driveClientSecret,
+    refreshToken: cfg.driveRefreshToken,
+    tokenUrl: cfg.driveTokenUrl,
+    driveApiBaseUrl: cfg.driveApiBaseUrl,
+    driveUploadBaseUrl: cfg.driveUploadBaseUrl,
+    maxAssetBytes: cfg.maxAssetBytes,
+    timeoutMs: cfg.driveTimeoutMs,
+    storageAdapter: cfg.driveStorageAdapter,
+    findExistingAsset: findExistingAssetInReef,
+    getRuntimeSecrets: function () {
+      return [
+        cfg.clientToken,
+        cfg.gatewayToken,
+        cfg.vllmKey,
+        cfg.geminiKey,
+        cfg.xaiKey,
+        cfg.browserToken,
+        cfg.surrealPass,
+        cfg.driveClientSecret,
+        cfg.driveRefreshToken
+      ];
+    }
+  });
+
   async function commitD028Reef(correlationId, routeName, queryText, branchList, stitchedReply, mediaPointers, explicitSubjects) {
     const qHash = sha256Hex(queryText);
     const clusters = extractSubjectFacts(queryText, branchList, explicitSubjects);
     const committedIso = new Date(cfg.nowFn()).toISOString();
     const subjectNames = clusters.map(function (c) { return c.subject; });
+    const assetKeys = (Array.isArray(mediaPointers) ? mediaPointers : [])
+      .filter(function (m) { return m && m.relativePath && m.sha256; })
+      .map(function (m) { return m.relativePath + ':' + m.sha256; });
 
     // D-028 Invariant: sequence=1 (history, portRole 8812) commits independently to disk FIRST.
     const historyDoc = {
@@ -368,6 +442,7 @@ function createEdgeApp(overrides) {
       subject: subjectNames[0] || 'general_turn',
       subjects: subjectNames,
       keywords: [],
+      assetKeys: assetKeys,
       searchText: queryText.slice(0, 2000),
       mediaPointers: mediaPointers,
       branches: branchList.map(function (b) {
@@ -384,7 +459,13 @@ function createEdgeApp(overrides) {
       committedAt: committedIso
     };
 
-    const histStatements = await surrealQuery('CREATE adhesive_token CONTENT $doc;', { doc: historyDoc });
+    let histStatements;
+    try {
+      histStatements = await surrealQuery('CREATE adhesive_token CONTENT $doc;', { doc: historyDoc });
+    } catch (histErr) {
+      histErr.historyCommitted = false;
+      throw histErr;
+    }
     const lastRes = histStatements.length ? histStatements[histStatements.length - 1].result : null;
     const histRec = Array.isArray(lastRes) ? lastRes[0] : lastRes;
     const historyId = (histRec && histRec.id) ? String(histRec.id) : '';
@@ -401,6 +482,7 @@ function createEdgeApp(overrides) {
       replyPreview: String(stitchedReply || '').slice(0, 2000),
       subject: subjectNames[0] || 'general_turn',
       keywords: [],
+      assetKeys: assetKeys,
       searchText: '',
       okLegs: branchList.filter(function (b) { return b.ok; }).map(function (b) { return b.leg; }),
       mediaPointers: mediaPointers,
@@ -419,6 +501,7 @@ function createEdgeApp(overrides) {
         querySha256: qHash,
         subject: c.subject,
         keywords: c.keywords,
+        assetKeys: assetKeys,
         facts: c.facts,
         searchText: [c.subject].concat(c.keywords, c.facts).join(' ').slice(0, 2000),
         mediaPointers: mediaPointers,
@@ -427,7 +510,14 @@ function createEdgeApp(overrides) {
       batchSql += 'CREATE adhesive_token CONTENT $' + varName + ';\n';
     });
 
-    await surrealQuery(batchSql, batchVars);
+    try {
+      await surrealQuery(batchSql, batchVars);
+    } catch (downstreamErr) {
+      downstreamErr.historyCommitted = true;
+      downstreamErr.historyId = historyId;
+      throw downstreamErr;
+    }
+
     emitSseEvent('reef.turn.committed', {
       correlationId: correlationId,
       route: routeName,
@@ -435,7 +525,7 @@ function createEdgeApp(overrides) {
       subjectCount: clusters.length,
       committedAt: committedIso
     });
-    return { committed: true, historyId: historyId, subjectCount: clusters.length };
+    return { committed: true, historyCommitted: true, historyId: historyId, subjectCount: clusters.length };
   }
 
   async function invokeQwenRaw(prompt, maxTokens, timeoutMs, correlationId, temperature, topP) {
@@ -786,8 +876,15 @@ function createEdgeApp(overrides) {
     const now = cfg.nowFn();
     sendJson(res, 200, {
       status: 'ok',
-      version: 'd056',
+      version: 'd058',
       workflows: ['cr'],
+      driveAssetSink: {
+        adapterMode: driveSink.adapterMode,
+        configured: driveSink.isConfigured(),
+        rootFolderName: driveSink.rootFolderName,
+        pinnedRootFolderIdSet: Boolean(driveSink.getPinnedRootFolderId()),
+        maxAssetBytes: driveSink.maxAssetBytes
+      },
       pools: {
         inFlight: inFlight,
         maxInflight: cfg.maxInflight,
@@ -812,6 +909,23 @@ function createEdgeApp(overrides) {
     }, '', startedAt, { route: 'health' });
   }
 
+  function sendDriveSinkError(res, err, correlationId, startedAt, routeName) {
+    if (err instanceof DriveSinkError) {
+      const payload = { ok: false, error: err.errorCode };
+      if (err.rule) payload.rule = err.rule;
+      sendJson(res, err.httpStatus, payload, correlationId, startedAt, {
+        route: routeName,
+        error: err.errorCode,
+        rule: err.rule
+      });
+      return;
+    }
+    sendJson(res, 502, { ok: false, error: 'drive_sink_internal_error' }, correlationId, startedAt, {
+      route: routeName,
+      error: 'drive_sink_internal_error'
+    });
+  }
+
   const server = http.createServer(function (req, res) {
     const startedAt = cfg.nowFn();
     const url = new URL(req.url || '/', 'http://127.0.0.1');
@@ -831,9 +945,10 @@ function createEdgeApp(overrides) {
     }
 
     const isCrWorkflow = (cleanPath === '/workflow/cr' || cleanPath === '/v1/workflows/cr');
+    const isDriveAssetPost = (cleanPath === '/v1/assets/drive' || cleanPath === '/assets/drive');
     const isStandardPost = (cleanPath === '/query' || cleanPath === '/fanout');
 
-    if (req.method !== 'POST' || (!isStandardPost && !isCrWorkflow)) {
+    if (req.method !== 'POST' || (!isStandardPost && !isCrWorkflow && !isDriveAssetPost)) {
       sendJson(res, 404, { error: 'not_found' }, '', startedAt);
       return;
     }
@@ -850,7 +965,9 @@ function createEdgeApp(overrides) {
       return;
     }
 
-    const bodyLimit = isCrWorkflow ? cfg.maxWorkflowBody : cfg.maxBody;
+    const bodyLimit = isDriveAssetPost
+      ? cfg.maxAssetHttpBody
+      : (isCrWorkflow ? cfg.maxWorkflowBody : cfg.maxBody);
     const chunks = [];
     let tooLarge = false;
     let received = 0;
@@ -881,6 +998,97 @@ function createEdgeApp(overrides) {
         return;
       }
 
+      // --- DIRECT JAILED DRIVE ASSET UPLOAD (OpenClaw & CLI) ---
+      if (isDriveAssetPost) {
+        inFlight += 1;
+        let saved = null;
+        try {
+          const t0 = cfg.nowFn();
+          saved = await driveSink.saveAsset({
+            correlationId: correlationId,
+            relativePath: parsed.relativePath || parsed.path,
+            mimeType: parsed.mimeType,
+            content: parsed.content,
+            contentBase64: parsed.contentBase64,
+            sourceRoute: parsed.sourceRoute || 'openclaw_direct'
+          });
+
+          const ptr = {
+            sha256: saved.sha256,
+            driveUri: saved.driveUri,
+            fileId: saved.fileId,
+            relativePath: saved.relativePath,
+            mimeType: saved.mimeType,
+            sourceRoute: saved.sourceRoute
+          };
+          const noteText = typeof parsed.description === 'string' && parsed.description.trim()
+            ? parsed.description.trim().slice(0, 600)
+            : ('Saved Drive asset ' + saved.relativePath);
+          const branchWrap = [{
+            leg: 'drive_file_rest',
+            ok: true,
+            status: saved.deduplicated ? 'deduplicated' : 'ok',
+            timeoutMs: cfg.driveTimeoutMs,
+            durationMs: cfg.nowFn() - t0,
+            reply: saved.driveUri
+          }];
+
+          let reef;
+          try {
+            reef = await commitD028Reef(
+              correlationId,
+              'assets_drive',
+              'DRIVE ASSET SAVE: ' + saved.relativePath + '\n' + noteText,
+              branchWrap,
+              saved.driveUri,
+              [ptr],
+              parsed.subjects
+            );
+          } catch (re) {
+            if (!re.historyCommitted) {
+              const orphanCleaned = await driveSink.rollbackUnindexedAsset(saved);
+              sendJson(res, 502, {
+                ok: false,
+                error: 'reef_history_commit_failed_drive_rolled_back',
+                orphanCleaned: orphanCleaned
+              }, correlationId, startedAt, { route: 'assets_drive', orphanCleaned: orphanCleaned });
+              return;
+            }
+            reef = {
+              committed: false,
+              historyCommitted: true,
+              historyId: re.historyId || '',
+              error: String((re && re.message) || 'reef_downstream_commit_warning')
+            };
+          }
+
+          emitSseEvent('drive.asset.saved', {
+            correlationId: correlationId,
+            sourceRoute: saved.sourceRoute,
+            relativePath: saved.relativePath,
+            fileId: saved.fileId,
+            sha256: saved.sha256,
+            sizeBytes: saved.sizeBytes,
+            mimeType: saved.mimeType,
+            driveUri: saved.driveUri,
+            deduplicated: saved.deduplicated,
+            historyId: (reef && reef.historyId) || ''
+          });
+
+          sendJson(res, 200, Object.assign({}, saved, { reef: reef }), correlationId, startedAt, {
+            route: 'assets_drive',
+            deduplicated: saved.deduplicated,
+            reefCommitted: Boolean(reef && reef.committed)
+          });
+        } catch (dErr) {
+          sendDriveSinkError(res, dErr, correlationId, startedAt, 'assets_drive');
+        } finally {
+          inFlight = Math.max(0, inFlight - 1);
+        }
+        return;
+      }
+
+      // --- 3-STAGE GATED CR CODING WORKFLOW ---
       if (isCrWorkflow) {
         const crText = normalizeCrText(parsed && parsed.cr);
         const rawReq = typeof (parsed && parsed.requirement) === 'string' ? parsed.requirement.trim() : '';
@@ -892,6 +1100,14 @@ function createEdgeApp(overrides) {
           sendJson(res, 400, { error: 'requirement_invalid' }, correlationId, startedAt);
           return;
         }
+        let saveToDriveSpec = null;
+        try {
+          saveToDriveSpec = normalizeSaveToDriveSpec(parsed.saveToDrive);
+        } catch (pathErr) {
+          sendDriveSinkError(res, pathErr, correlationId, startedAt, 'workflow_cr');
+          return;
+        }
+
         const rawQwenLimit = parsed.qwenMaxTokens !== undefined ? parsed.qwenMaxTokens : parsed.codingMaxTokens;
         const qwenMaxTokens = (rawQwenLimit !== undefined && rawQwenLimit !== null && Number(rawQwenLimit) > 0)
           ? clampInt(rawQwenLimit, 16384, 256, 65536)
@@ -906,6 +1122,7 @@ function createEdgeApp(overrides) {
             rawRequirement: rawReq,
             qwenMaxTokens: qwenMaxTokens,
             repair: Boolean(parsed.repair),
+            saveToDrive: saveToDriveSpec,
             mediaPointers: mediaPointers,
             subjects: parsed.subjects
           }, {
@@ -916,6 +1133,7 @@ function createEdgeApp(overrides) {
             stage3TimeoutMs: cfg.workflowStage3TimeoutMs,
             emitSseEvent: emitSseEvent,
             commitD028Reef: commitD028Reef,
+            driveSink: driveSink,
             callGeminiJson: function (opts) {
               return invokeGeminiCall({
                 prompt: opts.prompt,
@@ -942,6 +1160,7 @@ function createEdgeApp(overrides) {
             workflowStatus: wfResult.workflowStatus,
             failedStage: wfResult.failedStage,
             repairUsed: wfResult.repairUsed,
+            driveSaved: Boolean(wfResult.driveAsset && wfResult.driveAsset.ok),
             reefCommitted: Boolean(wfResult.reef && wfResult.reef.committed)
           });
         } catch (wfErr) {
@@ -952,9 +1171,18 @@ function createEdgeApp(overrides) {
         return;
       }
 
+      // --- QUERY & 4-LEG PARALLEL FAN-OUT ---
       const query = parsed && parsed.query;
       if (typeof query !== 'string' || !query.trim() || query.length > cfg.maxQuery) {
         sendJson(res, 400, { error: 'query_invalid' }, correlationId, startedAt);
+        return;
+      }
+
+      let fanoutDriveSpec = null;
+      try {
+        fanoutDriveSpec = normalizeSaveToDriveSpec(parsed.saveToDrive);
+      } catch (pathErr) {
+        sendDriveSinkError(res, pathErr, correlationId, startedAt, 'fanout');
         return;
       }
 
@@ -982,18 +1210,74 @@ function createEdgeApp(overrides) {
             return '[' + b.leg + ':' + b.status + ':' + b.durationMs + 'ms] ' + (b.ok ? b.reply : b.error);
           }).join('\n');
 
+          const anyOk = branches.some(function (b) { return b.ok; });
+          let driveAsset = null;
+          let uploadedFanoutAsset = null;
+
+          if (anyOk && fanoutDriveSpec) {
+            let contentToSave = stitched;
+            if (fanoutDriveSpec.leg) {
+              const targetBranch = branches.find(function (b) { return b.leg === fanoutDriveSpec.leg && b.ok; });
+              contentToSave = targetBranch ? targetBranch.reply : '';
+            }
+            if (contentToSave) {
+              try {
+                uploadedFanoutAsset = await driveSink.saveAsset({
+                  correlationId: correlationId,
+                  relativePath: fanoutDriveSpec.relativePath,
+                  mimeType: fanoutDriveSpec.mimeType,
+                  content: contentToSave,
+                  sourceRoute: 'fanout_direct'
+                });
+                driveAsset = uploadedFanoutAsset;
+                mediaPointers.push({
+                  sha256: uploadedFanoutAsset.sha256,
+                  driveUri: uploadedFanoutAsset.driveUri,
+                  fileId: uploadedFanoutAsset.fileId,
+                  relativePath: uploadedFanoutAsset.relativePath,
+                  mimeType: uploadedFanoutAsset.mimeType,
+                  sourceRoute: 'fanout_direct'
+                });
+              } catch (dErr) {
+                driveAsset = {
+                  ok: false,
+                  error: (dErr && dErr.errorCode) || 'drive_upload_failed',
+                  rule: (dErr && dErr.rule) || null
+                };
+              }
+            }
+          }
+
           let reef = { committed: false };
           try {
             reef = await commitD028Reef(correlationId, 'fanout', query, branches, stitched, mediaPointers, parsed.subjects);
+            if (uploadedFanoutAsset && reef.committed) {
+              emitSseEvent('drive.asset.saved', {
+                correlationId: correlationId,
+                sourceRoute: 'fanout_direct',
+                relativePath: uploadedFanoutAsset.relativePath,
+                fileId: uploadedFanoutAsset.fileId,
+                sha256: uploadedFanoutAsset.sha256,
+                driveUri: uploadedFanoutAsset.driveUri,
+                deduplicated: uploadedFanoutAsset.deduplicated,
+                historyId: reef.historyId || ''
+              });
+            }
           } catch (re) {
-            reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
+            let orphanCleaned = false;
+            if (uploadedFanoutAsset && !re.historyCommitted) {
+              orphanCleaned = await driveSink.rollbackUnindexedAsset(uploadedFanoutAsset);
+              driveAsset = { ok: false, error: 'reef_history_commit_failed_drive_rolled_back', orphanCleaned: orphanCleaned };
+            }
+            reef = { committed: false, orphanCleaned: orphanCleaned, error: String((re && re.message) || 'reef_commit_failed') };
           }
-          const anyOk = branches.some(function (b) { return b.ok; });
+
           sendJson(res, anyOk ? 200 : 502, {
             correlationId: correlationId,
             totalDurationMs: cfg.nowFn() - startedAt,
             maxTokens: explicitTopMaxTokens !== undefined ? cloudMaxTokens : 'qwen:unconstrained|cloud:' + cloudMaxTokens,
             branches: branches,
+            driveAsset: driveAsset,
             reply: stitched,
             reef: reef
           }, correlationId, startedAt, { route: 'fanout', reefCommitted: reef.committed });
@@ -1029,6 +1313,7 @@ function createEdgeApp(overrides) {
   return {
     cfg: cfg,
     server: server,
+    driveSink: driveSink,
     surrealQuery: surrealQuery,
     ensureReefIndexes: ensureReefIndexes,
     emitSseEvent: emitSseEvent,
@@ -1048,12 +1333,13 @@ if (require.main === module) {
   app.server.listen(app.cfg.port, app.cfg.host, function () {
     console.log(JSON.stringify({
       ts: new Date().toISOString(),
-      msg: 'abby-edge listening (d056)',
+      msg: 'abby-edge listening (d058)',
       host: app.cfg.host,
       port: app.cfg.port,
       workflows: ['cr'],
+      driveSinkConfigured: app.driveSink.isConfigured(),
       qwenLocalMaxTokens: 'unconstrained_vllm_context',
-      workflowGeminiReviewMaxTokens: app.cfg.workflowGeminiReviewMaxTokens,
+      cloudDefaultMaxTokens: app.cfg.defaultMaxTokens,
       maxSseClients: app.cfg.maxSseClients
     }));
   });

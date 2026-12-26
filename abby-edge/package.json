@@ -1,12 +1,12 @@
 {
   "name": "abby-edge",
-  "version": "0.56.0",
+  "version": "0.58.0",
   "private": true,
-  "description": "Abby Reef loopback TLS edge router, SurrealDB D-028 persistence client, and 3-stage CR coding workflow",
+  "description": "Abby Reef loopback TLS edge router, SurrealDB D-028 persistence client, 3-stage CR workflow, and jailed drive.file Asset Sink",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "for f in test_*.js; do [ -f \"$f\" ] && node \"$f\"; done"
+    "test": "node test_d058_drive_sink.js"
   },
   "engines": {
     "node": ">=20.0.0"
