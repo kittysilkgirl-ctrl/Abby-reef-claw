@@ -1,0 +1,87 @@
+okf_version: "0.1"
+type: "requirement"
+id: "abby-cr-gemini-qwen-gated-workflow"
+project: "abby-reef"
+status: "approved"
+updated_at: "2026-12-26T14:25:00Z"
+
+feature:
+  name: "Three-Stage Gated CR Coding Workflow (Gemini Pre-Pass, Qwen Coding, Gemini Gate)"
+  description: >
+    Accept a Change Request (CR) and requirement on Abby Edge, pre-pass the
+    requirement through Gemini for functional review and augmentation, pass the
+    CR and augmented requirement to Qwen for coding with reviewer independence
+    enforced, pass Qwen's code back through Gemini for gate verification, return
+    PASSED on clean verification or STEP_FAILED augmented with all feedback on
+    any failure, and commit the full audit record to SurrealDB in D-028 order.
+
+context:
+  application_state: "edge-communication"
+  role: "principal architect (SK) via ThinkPad abbey --cr CLI or mobile DEV client"
+
+scenarios:
+  - number: 1
+    id: "cr-workflow-passes-all-three-stages"
+    name: "CR and requirement pass Gemini pre-pass, Qwen coding, and Gemini final gate"
+    status: "verified"
+    given:
+      - "abby-edge is online with valid Bearer auth, Gemini API key, Colab Qwen /health 200, and SurrealDB /rpc"
+    when:
+      - "SK posts a valid cr and requirement to POST /workflow/cr"
+      - "Gemini Stage 1 returns READY with functionalReviewNotes, augmentedRequirement, and acceptanceCriteria"
+      - "Qwen Stage 2 generates a non-empty codeArtifact"
+      - "Gemini Stage 3 returns PASS with zero unmetCriteria and zero defects"
+    then:
+      - "abby-edge commits D-028 sequence=1 history (8812) before sequence=2 cache (8811) and sequence=3+ subject_fact"
+      - "abby-edge returns HTTP 200 with ok=true, workflowStatus=PASSED, augmentedRequirement, codeArtifact, and gateReview"
+
+  - number: 2
+    id: "gemini-gate-rejects-qwen-code-with-augmented-feedback"
+    name: "Gemini Stage 3 rejects Qwen output and returns full STEP_FAILED feedback bundle"
+    type: "negative"
+    status: "verified"
+    given:
+      - "Gemini Stage 1 produced augmentedRequirement and acceptanceCriteria"
+      - "Qwen Stage 2 returned candidate code missing a required check"
+    when:
+      - "Gemini Stage 3 returns verdict=FAIL with unmetCriteria, defects, and remediationGuidance"
+    then:
+      - "abby-edge does not loop or retry Qwen behind the scenes"
+      - "abby-edge returns HTTP 200 with ok=false, workflowStatus=STEP_FAILED, failedStage=gemini_gate_review, augmentedRequirement, codeArtifact, gateReview, and augmentedFailureReport"
+
+  - number: 3
+    id: "qwen-offline-fails-stage-2-without-gemini-self-coding"
+    name: "Unreachable Qwen fails Stage 2 cleanly without falling back to Gemini coder"
+    type: "negative"
+    status: "verified"
+    given:
+      - "Gemini Stage 1 succeeded and produced augmentedRequirement"
+      - "Colab Qwen is unreachable or circuit-open"
+    when:
+      - "Stage 2 dispatches the coding pass"
+    then:
+      - "abby-edge refuses Gemini coding fallback, skips Stage 3, and returns workflowStatus=STEP_FAILED with failedStage=qwen_coding and Stage 1 augmentedRequirement preserved"
+
+  - number: 4
+    id: "gemini-prepass-blocks-contradictory-requirement"
+    name: "Gemini Stage 1 blocks contradictory CR before calling Qwen"
+    type: "negative"
+    status: "verified"
+    given:
+      - "SK submits a contradictory CR and requirement"
+    when:
+      - "Gemini Stage 1 returns prepassDecision=BLOCKED with blockingIssues"
+    then:
+      - "Stages 2 and 3 do not run and abby-edge returns workflowStatus=STEP_FAILED with failedStage=gemini_prepass"
+
+  - number: 5
+    id: "malformed-or-contradictory-gemini-json-fails-closed"
+    name: "Malformed JSON or PASS with non-empty unmetCriteria fails closed as STEP_FAILED"
+    type: "negative"
+    status: "verified"
+    given:
+      - "Gemini Stage 3 returns verdict=PASS while unmetCriteria or defects is non-empty, or emits invalid JSON"
+    when:
+      - "abby-edge validates the Stage 3 payload"
+    then:
+      - "abby-edge downgrades the result to workflowStatus=STEP_FAILED (failedStage=gemini_gate_review)"

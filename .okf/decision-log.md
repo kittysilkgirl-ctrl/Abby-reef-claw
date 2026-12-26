@@ -1,0 +1,135 @@
+---
+okf_version: "0.1"
+artifact: "decision-log"
+project: "abby-reef"
+priority: "critical"
+updated_at: "2026-12-25T20:34:00Z"
+---
+
+# Abby Reef — Clean-Sheet Decision Log (Mandatory)
+
+## Baseline Governance References (Inherited from Clean-Sheet Specs)
+- **`D-028` (Referenced in `D-039`, `D-043`):** History (`8812`) write-before-Cache (`8811`) ordering rule for durable event persistence.
+- **`D-034`, `D-035`, `D-038` & Master Development & Infrastructure Protocol (Referenced across `D-039`–`D-043`):** Clean Architecture + MVVM + UDF, DataStore + Tink AES-256 (never `EncryptedSharedPreferences`), strongly typed models (no raw `JsonObject`), strictly zero tables/grids in docs/logs, and 1:1 unit tests passing before commit.
+- **Legacy Snapshot Exclusion (`2026-12-20`):** `gdrive:Abby Reef — OKF Contract Snapshot (19 Dec 2026)` corresponds to the failed prototype build; `gdrive:Abby Reef — Clean-Sheet Rebuild (OKF v0.1)` is the canonical source of truth.
+
+## Clean-Sheet Draft Specifications Indexed (`draft_pending_review`)
+
+### D-039 — Loopback Architect-AG IDE Bridge
+- **Date:** `2026-12-20`
+- **Status:** `draft_pending_review`
+- **Artifact:** `okf/requirements/architect-ag-ide-bridge.yaml`
+- **Summary:** Establish a `127.0.0.1` ThinkPad orchestrator coordinating a Gemini Architect and AG IDE Runner with canonical repo jailing, secret redaction, turn/timeout/budget caps, deterministic test-hash verification, public-repo leak scanning, Explicit Check-In Refusal Gate, and SHA-256 hash-chained `.bridge/audit-ledger.jsonl`.
+
+### D-040 — Mobile Client Bridge Console
+- **Date:** `2026-12-20`
+- **Status:** `draft_pending_review`
+- **Artifact:** `okf/requirements/abby-reef-mobile-client-bridge-console.yaml`
+- **Summary:** Expose `D-039` gates on Android (`BridgeConsoleScreen`, `BridgeDiffInspectorSheet`, `BridgeGateLauncherSheet`) over private tunnels with DataStore+Tink bearer tokens, `last_event_id` SSE/WS resume, lazy diffs, `> 500 KB` log pagination, crimson `Halt Gate`, and `BiometricPrompt` single-use `GateApprovalPayload` with TOCTOU `working_tree_hash` enforcement.
+
+### D-041 — Mobile Multimodal Upload & Artifact Viewing
+- **Date:** `2026-12-20`
+- **Status:** `draft_pending_review`
+- **Artifact:** `okf/requirements/abby-reef-mobile-multimodal-and-artifacts.yaml`
+- **Summary:** Implement zero-permission `PickVisualMedia` image/chunked-video uploads, XSS-hardened offline Mermaid/SVG `WebView`, Media3 authenticated progressive/HLS video playback, and SAF/`MediaStore.Downloads` 64 KB streamed file artifacts with upfront `StatFs` / `ENOSPC` handling and mandatory SHA-256 verification.
+
+### D-042 — Mobile Mode Switch, Voice Input & Agent Matrix (CONFLICT / MERGE REQUIRED)
+- **Date:** `2026-12-20`
+- **Status:** `draft_pending_review` (two overlapping files exist and must be reconciled before implementation)
+- **Artifacts:**
+  - `okf/requirements/abby-reef-mobile-modes-and-multi-agent.yaml` (`14:00:00Z`)
+  - `okf/requirements/abby-reef-mobile-mode-switch-and-agents.yaml` (`14:03:00Z`)
+- **Open Conflict Details:**
+  - `modes-and-multi-agent.yaml` specifies multi-agent fan-out checkboxes (`GK`, `Gem API`, `Muse API`, `Web Augmentation`) in `CHAT`/`RES` and locks `VIDEO` strictly to `GK`.
+  - `mode-switch-and-agents.yaml` specifies a single `Abby` (`Gemini Core`) agent with `MODE OPTIONS • NONE` in `CHAT`, fixed `RES` roles (`Lead Researcher`, `Fact Auditor`, `Diagrammer`), and `Director/Video Synth/Media3 Streamer` in `VIDEO`, while adding the Deep Reef dark-mode palette, 200 ms scrub debounce, `OFFLINE` agent gating, and `ON_PAUSE`/`ON_STOP` mic release.
+  - Note: Concept Image `04 — Chat Mode (Switch, Single Agent, No Options & Live Jobs Bar).jpg` aligns with the `14:03:00Z` single-agent `CHAT` design. Final merged contract awaits SK sign-off.
+
+### D-043 — Multi-Job Scheduler, Dispatcher & Jobs Deck
+- **Date:** `2026-12-20`
+- **Status:** `draft_pending_review`
+- **Artifact:** `okf/requirements/abby-reef-multi-job-scheduler-and-dispatcher.yaml`
+- **Summary:** Support concurrent multi-job dispatch across modes with bounded pools, per-repo mutex/worktree isolation, DAG `depends_on` validation, durable SQLite/WAL schedules (`MisfirePolicy`), atomic shared `TokenBudgetLedger`, selective `Halt` vs global `HALT ALL`, UUIDv4 idempotency, `(job_id, working_tree_hash, nonce)` approval isolation, and `JobsDeckScreen` / `DispatchScheduleSheet`.
+
+## Locked Infrastructure & Multi-AI Routing Decisions (`2026-12-25`)
+*(Note: `D-044` and `D-045` are reserved by `abby-reef-master-client-and-bridge-spec.yaml` and `abby-reef-rag-prototype-harness-and-boundary-logging.yaml`.)*
+
+### D-046 — Persistent Core VM Sizing & Spend Cap (`e2-medium` on GCP)
+- **Date:** `2026-12-25`
+- **Who:** `SK & AI (Gemini) — Approved by SK`
+- **Code / Artifact Touched:** `infra/gcp-vm`, `claw.codebabe.dev`
+- **Decision:** Host OpenClaw and Abby Reef on a Google Cloud `e2-medium` (2 vCPU, 4 GB RAM) with an attached persistent disk and a 2–4 GB swap file on disk. Do not provision Oracle or Hetzner VMs.
+- **Why:** Stays strictly inside existing loaded Google VM credits (~£11 through 11 Jan 2027) with £0 extra out-of-pocket cash, while the swap file prevents OOM crashes under heavy parallel payloads.
+
+### D-047 — Abby Reef Permanent Non-Relational Backing Store
+- **Date:** `2026-12-25`
+- **Who:** `SK & AI (Gemini) — Approved by SK`
+- **Code / Artifact Touched:** `abby-reef/storage`, `surrealdb`
+- **Decision:** Abby Reef is permanent memory, never temporal or in-memory-only. Back it with a high-capacity, non-relational store (SurrealDB / SurrealKV) on the attached persistent disk, using RAM strictly as a capped optional hot cache. Offload heavy media blobs (images, video, audio) to the 20 TB Google Drive and store only their SHA-256 hash, URI pointer, and adhesive tokens in the Reef.
+- **Why:** Guarantees zero memory loss across VM reboots, matches the non-relational object/graph model, and keeps the active token graph lean on 4 GB RAM.
+
+### D-048 — Stateless Colab G4 Coding Worker (Qwen over Tailscale)
+- **Date:** `2026-12-25`
+- **Who:** `SK & AI (Gemini) — Approved by SK`
+- **Code / Artifact Touched:** `colab/g4-worker`, `openclaw/models.providers`
+- **Decision:** Run Qwen (`Qwen4-35B-A3B` or `Qwen3.8-27B`) on a Google Colab G4 (96 GB RTX PRO 6000) via vLLM with prefix caching enabled, connected privately to the `e2-medium` VM over Tailscale. Treat Colab strictly as stateless compute; store zero persistent data on Colab.
+- **Why:** Qwen handles all code development and local inference faster and cleaner than Llama, funded 100% by existing Ultra compute units, while staying stateless makes the 24-hour Colab reset painless.
+
+### D-049 — Four-Leg Multi-AI Role Split
+- **Date:** `2026-12-25`
+- **Who:** `SK & AI (Gemini) — Approved by SK`
+- **Code / Artifact Touched:** `openclaw/routing`, `openclaw.json`
+- **Decision:** Lock explicit roles across all four legs wired off OpenClaw:
+  - Qwen (Colab G4): All code development and heavy local inference.
+  - Gemini (AI Studio) & Antigravity (AG): Project management, architecture, OKF specs, and automatic cloud fallback if Colab sleeps.
+  - Grok (xAI API): Research cross-checks and audio/video workflow (prompts capped under 200K tokens to avoid 2x long-context billing).
+  - Web Browser VM: Dedicated fourth leg for live online web research.
+- **Why:** Uses existing pre-purchased credits (£30 AI Studio, £20 Grok, Ultra units, existing Browser VM) with clean separation of concerns so coding never drifts from architecture.
+
+### D-050 — Parallel Correlation-ID Fan-Out & Branch Timeouts
+- **Date:** `2026-12-25`
+- **Who:** `SK & AI (Gemini) — Approved by SK`
+- **Code / Artifact Touched:** `openclaw/orchestrator`
+- **Decision:** OpenClaw splits queries and subqueries across the four legs in parallel and reassembles results via correlation IDs, enforcing hard per-branch timeouts (especially on the Web Browser VM).
+- **Why:** Keeps total latency bound to the fastest returning branches and prevents a hanging website on the Browser VM from stalling the entire turn.
+
+### D-051 — Hard Output & Diagram Rules
+- **Date:** `2026-12-25`
+- **Who:** `SK & AI (Gemini) — Approved by SK`
+- **Code / Artifact Touched:** All docs and session outputs
+- **Decision:** Never use ASCII art, grids, or tables. Render all architecture diagrams as proper visual graphics.
+- **Why:** User preference and readability.
+
+### D-052 — Live Bring-Up Verification: 4-Leg Routing, Parallel Fan-Out, D-028 SurrealDB Hook, Failover & Colab Bounce (`[E2E-PROVEN]`)
+- **Date:** `2026-12-26`
+- **Who:** `SK & AI (Gemini) — Approved by SK`
+- **Code / Artifact Touched:** `/opt/abby-edge/server.js`, `/etc/systemd/system/abby-edge.service.d/abby-reef.conf`, `/etc/abby-reef/.env`, `/etc/abby-reef/surrealdb.env`, `abby-edge/server.js`
+- **Decision:** Promote the clean-sheet `claw-vm` (`e2-medium`, 4 GiB swap, 58 GB disk) and `abby-edge` gateway to `[E2E-PROVEN]` across Blocks 1–6: persistent SurrealKV (`abby_reef.reef`, table `adhesive_token` on `127.0.0.1:8000`), four active legs (`qwen4-35b-a3b` on Colab G4 over userspace Tailscale, Gemini AI Studio, Grok xAI with 200K-token guard, and Cloud Run `gemini-browser-agent`), concurrent `X-Correlation-Id` fan-out (`POST /fanout`, 25s Browser / 30s LLM hard timeouts, proven on `corr-block5-20261226T125141Z`), strict `D-028` persistence ordering (`sequence: 1` History `8812` committed before `sequence: 2` Cache `8811` and `sequence: 3+` subject-first adhesive fact tokens with SHA-256 + Drive URI pointers only), automatic Leg 2 Gemini failover (`corr-failover-20261226T125934Z`), and zero-config Colab G4 bounce recovery in 714 ms (`corr-bounce-20261226T130102Z`).
+- **Why:** Locks a reproducible, disk-durable four-leg orchestration baseline within existing credits before wiring the Wire Contract v1.2 mobile endpoints and auditing the post-`0059947` Android client pass.
+
+### D-053 — Pre-`/v1/*` Edge & SurrealDB Hardening: Parameterized `/rpc` Writes, Single-Table Indexes, Dedicated SSE Pool, Qwen Fast-Probe Circuit Breaker & Configurable `maxTokens`
+- **Date:** `2026-12-26`
+- **Who:** `SK & AI (Gemini) — Approved by SK`
+- **Code / Artifact Touched:** `AG/okf/.okf/decision-log.md`, `abby-edge/server.js`, `abby-edge/test_d053_slice.js`, `/opt/abby-edge/server.js`, SurrealDB `abby_reef.reef` (`adhesive_token` indexes), `/usr/local/bin/abbey`
+- **Decision:** Harden `abby-edge` and SurrealDB ahead of full Wire Contract v1.2 mobile routing while keeping `D-028` single-table (`adhesive_token`) and History-first invariants intact: (1) replace raw JSON string concatenation in `CREATE adhesive_token CONTENT` with bound variables over SurrealDB `POST /rpc`, normalize indexable fields across `history` (`8812`), `cache` (`8811`), and `subject_fact`, and define single-table B-tree indexes plus BM25 `reef_analyzer` full-text index `idx_reef_ft` on `searchText` (rejecting separate relational/normalized tables and multi-facet rollback transactions that would risk losing `8812` history); (2) carve `GET /v1/events` SSE streams onto a dedicated `sseInFlight` counter (`MAX_SSE_CLIENTS=4`, 20s heartbeat, live `reef.turn.committed` events) completely separate from `MAX_INFLIGHT=8`; (3) add a 2.5s TCP connect probe and 2-failure / 60s cooldown circuit breaker on Colab Leg 1 (`qwen`) so an offline Colab runtime fails fast without stalling worker slots for 30s; and (4) raise default `maxTokens` from 512 to 1024 (configurable `[64, 4096]`) across Qwen, Gemini, and Grok.
+- **Why:** Closes the four real failure modes surfaced by the 26 Dec multi-engine architecture assessment (raw SurrealQL JSON interpolation, SSE slot starvation under `MAX_INFLIGHT=8`, 30s Colab Tailscale stalls, and 512-token mid-word truncation) with 1:1 local automated tests and zero credit bloat.
+
+### D-054 — Pre-`/v1/*` Runtime Polish: SSE Dirty-Drop Socket Reclaim, HTTP `/health` Colab Probe & Deadline-Aware LLM Timeout Scaling
+- **Date:** `2026-12-26`
+- **Who:** `SK & AI (Gemini) — Approved by SK`
+- **Code / Artifact Touched:** `AG/okf/.okf/decision-log.md`, `abby-edge/server.js`, `abby-edge/test_d054_slice.js`, `/opt/abby-edge/server.js`, `/usr/local/bin/abbey`
+- **Decision:** Close the three concrete runtime polish items surfaced by the 3-engine `D-053` checkpoint audit before opening `D-055` (`/v1/*` mobile routes): (1) harden `/v1/events` SSE streams against dirty mobile radio drops (5G/Wi-Fi transitions without TCP `FIN`) by arming `req.socket.setKeepAlive(true, 15000)` + `setNoDelay(true)` and forcing `!res.write(...)` heartbeat flush failures or socket write errors to invoke `res.destroy()` and immediately decrement `sseInFlight` once; (2) replace the raw TCP connect probe on Colab Leg 1 (`qwen`) with a 2.5s HTTP `GET /health` check against `colab-qwen-g4:8000/health` (falling back to `/v1/models` only on HTTP 404) so wedged vLLM/CUDA processes or proxy edges with open TCP ports still fail fast into the 60s circuit breaker; and (3) scale per-leg LLM timeouts deterministically from `30000ms` (`<=1536` tokens) up to `60000ms` (`4096` tokens) while scaling the ThinkPad `abbey` CLI socket timeout to match.
+- **Why:** Prevents zombie mobile sockets from exhausting the 4-slot SSE pool, eliminates tunnel/open-port false positives when Colab vLLM is unhealthy, and stops high-token (`>1536..4096`) decode runs from clipping against a fixed 30s timeout.
+
+### D-055 — Three-Stage Gated CR Coding Workflow (Gemini Pre-Pass -> Qwen Coding -> Gemini Gate Review)
+- **Date:** `2026-12-26`
+- **Who:** `SK & AI (Gemini) — Approved by SK`
+- **Code / Artifact Touched:** `AG/okf/.okf/decision-log.md`, `okf/requirements/abby-cr-gemini-qwen-gated-workflow.yaml`, `abby-edge/cr_workflow.js`, `abby-edge/server.js`, `abby-edge/test_d055_workflow.js`, `/opt/abby-edge/cr_workflow.js`, `/opt/abby-edge/server.js`, `/usr/local/bin/abbey`
+- **Decision:** Add a single-pass gated CR development workflow (`POST /workflow/cr`, alias `POST /v1/workflows/cr`, 128 KB body limit, and `abbey --cr` CLI mode) executing three sequential stages under one shared `correlationId`: (1) Stage 1 (`gemini_prepass`, 35s cap) sends `(cr, requirement)` to Leg 2 Gemini (`responseMimeType: application/json`) for functional review, edge-case augmentation, and verifiable `acceptanceCriteria`; (2) Stage 2 (`qwen_coding`, 90s cap, default `4096` tokens, `<think>` stripped, unclosed `<think>` detected) sends `(cr, augmentedRequirement, acceptanceCriteria)` exclusively to Leg 1 Qwen on Colab G4 with automatic Gemini coder fallback disabled so Gemini never grades its own code; and (3) Stage 3 (`gemini_gate_review`, 40s cap, fail-closed JSON validation) audits Qwen's `codeArtifact` back through Leg 2 Gemini against `acceptanceCriteria`. Passing runs return `workflowStatus: "PASSED"` with the verified code; rejections or stage faults fail closed without hidden retry loops and return `workflowStatus: "STEP_FAILED"` (`failedStage` identified) bundled with the upgraded requirement, draft code, unmet criteria, defects, and remediation feedback, while committing the full turn to SurrealDB `adhesive_token` in strict `D-028` History-first (`8812` -> `8811` -> `subject_fact`) order.
+- **Why:** Automates SK's Gemini-review + Qwen-coding pipeline end to end behind Abby while preserving reviewer independence, zero hidden token-burn loops, and an actionable failure dossier whenever a step fails.
+
+### D-057 — Bind `Abby-reef-claw` GitHub Repository, Extract Standalone Python Modules, Snapshot Redacted Reef Configs & Enforce Pre-Commit Secret/OKF Gate
+- **Date:** `2026-12-26`
+- **Who:** `SK & AI (Gemini) — Directed by SK`
+- **Code / Artifact Touched:** `.gitignore`, `.okf/decision-log.md`, `abby-edge/package.json`, `python/abbey_client.py`, `python/reef_config_redactor.py`, `python/test_abbey_python.py`, `cli/abbey`, `scripts/verify_okf_checkin_gate.py`, `infra/claw-vm/*`
+- **Decision:** Bind the local `~/projects/abbyreef` workspace non-destructively to `https://github.com/kittysilkgirl-ctrl/Abby-reef-claw.git`, unify `.okf/decision-log.md` at the repository root, extract the embedded `abbey` Python client into standalone unit-tested Python modules (`python/abbey_client.py`, `python/reef_config_redactor.py`, `python/test_abbey_python.py`) backed by tracked launcher `cli/abbey`, export sanitized/redacted `claw-vm` Reef configurations (`Caddyfile`, systemd units, `openclaw.redacted.json`, `.env.example` templates) into `infra/claw-vm/`, and install `scripts/verify_okf_checkin_gate.py` as `.git/hooks/pre-commit` to block commits lacking ADR entries, passing Node/Python unit tests, or zero-secret verification.
+- **Why:** Puts all Reef configuration, Python tooling, `abby-edge` workflow code, and OKF specs under clean GitHub version control in `Abby-reef-claw.git` without risking credential leaks or overwriting existing remote history.

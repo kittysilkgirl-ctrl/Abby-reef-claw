@@ -1,0 +1,24 @@
+[Unit]
+Description=OpenClaw Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=claw
+WorkingDirectory=/home/claw
+Environment=HOME=/home/claw
+Environment=NODE_OPTIONS=--max-old-space-size=1024
+EnvironmentFile=/home/claw/.openclaw/gateway.env
+ExecStartPre=+/usr/local/bin/claw-fetch-secrets
+ExecStart=/usr/local/bin/openclaw gateway run --bind loopback --port 18789 --auth token
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/home/claw
+MemoryMax=1600M
+
+[Install]
+WantedBy=multi-user.target

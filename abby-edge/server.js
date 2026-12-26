@@ -1,0 +1,1028 @@
+'use strict';
+const http = require('http');
+const crypto = require('crypto');
+const { normalizeCrText, executeCrWorkflow } = require('./cr_workflow.js');
+
+const STOP_WORDS = new Set([
+  'about', 'after', 'again', 'against', 'also', 'because', 'been', 'before', 'being', 'between', 'both',
+  'concise', 'confirm', 'could', 'direct', 'directly', 'does', 'doing', 'during', 'each', 'from', 'further',
+  'have', 'having', 'here', 'into', 'just', 'more', 'most', 'once', 'only', 'other', 'over', 'page', 'please',
+  'read', 'reply', 'return', 'same', 'sentence', 'should', 'some', 'such', 'than', 'that', 'their', 'them',
+  'then', 'there', 'these', 'they', 'this', 'those', 'through', 'under', 'until', 'very', 'what', 'when',
+  'where', 'which', 'while', 'with', 'without', 'would', 'your'
+]);
+
+const REEF_INDEX_STATEMENTS_V3 = [
+  'DEFINE INDEX IF NOT EXISTS idx_facet_seq ON TABLE adhesive_token FIELDS facet, sequence;',
+  'DEFINE INDEX IF NOT EXISTS idx_corr ON TABLE adhesive_token FIELDS correlationId;',
+  'DEFINE INDEX IF NOT EXISTS idx_history_link ON TABLE adhesive_token FIELDS historyId;',
+  'DEFINE INDEX IF NOT EXISTS idx_query_sha ON TABLE adhesive_token FIELDS querySha256;',
+  'DEFINE INDEX IF NOT EXISTS idx_subject ON TABLE adhesive_token FIELDS subject;',
+  'DEFINE ANALYZER IF NOT EXISTS reef_analyzer TOKENIZERS blank, class, camel, punct FILTERS lowercase, snowball(english);',
+  'DEFINE INDEX IF NOT EXISTS idx_reef_ft ON TABLE adhesive_token FIELDS searchText FULLTEXT ANALYZER reef_analyzer BM25;'
+];
+
+const REEF_FT_FALLBACK_V2 =
+  'DEFINE INDEX IF NOT EXISTS idx_reef_ft ON TABLE adhesive_token FIELDS searchText SEARCH ANALYZER reef_analyzer BM25;';
+
+const LLM_TIMEOUT_SCALE_THRESHOLD_TOKENS = 1536;
+
+function sha256Hex(v) {
+  return crypto.createHash('sha256').update(String(v || ''), 'utf8').digest('hex');
+}
+
+function timingSafeEqualStr(a, b) {
+  const ab = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
+  if (ab.length !== bb.length) {
+    crypto.timingSafeEqual(ab, ab);
+    return false;
+  }
+  return crypto.timingSafeEqual(ab, bb);
+}
+
+function clampInt(raw, fallback, minVal, maxVal) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  const rounded = Math.trunc(n);
+  if (rounded < minVal) return minVal;
+  if (rounded > maxVal) return maxVal;
+  return rounded;
+}
+
+function computeLlmTimeoutMs(maxTokens, baseTimeoutMs, maxTimeoutMs, ceilingTokens) {
+  const base = Math.max(50, Number(baseTimeoutMs) || 30000);
+  const cap = Math.max(base, Number(maxTimeoutMs) || 60000);
+  const ceilTok = Math.max(LLM_TIMEOUT_SCALE_THRESHOLD_TOKENS + 1, Number(ceilingTokens) || 4096);
+  if (!Number.isFinite(maxTokens) || maxTokens <= LLM_TIMEOUT_SCALE_THRESHOLD_TOKENS) {
+    return base;
+  }
+  const ratio = Math.min(
+    1,
+    (maxTokens - LLM_TIMEOUT_SCALE_THRESHOLD_TOKENS) / (ceilTok - LLM_TIMEOUT_SCALE_THRESHOLD_TOKENS)
+  );
+  return Math.min(cap, base + Math.ceil(ratio * (cap - base)));
+}
+
+function sanitizeMediaPointers(list) {
+  if (!Array.isArray(list)) return [];
+  return list.slice(0, 16).map(function (m) {
+    if (!m || typeof m !== 'object') return null;
+    const driveUri = typeof m.driveUri === 'string' ? m.driveUri.slice(0, 512) : '';
+    const hash = (typeof m.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(m.sha256))
+      ? m.sha256.toLowerCase()
+      : (m.rawBase64 ? sha256Hex(m.rawBase64) : '');
+    if (!hash && !driveUri) return null;
+    return {
+      sha256: hash,
+      driveUri: driveUri,
+      mimeType: String(m.mimeType || 'application/octet-stream').slice(0, 120)
+    };
+  }).filter(Boolean);
+}
+
+function extractGeminiTextParts(d) {
+  const parts = d && d.candidates && d.candidates[0] && d.candidates[0].content && d.candidates[0].content.parts;
+  if (!Array.isArray(parts)) return '';
+  const nonThought = parts.filter(function (p) { return p && !p.thought && typeof p.text === 'string'; });
+  const chosen = nonThought.length ? nonThought : parts;
+  return chosen.map(function (p) { return (p && p.text) || ''; }).join('').trim();
+}
+
+function extractSubjectFacts(queryText, branchList, explicitSubjects) {
+  const combined = [queryText].concat(branchList.filter(function (b) { return b.ok; }).map(function (b) { return b.reply; })).join('\n');
+  const sentences = combined.split(/[\n.!?]+/).map(function (s) { return s.trim(); }).filter(function (s) { return s.length > 8; });
+  const subjects = [];
+  const seen = new Set();
+
+  function addSubj(raw) {
+    const clean = String(raw || '').trim().replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9._/-]+$/g, '');
+    const key = clean.toLowerCase();
+    if (clean.length < 3 || STOP_WORDS.has(key) || seen.has(key)) return;
+    seen.add(key);
+    subjects.push(clean);
+  }
+
+  if (Array.isArray(explicitSubjects)) explicitSubjects.forEach(addSubj);
+  (queryText.match(/\b[A-Z][A-Za-z0-9._/-]{2,}(?:\s+[A-Z][A-Za-z0-9._/-]{2,}){0,2}\b/g) || []).forEach(addSubj);
+  if (!subjects.length) {
+    (queryText.toLowerCase().match(/[a-z][a-z0-9_-]{3,}/g) || [])
+      .filter(function (w) { return !STOP_WORDS.has(w); })
+      .slice(0, 3)
+      .forEach(addSubj);
+  }
+  if (!subjects.length) subjects.push('general_turn');
+
+  return subjects.slice(0, 5).map(function (subj) {
+    const sLow = subj.toLowerCase();
+    const rel = sentences.filter(function (line) { return line.toLowerCase().indexOf(sLow) !== -1; }).slice(0, 4);
+    const scope = rel.length ? rel.join(' ') : combined.slice(0, 600);
+    const counts = {};
+    (scope.toLowerCase().match(/[a-z][a-z0-9_-]{3,}/g) || []).forEach(function (w) {
+      if (!STOP_WORDS.has(w) && w !== sLow) counts[w] = (counts[w] || 0) + 1;
+    });
+    const keywords = Object.keys(counts).sort(function (a, b) { return counts[b] - counts[a]; }).slice(0, 8);
+    const facts = (rel.length ? rel : sentences.slice(0, 2)).map(function (f) { return f.slice(0, 280); });
+    return { subject: subj, keywords: keywords, facts: facts };
+  });
+}
+
+async function probeQwenHealth(healthUrl, modelsFallbackUrl, apiKey, timeoutMs) {
+  const signal = AbortSignal.timeout(timeoutMs);
+  const headers = { 'Accept': 'application/json, text/plain, */*' };
+  if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
+
+  async function fetchProbe(targetUrl) {
+    let r;
+    try {
+      r = await fetch(targetUrl, { method: 'GET', headers: headers, signal: signal });
+    } catch (e) {
+      const isTo = Boolean(e && (e.name === 'TimeoutError' || e.name === 'AbortError'));
+      if (isTo) throw new Error('qwen_health_timeout_' + timeoutMs + 'ms');
+      const code = e && e.cause && e.cause.code ? String(e.cause.code) : 'unreachable';
+      throw new Error('qwen_health_' + code);
+    }
+    try {
+      await r.text();
+    } catch (e) {}
+    return r.status;
+  }
+
+  let status = await fetchProbe(healthUrl);
+  if (status === 404 && modelsFallbackUrl && modelsFallbackUrl !== healthUrl) {
+    status = await fetchProbe(modelsFallbackUrl);
+  }
+  if (status < 200 || status >= 300) {
+    throw new Error('qwen_health_http_' + status);
+  }
+  return true;
+}
+
+function buildConfig(env, overrides) {
+  const e = env || process.env;
+  const o = overrides || {};
+  const surrealBind = o.surrealBind || e.SURREAL_BIND || '127.0.0.1:8000';
+  const vllmBase = (o.vllmBaseUrl || e.VLLM_BASE_URL || 'http://colab-qwen-g4:8000/v1').replace(/\/+$/, '');
+  const vllmParsed = new URL(vllmBase);
+  const baseLlmTimeout = o.llmTimeoutMs || Number(e.ABBY_LLM_TIMEOUT_MS || 30000);
+  const maxLlmTimeout = o.llmMaxTimeoutMs || Number(e.ABBY_LLM_MAX_TIMEOUT_MS || Math.max(baseLlmTimeout, 60000));
+  return {
+    host: o.host || '127.0.0.1',
+    port: o.port !== undefined ? o.port : Number(e.ABBY_EDGE_PORT || 8790),
+    gatewayUrl: o.gatewayUrl || 'http://127.0.0.1:18789/v1/chat/completions',
+    vllmUrl: vllmBase + '/chat/completions',
+    vllmHealthUrl: o.vllmHealthUrl || e.ABBY_QWEN_HEALTH_URL || (vllmParsed.origin + '/health'),
+    vllmModelsUrl: vllmBase + '/models',
+    geminiBaseUrl: o.geminiBaseUrl || 'https://generativelanguage.googleapis.com/v1beta/models',
+    grokUrl: o.grokUrl || 'https://api.x.ai/v1/chat/completions',
+    qwenModel: o.qwenModel || e.ABBY_QWEN_MODEL || 'qwen4-35b-a3b',
+    geminiModel: o.geminiModel || e.ABBY_GEMINI_MODEL || 'gemini-3.8-flash',
+    grokModel: o.grokModel || e.ABBY_GROK_MODEL || 'grok-4.3',
+    surrealRpcUrl: o.surrealRpcUrl || ('http://' + surrealBind + '/rpc'),
+    surrealNs: o.surrealNs || 'abby_reef',
+    surrealDb: o.surrealDb || 'reef',
+    sessionKey: 'agent:main:abbyreef',
+    maxQuery: 8000,
+    maxBody: 65536,
+    maxWorkflowBody: o.maxWorkflowBody || 131072,
+    maxCrChars: o.maxCrChars || 48000,
+    maxRequirementChars: o.maxRequirementChars || 24000,
+    workflowStage1TimeoutMs: o.workflowStage1TimeoutMs || Number(e.ABBY_WF_STAGE1_MS || 35000),
+    workflowStage2TimeoutMs: o.workflowStage2TimeoutMs || Number(e.ABBY_WF_STAGE2_MS || 90000),
+    workflowStage3TimeoutMs: o.workflowStage3TimeoutMs || Number(e.ABBY_WF_STAGE3_MS || 40000),
+    maxInflight: o.maxInflight || Number(e.ABBY_MAX_INFLIGHT || 8),
+    maxSseClients: o.maxSseClients || Number(e.ABBY_MAX_SSE || 4),
+    sseHeartbeatMs: o.sseHeartbeatMs || Number(e.ABBY_SSE_HEARTBEAT_MS || 20000),
+    sseTcpKeepAliveMs: o.sseTcpKeepAliveMs || Number(e.ABBY_SSE_KEEPALIVE_MS || 15000),
+    llmTimeoutMs: baseLlmTimeout,
+    llmMaxTimeoutMs: Math.max(baseLlmTimeout, maxLlmTimeout),
+    browserTimeoutMs: o.browserTimeoutMs || Number(e.ABBY_BROWSER_TIMEOUT_MS || 25000),
+    gatewayTimeoutMs: o.gatewayTimeoutMs || 45000,
+    surrealTimeoutMs: o.surrealTimeoutMs || 5000,
+    qwenConnectTimeoutMs: o.qwenConnectTimeoutMs || Number(e.ABBY_QWEN_CONNECT_MS || 2500),
+    qwenCbThreshold: o.qwenCbThreshold || Number(e.ABBY_QWEN_CB_THRESHOLD || 2),
+    qwenCbCooldownMs: o.qwenCbCooldownMs || Number(e.ABBY_QWEN_CB_COOLDOWN_MS || 60000),
+    defaultMaxTokens: clampInt(o.defaultMaxTokens || e.ABBY_DEFAULT_MAX_TOKENS, 1024, 64, 4096),
+    maxTokensCeiling: clampInt(o.maxTokensCeiling || e.ABBY_MAX_TOKENS_CEILING, 4096, 256, 8192),
+    grokCharCap: 600000,
+    clientToken: o.clientToken !== undefined ? o.clientToken : (e.ABBY_EDGE_TOKEN || ''),
+    gatewayToken: o.gatewayToken !== undefined ? o.gatewayToken : (e.OPENCLAW_GATEWAY_TOKEN || ''),
+    vllmKey: o.vllmKey !== undefined ? o.vllmKey : (e.VLLM_API_KEY || ''),
+    geminiKey: o.geminiKey !== undefined ? o.geminiKey : (e.GEMINI_API_KEY || ''),
+    xaiKey: o.xaiKey !== undefined ? o.xaiKey : (e.XAI_API_KEY || ''),
+    browserUrl: o.browserUrl !== undefined ? o.browserUrl : (e.BROWSER_AGENT_URL || ''),
+    browserToken: o.browserToken !== undefined ? o.browserToken : (e.AGENT_ACCESS_TOKEN || ''),
+    surrealUser: o.surrealUser !== undefined ? o.surrealUser : (e.SURREAL_USER || 'root'),
+    surrealPass: o.surrealPass !== undefined ? o.surrealPass : (e.SURREAL_PASS || ''),
+    nowFn: o.nowFn || Date.now,
+    quietLogs: Boolean(o.quietLogs)
+  };
+}
+
+function createEdgeApp(overrides) {
+  const cfg = buildConfig(process.env, overrides);
+  let inFlight = 0;
+  let sseInFlight = 0;
+  let eventSeq = 0;
+  const sseClients = new Set();
+  const qwenCircuit = { failures: 0, openUntil: 0, lastError: '' };
+
+  function logLine(status, correlationId, startedAt, extra) {
+    if (cfg.quietLogs) return;
+    console.log(JSON.stringify(Object.assign({
+      ts: new Date(cfg.nowFn()).toISOString(),
+      correlationId: correlationId || '',
+      status: status,
+      durationMs: cfg.nowFn() - startedAt
+    }, extra || {})));
+  }
+
+  function sendJson(res, status, obj, correlationId, startedAt, extra) {
+    const body = JSON.stringify(obj);
+    const headers = { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) };
+    if (correlationId) headers['X-Correlation-Id'] = correlationId;
+    res.writeHead(status, headers);
+    res.end(body);
+    logLine(status, correlationId, startedAt, extra);
+  }
+
+  function authorised(req) {
+    if (!cfg.clientToken) return false;
+    const h = req.headers.authorization || '';
+    if (h.indexOf('Bearer ') !== 0) return false;
+    return timingSafeEqualStr(h.slice(7), cfg.clientToken);
+  }
+
+  function resolveMaxTokens(spec, topMaxTokens) {
+    const candidate = (spec && typeof spec === 'object' && (spec.maxTokens || spec.max_tokens))
+      ? (spec.maxTokens || spec.max_tokens)
+      : topMaxTokens;
+    return clampInt(candidate, cfg.defaultMaxTokens, 64, cfg.maxTokensCeiling);
+  }
+
+  function emitSseEvent(eventName, payload) {
+    eventSeq += 1;
+    const cursor = 'evt-' + cfg.nowFn() + '-' + eventSeq;
+    const frame = 'id: ' + cursor + '\nevent: ' + eventName + '\ndata: ' + JSON.stringify(payload) + '\n\n';
+    Array.from(sseClients).forEach(function (entry) {
+      if (!entry.writeBroadcast(frame)) {
+        entry.cleanup('broadcast_write_throw');
+      }
+    });
+    return cursor;
+  }
+
+  async function surrealQuery(sqlText, vars) {
+    if (!cfg.surrealPass) throw new Error('surreal_unconfigured');
+    const auth = Buffer.from(cfg.surrealUser + ':' + cfg.surrealPass).toString('base64');
+    const scopedSql = 'USE NS ' + cfg.surrealNs + ' DB ' + cfg.surrealDb + ';\n' + sqlText;
+    const rpcBody = JSON.stringify({
+      id: 1,
+      method: 'query',
+      params: [scopedSql, vars || {}]
+    });
+    const r = await fetch(cfg.surrealRpcUrl, {
+      method: 'POST',
+      headers: {
+        'Authorization': 'Basic ' + auth,
+        'Surreal-NS': cfg.surrealNs,
+        'Surreal-DB': cfg.surrealDb,
+        'Accept': 'application/json',
+        'Content-Type': 'application/json'
+      },
+      body: rpcBody,
+      signal: AbortSignal.timeout(cfg.surrealTimeoutMs)
+    });
+    if (!r.ok) throw new Error('surreal_http_' + r.status);
+    const rpcData = await r.json();
+    if (rpcData && rpcData.error) {
+      throw new Error('surreal_rpc:' + String(rpcData.error.message || rpcData.error.code || 'err').slice(0, 120));
+    }
+    const statements = Array.isArray(rpcData)
+      ? rpcData
+      : (rpcData && Array.isArray(rpcData.result) ? rpcData.result : []);
+    const bad = statements.find(function (s) { return s && s.status && s.status !== 'OK'; });
+    if (bad) {
+      throw new Error('surreal_err:' + String(bad.result || bad.detail || 'err').slice(0, 120));
+    }
+    return statements;
+  }
+
+  async function ensureReefIndexes() {
+    if (!cfg.surrealPass) return { indexed: false, reason: 'surreal_unconfigured' };
+    await surrealQuery(
+      'UPDATE adhesive_token SET ' +
+      'historyId = historyId ?? $emptyStr, ' +
+      'querySha256 = querySha256 ?? $emptyStr, ' +
+      'subject = subject ?? $emptyStr, ' +
+      'keywords = keywords ?? $emptyArr, ' +
+      'searchText = searchText ?? $emptyStr ' +
+      'WHERE historyId IS NONE OR querySha256 IS NONE OR subject IS NONE OR keywords IS NONE OR searchText IS NONE;',
+      { emptyStr: '', emptyArr: [] }
+    );
+    for (let i = 0; i < REEF_INDEX_STATEMENTS_V3.length; i += 1) {
+      const stmt = REEF_INDEX_STATEMENTS_V3[i];
+      try {
+        await surrealQuery(stmt, {});
+      } catch (err) {
+        if (stmt.indexOf('FULLTEXT ANALYZER') !== -1) {
+          await surrealQuery(REEF_FT_FALLBACK_V2, {});
+        } else {
+          throw err;
+        }
+      }
+    }
+    return { indexed: true };
+  }
+
+  async function commitD028Reef(correlationId, routeName, queryText, branchList, stitchedReply, mediaPointers, explicitSubjects) {
+    const qHash = sha256Hex(queryText);
+    const clusters = extractSubjectFacts(queryText, branchList, explicitSubjects);
+    const committedIso = new Date(cfg.nowFn()).toISOString();
+    const subjectNames = clusters.map(function (c) { return c.subject; });
+
+    // D-028 Invariant: sequence=1 (history, portRole 8812) commits independently to disk FIRST.
+    const historyDoc = {
+      facet: 'history',
+      portRole: 8812,
+      sequence: 1,
+      correlationId: correlationId,
+      historyId: '',
+      route: routeName,
+      querySha256: qHash,
+      query: queryText.slice(0, 2000),
+      subject: subjectNames[0] || 'general_turn',
+      subjects: subjectNames,
+      keywords: [],
+      searchText: queryText.slice(0, 2000),
+      mediaPointers: mediaPointers,
+      branches: branchList.map(function (b) {
+        return {
+          leg: b.leg,
+          ok: b.ok,
+          status: b.status,
+          durationMs: b.durationMs,
+          timeoutMs: b.timeoutMs,
+          outputSha256: sha256Hex(b.reply || b.error || ''),
+          preview: String(b.reply || b.error || '').slice(0, 400)
+        };
+      }),
+      committedAt: committedIso
+    };
+
+    const histStatements = await surrealQuery('CREATE adhesive_token CONTENT $doc;', { doc: historyDoc });
+    const lastRes = histStatements.length ? histStatements[histStatements.length - 1].result : null;
+    const histRec = Array.isArray(lastRes) ? lastRes[0] : lastRes;
+    const historyId = (histRec && histRec.id) ? String(histRec.id) : '';
+
+    // Sequence=2 (cache, portRole 8811) + Sequence=3+ (subject_fact) bound via $doc0..$docN
+    const cacheDoc = {
+      facet: 'cache',
+      portRole: 8811,
+      sequence: 2,
+      correlationId: correlationId,
+      historyId: historyId,
+      querySha256: qHash,
+      replySha256: sha256Hex(stitchedReply),
+      replyPreview: String(stitchedReply || '').slice(0, 2000),
+      subject: subjectNames[0] || 'general_turn',
+      keywords: [],
+      searchText: '',
+      okLegs: branchList.filter(function (b) { return b.ok; }).map(function (b) { return b.leg; }),
+      mediaPointers: mediaPointers,
+      committedAt: committedIso
+    };
+
+    const batchVars = { doc0: cacheDoc };
+    let batchSql = 'CREATE adhesive_token CONTENT $doc0;\n';
+    clusters.forEach(function (c, idx) {
+      const varName = 'doc' + (idx + 1);
+      batchVars[varName] = {
+        facet: 'subject_fact',
+        sequence: 3 + idx,
+        correlationId: correlationId,
+        historyId: historyId,
+        querySha256: qHash,
+        subject: c.subject,
+        keywords: c.keywords,
+        facts: c.facts,
+        searchText: [c.subject].concat(c.keywords, c.facts).join(' ').slice(0, 2000),
+        mediaPointers: mediaPointers,
+        committedAt: committedIso
+      };
+      batchSql += 'CREATE adhesive_token CONTENT $' + varName + ';\n';
+    });
+
+    await surrealQuery(batchSql, batchVars);
+    emitSseEvent('reef.turn.committed', {
+      correlationId: correlationId,
+      route: routeName,
+      historyId: historyId,
+      subjectCount: clusters.length,
+      committedAt: committedIso
+    });
+    return { committed: true, historyId: historyId, subjectCount: clusters.length };
+  }
+
+  async function invokeQwenRaw(prompt, maxTokens, timeoutMs, correlationId, temperature) {
+    const t0 = cfg.nowFn();
+    if (!cfg.vllmKey) {
+      return { leg: 'qwen', ok: false, status: 'error', timeoutMs: timeoutMs, durationMs: 0, error: 'vllm_key_missing' };
+    }
+    const now = cfg.nowFn();
+    if (now < qwenCircuit.openUntil) {
+      const retrySec = Math.max(1, Math.ceil((qwenCircuit.openUntil - now) / 1000));
+      return {
+        leg: 'qwen',
+        ok: false,
+        status: 'circuit_open',
+        timeoutMs: timeoutMs,
+        durationMs: cfg.nowFn() - t0,
+        error: 'qwen_circuit_open_retry_' + retrySec + 's'
+      };
+    }
+    try {
+      await probeQwenHealth(cfg.vllmHealthUrl, cfg.vllmModelsUrl, cfg.vllmKey, cfg.qwenConnectTimeoutMs);
+      qwenCircuit.failures = 0;
+      qwenCircuit.openUntil = 0;
+      qwenCircuit.lastError = '';
+    } catch (probeErr) {
+      qwenCircuit.failures += 1;
+      qwenCircuit.lastError = String((probeErr && probeErr.message) || 'qwen_health_unreachable');
+      if (qwenCircuit.failures >= cfg.qwenCbThreshold) {
+        qwenCircuit.openUntil = cfg.nowFn() + cfg.qwenCbCooldownMs;
+      }
+      return {
+        leg: 'qwen',
+        ok: false,
+        status: 'unreachable',
+        timeoutMs: cfg.qwenConnectTimeoutMs,
+        durationMs: cfg.nowFn() - t0,
+        error: qwenCircuit.lastError
+      };
+    }
+
+    try {
+      const payload = {
+        model: cfg.qwenModel,
+        stream: false,
+        max_tokens: maxTokens,
+        messages: [{ role: 'user', content: prompt }]
+      };
+      if (typeof temperature === 'number') payload.temperature = temperature;
+      const r = await fetch(cfg.vllmUrl, {
+        method: 'POST',
+        headers: {
+          'Authorization': 'Bearer ' + cfg.vllmKey,
+          'Content-Type': 'application/json',
+          'X-Correlation-Id': correlationId
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (!r.ok) throw new Error('qwen_http_' + r.status);
+      const d = await r.json();
+      const m = d && d.choices && d.choices[0] && d.choices[0].message;
+      const raw = String((m && (m.content || m.reasoning_content)) || '');
+      const text = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim() || raw.trim();
+      if (!text) throw new Error('qwen_empty');
+      return {
+        leg: 'qwen',
+        ok: true,
+        status: 'ok',
+        timeoutMs: timeoutMs,
+        durationMs: cfg.nowFn() - t0,
+        rawText: raw,
+        reply: text
+      };
+    } catch (e) {
+      const isTo = Boolean(e && (e.name === 'TimeoutError' || e.name === 'AbortError'));
+      return {
+        leg: 'qwen',
+        ok: false,
+        status: isTo ? 'timeout' : 'error',
+        timeoutMs: timeoutMs,
+        durationMs: cfg.nowFn() - t0,
+        error: isTo ? ('branch_timeout_' + timeoutMs + 'ms') : String((e && e.message) || 'branch_error')
+      };
+    }
+  }
+
+  async function invokeGeminiCall(opts) {
+    const t0 = cfg.nowFn();
+    const timeoutMs = opts.timeoutMs;
+    try {
+      if (!cfg.geminiKey) throw new Error('gemini_key_missing');
+      const u = cfg.geminiBaseUrl + '/' + encodeURIComponent(cfg.geminiModel) + ':generateContent?key=' + encodeURIComponent(cfg.geminiKey);
+      const genCfg = { maxOutputTokens: opts.maxTokens };
+      if (opts.responseMimeType) genCfg.responseMimeType = opts.responseMimeType;
+      if (typeof opts.temperature === 'number') genCfg.temperature = opts.temperature;
+      const r = await fetch(u, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Correlation-Id': opts.correlationId },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: opts.prompt }] }],
+          generationConfig: genCfg
+        }),
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (!r.ok) throw new Error('gemini_http_' + r.status);
+      const d = await r.json();
+      const text = extractGeminiTextParts(d);
+      if (!text) throw new Error('gemini_empty');
+      return { ok: true, status: 'ok', durationMs: cfg.nowFn() - t0, timeoutMs: timeoutMs, text: text };
+    } catch (e) {
+      const isTo = Boolean(e && (e.name === 'TimeoutError' || e.name === 'AbortError'));
+      return {
+        ok: false,
+        status: isTo ? 'timeout' : 'error',
+        durationMs: cfg.nowFn() - t0,
+        timeoutMs: timeoutMs,
+        error: isTo ? ('branch_timeout_' + timeoutMs + 'ms') : String((e && e.message) || 'gemini_error')
+      };
+    }
+  }
+
+  async function runSingleLeg(leg, spec, correlationId, topMaxTokens) {
+    const t0 = cfg.nowFn();
+    const prompt = typeof spec === 'string' ? spec : String((spec && (spec.prompt || spec.query || spec.goal)) || '');
+    const maxTokens = resolveMaxTokens(spec, topMaxTokens);
+    const timeoutMs = leg === 'browser'
+      ? cfg.browserTimeoutMs
+      : computeLlmTimeoutMs(maxTokens, cfg.llmTimeoutMs, cfg.llmMaxTimeoutMs, cfg.maxTokensCeiling);
+    try {
+      if (leg === 'qwen') {
+        const qRes = await invokeQwenRaw(prompt, maxTokens, timeoutMs, correlationId);
+        if (!qRes.ok) return qRes;
+        return { leg: 'qwen', ok: true, status: 'ok', timeoutMs: timeoutMs, durationMs: qRes.durationMs, reply: qRes.reply };
+      }
+      if (leg === 'gemini') {
+        const gRes = await invokeGeminiCall({
+          prompt: prompt,
+          maxTokens: maxTokens,
+          timeoutMs: timeoutMs,
+          correlationId: correlationId
+        });
+        if (!gRes.ok) {
+          return { leg: 'gemini', ok: false, status: gRes.status, timeoutMs: timeoutMs, durationMs: gRes.durationMs, error: gRes.error };
+        }
+        return { leg: 'gemini', ok: true, status: 'ok', timeoutMs: timeoutMs, durationMs: gRes.durationMs, reply: gRes.text };
+      }
+      if (leg === 'grok') {
+        if (!cfg.xaiKey) throw new Error('xai_key_missing');
+        if (prompt.length > cfg.grokCharCap) throw new Error('grok_200k_cap_exceeded');
+        const r = await fetch(cfg.grokUrl, {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer ' + cfg.xaiKey, 'Content-Type': 'application/json', 'X-Correlation-Id': correlationId },
+          body: JSON.stringify({
+            model: cfg.grokModel,
+            stream: false,
+            max_tokens: maxTokens,
+            messages: [{ role: 'user', content: prompt }]
+          }),
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+        if (!r.ok) throw new Error('grok_http_' + r.status);
+        const d = await r.json();
+        const text = String((d && d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content) || '').trim();
+        if (!text) throw new Error('grok_empty');
+        return { leg: leg, ok: true, status: 'ok', timeoutMs: timeoutMs, durationMs: cfg.nowFn() - t0, reply: text };
+      }
+      if (leg === 'browser') {
+        if (!cfg.browserUrl || !cfg.browserToken) throw new Error('browser_unconfigured');
+        const startUrl = (spec && typeof spec === 'object' && spec.start_url) ? String(spec.start_url) : 'https://example.com';
+        const goal = (spec && typeof spec === 'object' && spec.goal) ? String(spec.goal) : prompt;
+        const r = await fetch(cfg.browserUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-API-Key': cfg.browserToken, 'X-Correlation-Id': correlationId },
+          body: JSON.stringify({ start_url: startUrl, goal: goal }),
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+        if (!r.ok) throw new Error('browser_http_' + r.status);
+        const d = await r.json();
+        const out = (d && (d.final_response || d.result || d.answer || d.output)) || d;
+        const text = typeof out === 'string' ? out.trim() : JSON.stringify(out);
+        return { leg: leg, ok: true, status: 'ok', timeoutMs: timeoutMs, durationMs: cfg.nowFn() - t0, reply: text };
+      }
+      throw new Error('unknown_leg_' + leg);
+    } catch (e) {
+      const isTo = Boolean(e && (e.name === 'TimeoutError' || e.name === 'AbortError'));
+      return {
+        leg: leg,
+        ok: false,
+        status: isTo ? 'timeout' : 'error',
+        timeoutMs: timeoutMs,
+        durationMs: cfg.nowFn() - t0,
+        error: isTo ? ('branch_timeout_' + timeoutMs + 'ms') : String((e && e.message) || 'branch_error')
+      };
+    }
+  }
+
+  async function callOpenClawWithFallback(query, correlationId, topMaxTokens) {
+    const t0 = cfg.nowFn();
+    try {
+      const r = await fetch(cfg.gatewayUrl, {
+        method: 'POST',
+        headers: {
+          'Authorization': 'Bearer ' + cfg.gatewayToken,
+          'Content-Type': 'application/json',
+          'x-openclaw-session-key': cfg.sessionKey,
+          'X-Correlation-Id': correlationId
+        },
+        body: JSON.stringify({ model: 'openclaw', stream: false, messages: [{ role: 'user', content: query }] }),
+        signal: AbortSignal.timeout(cfg.gatewayTimeoutMs)
+      });
+      if (!r.ok) throw new Error('gateway_' + r.status);
+      const d = await r.json();
+      const reply = d && d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content;
+      if (typeof reply !== 'string' || !reply.trim()) throw new Error('gateway_no_reply');
+      return { reply: reply.trim(), leg: 'openclaw', fallbackUsed: false, durationMs: cfg.nowFn() - t0 };
+    } catch (err) {
+      const fb = await runSingleLeg('gemini', query, correlationId, topMaxTokens);
+      if (fb.ok) return { reply: fb.reply, leg: 'gemini-fallback', fallbackUsed: true, durationMs: cfg.nowFn() - t0 };
+      throw err;
+    }
+  }
+
+  function handleSseEvents(req, res, url, startedAt) {
+    if (sseInFlight >= cfg.maxSseClients) {
+      sendJson(res, 429, { error: 'too_many_sse_streams', maxSseClients: cfg.maxSseClients }, '', startedAt);
+      return;
+    }
+    if (req.socket) {
+      if (typeof req.socket.setKeepAlive === 'function') {
+        req.socket.setKeepAlive(true, cfg.sseTcpKeepAliveMs);
+      }
+      if (typeof req.socket.setNoDelay === 'function') {
+        req.socket.setNoDelay(true);
+      }
+    }
+
+    const resumeCursor = String(req.headers['last-event-id'] || url.searchParams.get('cursor') || '').slice(0, 128);
+    sseInFlight += 1;
+    let closed = false;
+    let hb = null;
+
+    function isDeadSocket() {
+      return Boolean(closed || res.destroyed || res.writableEnded || (req.socket && req.socket.destroyed));
+    }
+
+    function writeHeartbeatOrInit(frame) {
+      if (isDeadSocket()) return false;
+      try {
+        return Boolean(res.write(frame));
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function writeBroadcast(frame) {
+      if (isDeadSocket()) return false;
+      try {
+        res.write(frame);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function cleanup(reason) {
+      if (closed) return;
+      closed = true;
+      if (hb !== null) {
+        clearInterval(hb);
+        hb = null;
+      }
+      sseClients.delete(clientEntry);
+      sseInFlight = Math.max(0, sseInFlight - 1);
+      try {
+        if (!res.destroyed) res.destroy();
+      } catch (e) {}
+      try {
+        if (req.socket && !req.socket.destroyed) req.socket.destroy();
+      } catch (e) {}
+      logLine(200, resumeCursor, startedAt, {
+        route: 'v1_events_close',
+        reason: reason || 'disconnect',
+        sseInFlight: sseInFlight
+      });
+    }
+
+    const clientEntry = { res: res, writeBroadcast: writeBroadcast, cleanup: cleanup };
+    sseClients.add(clientEntry);
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no'
+    });
+    const initEvent = JSON.stringify({
+      status: 'connected',
+      resumeCursor: resumeCursor,
+      sseInFlight: sseInFlight,
+      ts: new Date(cfg.nowFn()).toISOString()
+    });
+    if (!writeHeartbeatOrInit('event: connected\ndata: ' + initEvent + '\n\n')) {
+      cleanup('initial_write_failed');
+      return;
+    }
+    logLine(200, resumeCursor, startedAt, { route: 'v1_events_open', sseInFlight: sseInFlight });
+
+    hb = setInterval(function () {
+      if (!writeHeartbeatOrInit(': heartbeat ' + cfg.nowFn() + '\n\n')) {
+        cleanup('heartbeat_write_failed');
+      }
+    }, cfg.sseHeartbeatMs);
+    if (hb && typeof hb.unref === 'function') hb.unref();
+
+    req.on('aborted', function () { cleanup('req_aborted'); });
+    req.on('close', function () { cleanup('req_close'); });
+    res.on('close', function () { cleanup('res_close'); });
+    res.on('error', function () { cleanup('res_error'); });
+    if (req.socket) {
+      req.socket.on('error', function () { cleanup('socket_error'); });
+      req.socket.on('timeout', function () { cleanup('socket_timeout'); });
+    }
+  }
+
+  function handleHealth(res, startedAt) {
+    const now = cfg.nowFn();
+    sendJson(res, 200, {
+      status: 'ok',
+      version: 'd055',
+      workflows: ['cr'],
+      pools: {
+        inFlight: inFlight,
+        maxInflight: cfg.maxInflight,
+        sseInFlight: sseInFlight,
+        maxSseClients: cfg.maxSseClients
+      },
+      limits: {
+        defaultMaxTokens: cfg.defaultMaxTokens,
+        maxTokensCeiling: cfg.maxTokensCeiling,
+        baseLlmTimeoutMs: cfg.llmTimeoutMs,
+        maxLlmTimeoutMs: cfg.llmMaxTimeoutMs,
+        maxWorkflowBody: cfg.maxWorkflowBody
+      },
+      qwenCircuit: {
+        open: now < qwenCircuit.openUntil,
+        failures: qwenCircuit.failures,
+        retryAfterMs: now < qwenCircuit.openUntil ? (qwenCircuit.openUntil - now) : 0,
+        lastError: qwenCircuit.lastError,
+        probeUrl: cfg.vllmHealthUrl
+      }
+    }, '', startedAt, { route: 'health' });
+  }
+
+  const server = http.createServer(function (req, res) {
+    const startedAt = cfg.nowFn();
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    const cleanPath = url.pathname.replace(/^\/abby-edge(?=\/)/, '');
+
+    if (req.method === 'GET' && (cleanPath === '/health' || cleanPath === '/v1/events')) {
+      if (!authorised(req)) {
+        sendJson(res, 401, { error: 'unauthorized' }, '', startedAt);
+        return;
+      }
+      if (cleanPath === '/health') {
+        handleHealth(res, startedAt);
+        return;
+      }
+      handleSseEvents(req, res, url, startedAt);
+      return;
+    }
+
+    const isCrWorkflow = (cleanPath === '/workflow/cr' || cleanPath === '/v1/workflows/cr');
+    const isStandardPost = (cleanPath === '/query' || cleanPath === '/fanout');
+
+    if (req.method !== 'POST' || (!isStandardPost && !isCrWorkflow)) {
+      sendJson(res, 404, { error: 'not_found' }, '', startedAt);
+      return;
+    }
+    if (!authorised(req)) {
+      sendJson(res, 401, { error: 'unauthorized' }, '', startedAt);
+      return;
+    }
+    if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
+      sendJson(res, 415, { error: 'json_only' }, '', startedAt);
+      return;
+    }
+    if (inFlight >= cfg.maxInflight) {
+      sendJson(res, 429, { error: 'too_many_requests' }, '', startedAt);
+      return;
+    }
+
+    const bodyLimit = isCrWorkflow ? cfg.maxWorkflowBody : cfg.maxBody;
+    const chunks = [];
+    let tooLarge = false;
+    let received = 0;
+    req.on('data', function (chunk) {
+      received += chunk.length;
+      if (received > bodyLimit) {
+        tooLarge = true;
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', async function () {
+      if (tooLarge) {
+        sendJson(res, 413, { error: 'body_too_large', maxBytes: bodyLimit }, '', startedAt);
+        return;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      } catch (e) {
+        sendJson(res, 400, { error: 'invalid_json' }, '', startedAt);
+        return;
+      }
+      const hdrCid = req.headers['x-correlation-id'];
+      const correlationId = (typeof hdrCid === 'string' && hdrCid.trim()) ? hdrCid.trim() : (parsed && parsed.correlationId);
+      if (typeof correlationId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(correlationId)) {
+        sendJson(res, 400, { error: 'correlationId_invalid' }, '', startedAt);
+        return;
+      }
+
+      if (isCrWorkflow) {
+        const crText = normalizeCrText(parsed && parsed.cr);
+        const rawReq = typeof (parsed && parsed.requirement) === 'string' ? parsed.requirement.trim() : '';
+        if (!crText || crText.length > cfg.maxCrChars) {
+          sendJson(res, 400, { error: 'cr_invalid' }, correlationId, startedAt);
+          return;
+        }
+        if (!rawReq || rawReq.length > cfg.maxRequirementChars) {
+          sendJson(res, 400, { error: 'requirement_invalid' }, correlationId, startedAt);
+          return;
+        }
+        const codingMaxTokens = clampInt(
+          parsed.codingMaxTokens !== undefined ? parsed.codingMaxTokens : parsed.maxTokens,
+          4096,
+          256,
+          cfg.maxTokensCeiling
+        );
+        const mediaPointers = sanitizeMediaPointers(parsed.media);
+
+        inFlight += 1;
+        try {
+          const wfResult = await executeCrWorkflow({
+            correlationId: correlationId,
+            crText: crText,
+            rawRequirement: rawReq,
+            codingMaxTokens: codingMaxTokens,
+            mediaPointers: mediaPointers,
+            subjects: parsed.subjects
+          }, {
+            nowFn: cfg.nowFn,
+            stage1TimeoutMs: cfg.workflowStage1TimeoutMs,
+            stage2TimeoutMs: cfg.workflowStage2TimeoutMs,
+            stage3TimeoutMs: cfg.workflowStage3TimeoutMs,
+            emitSseEvent: emitSseEvent,
+            commitD028Reef: commitD028Reef,
+            callGeminiJson: function (opts) {
+              return invokeGeminiCall({
+                prompt: opts.prompt,
+                maxTokens: opts.maxTokens,
+                temperature: opts.temperature,
+                responseMimeType: 'application/json',
+                timeoutMs: opts.timeoutMs,
+                correlationId: opts.correlationId
+              });
+            },
+            callQwenCoder: function (opts) {
+              return invokeQwenRaw(
+                opts.prompt,
+                opts.maxTokens,
+                opts.timeoutMs,
+                opts.correlationId,
+                opts.temperature
+              );
+            }
+          });
+          sendJson(res, 200, wfResult, correlationId, startedAt, {
+            route: 'workflow_cr',
+            workflowStatus: wfResult.workflowStatus,
+            failedStage: wfResult.failedStage,
+            reefCommitted: Boolean(wfResult.reef && wfResult.reef.committed)
+          });
+        } catch (wfErr) {
+          sendJson(res, 502, { error: 'workflow_internal_error' }, correlationId, startedAt);
+        } finally {
+          inFlight = Math.max(0, inFlight - 1);
+        }
+        return;
+      }
+
+      const query = parsed && parsed.query;
+      if (typeof query !== 'string' || !query.trim() || query.length > cfg.maxQuery) {
+        sendJson(res, 400, { error: 'query_invalid' }, correlationId, startedAt);
+        return;
+      }
+
+      const topMaxTokens = parsed.maxTokens !== undefined ? parsed.maxTokens : parsed.max_tokens;
+      const resolvedTopMaxTokens = clampInt(topMaxTokens, cfg.defaultMaxTokens, 64, cfg.maxTokensCeiling);
+      const mediaPointers = sanitizeMediaPointers(parsed.media);
+      const isFanout = cleanPath === '/fanout' || Array.isArray(parsed.legs) || Boolean(parsed.branches);
+
+      inFlight += 1;
+      try {
+        if (isFanout) {
+          const rawLegs = Array.isArray(parsed.legs) && parsed.legs.length ? parsed.legs : ['qwen', 'gemini', 'grok', 'browser'];
+          const allowed = ['qwen', 'gemini', 'grok', 'browser'];
+          const legs = rawLegs.filter(function (l, i) { return allowed.indexOf(l) !== -1 && rawLegs.indexOf(l) === i; });
+          if (!legs.length) {
+            sendJson(res, 400, { error: 'legs_invalid' }, correlationId, startedAt);
+            return;
+          }
+
+          const branches = await Promise.all(legs.map(function (leg) {
+            const spec = (parsed.branches && parsed.branches[leg]) ? parsed.branches[leg] : query;
+            return runSingleLeg(leg, spec, correlationId, resolvedTopMaxTokens);
+          }));
+          const stitched = branches.map(function (b) {
+            return '[' + b.leg + ':' + b.status + ':' + b.durationMs + 'ms] ' + (b.ok ? b.reply : b.error);
+          }).join('\n');
+
+          let reef = { committed: false };
+          try {
+            reef = await commitD028Reef(correlationId, 'fanout', query, branches, stitched, mediaPointers, parsed.subjects);
+          } catch (re) {
+            reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
+          }
+          const anyOk = branches.some(function (b) { return b.ok; });
+          sendJson(res, anyOk ? 200 : 502, {
+            correlationId: correlationId,
+            totalDurationMs: cfg.nowFn() - startedAt,
+            maxTokens: resolvedTopMaxTokens,
+            branches: branches,
+            reply: stitched,
+            reef: reef
+          }, correlationId, startedAt, { route: 'fanout', reefCommitted: reef.committed, maxTokens: resolvedTopMaxTokens });
+          return;
+        }
+
+        const gw = await callOpenClawWithFallback(query, correlationId, resolvedTopMaxTokens);
+        const branchWrap = [{ leg: gw.leg, ok: true, status: 'ok', timeoutMs: cfg.gatewayTimeoutMs, durationMs: gw.durationMs, reply: gw.reply }];
+        let reef = { committed: false };
+        try {
+          reef = await commitD028Reef(correlationId, 'query', query, branchWrap, gw.reply, mediaPointers, parsed.subjects);
+        } catch (re) {
+          reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
+        }
+        sendJson(res, 200, {
+          correlationId: correlationId,
+          reply: gw.reply,
+          fallbackUsed: gw.fallbackUsed,
+          reef: reef
+        }, correlationId, startedAt, { route: 'query', fallbackUsed: gw.fallbackUsed, reefCommitted: reef.committed });
+      } catch (e) {
+        const isTo = Boolean(e && e.name === 'TimeoutError');
+        sendJson(res, 502, { error: isTo ? 'gateway_timeout' : 'gateway_error' }, correlationId, startedAt);
+      } finally {
+        inFlight = Math.max(0, inFlight - 1);
+      }
+    });
+    req.on('error', function () {
+      try { res.end(); } catch (e) {}
+    });
+  });
+
+  return {
+    cfg: cfg,
+    server: server,
+    surrealQuery: surrealQuery,
+    ensureReefIndexes: ensureReefIndexes,
+    emitSseEvent: emitSseEvent,
+    getState: function () {
+      return { inFlight: inFlight, sseInFlight: sseInFlight, qwenCircuit: Object.assign({}, qwenCircuit) };
+    }
+  };
+}
+
+if (require.main === module) {
+  const app = createEdgeApp();
+  app.ensureReefIndexes().then(function (res) {
+    console.log(JSON.stringify({ ts: new Date().toISOString(), msg: 'abby-edge reef index check', result: res }));
+  }).catch(function (err) {
+    console.error(JSON.stringify({ ts: new Date().toISOString(), msg: 'abby-edge reef index warning', error: String((err && err.message) || err) }));
+  });
+  app.server.listen(app.cfg.port, app.cfg.host, function () {
+    console.log(JSON.stringify({
+      ts: new Date().toISOString(),
+      msg: 'abby-edge listening (d055)',
+      host: app.cfg.host,
+      port: app.cfg.port,
+      workflows: ['cr'],
+      defaultMaxTokens: app.cfg.defaultMaxTokens,
+      maxSseClients: app.cfg.maxSseClients
+    }));
+  });
+}
+
+module.exports = {
+  createEdgeApp: createEdgeApp,
+  extractSubjectFacts: extractSubjectFacts,
+  clampInt: clampInt,
+  computeLlmTimeoutMs: computeLlmTimeoutMs,
+  probeQwenHealth: probeQwenHealth
+};

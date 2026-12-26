@@ -1,0 +1,19 @@
+[Unit]
+Description=Abby Reef Permanent Memory (SurrealDB / SurrealKV)
+After=network.target
+
+[Service]
+Type=simple
+User=surrealdb
+Group=surrealdb
+WorkingDirectory=/var/lib/abby-reef
+EnvironmentFile=/etc/abby-reef/surrealdb.env
+ExecStart=/usr/local/bin/surreal db start ${SURREAL_PATH}
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,30 @@
+# Secrets, live environment files & cached bearer tokens (NEVER COMMIT)
+.env
+*.env
+!*.env.example
+*.token
+*.key
+*.pem
+*.p12
+*.jks
+*.keystore
+.secrets
+.secrets/
+secrets/
+*.secret
+*.secrets
+
+# Local backup & failed-run scratch files
+*.bak*
+*.orig
+*.failed.txt
+/tmp/
+
+# Runtime & dependencies
+node_modules/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.DS_Store

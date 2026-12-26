@@ -1,0 +1,14 @@
+{
+  "name": "abby-edge",
+  "version": "0.56.0",
+  "private": true,
+  "description": "Abby Reef loopback TLS edge router, SurrealDB D-028 persistence client, and 3-stage CR coding workflow",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "for f in test_*.js; do [ -f \"$f\" ] && node \"$f\"; done"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
