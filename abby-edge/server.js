@@ -53,7 +53,10 @@ function clampInt(raw, fallback, minVal, maxVal) {
 function computeLlmTimeoutMs(maxTokens, baseTimeoutMs, maxTimeoutMs, ceilingTokens) {
   const base = Math.max(50, Number(baseTimeoutMs) || 30000);
   const cap = Math.max(base, Number(maxTimeoutMs) || 60000);
-  const ceilTok = Math.max(LLM_TIMEOUT_SCALE_THRESHOLD_TOKENS + 1, Number(ceilingTokens) || 4096);
+  if (maxTokens === null || maxTokens === undefined) {
+    return cap;
+  }
+  const ceilTok = Math.max(LLM_TIMEOUT_SCALE_THRESHOLD_TOKENS + 1, Number(ceilingTokens) || 8192);
   if (!Number.isFinite(maxTokens) || maxTokens <= LLM_TIMEOUT_SCALE_THRESHOLD_TOKENS) {
     return base;
   }
@@ -187,9 +190,10 @@ function buildConfig(env, overrides) {
     maxWorkflowBody: o.maxWorkflowBody || 131072,
     maxCrChars: o.maxCrChars || 48000,
     maxRequirementChars: o.maxRequirementChars || 24000,
-    workflowStage1TimeoutMs: o.workflowStage1TimeoutMs || Number(e.ABBY_WF_STAGE1_MS || 35000),
-    workflowStage2TimeoutMs: o.workflowStage2TimeoutMs || Number(e.ABBY_WF_STAGE2_MS || 90000),
-    workflowStage3TimeoutMs: o.workflowStage3TimeoutMs || Number(e.ABBY_WF_STAGE3_MS || 40000),
+    workflowGeminiReviewMaxTokens: o.workflowGeminiReviewMaxTokens || Number(e.ABBY_WF_GEMINI_MAX_TOKENS || 8192),
+    workflowStage1TimeoutMs: o.workflowStage1TimeoutMs || Number(e.ABBY_WF_STAGE1_MS || 60000),
+    workflowStage2TimeoutMs: o.workflowStage2TimeoutMs || Number(e.ABBY_WF_STAGE2_MS || 180000),
+    workflowStage3TimeoutMs: o.workflowStage3TimeoutMs || Number(e.ABBY_WF_STAGE3_MS || 60000),
     maxInflight: o.maxInflight || Number(e.ABBY_MAX_INFLIGHT || 8),
     maxSseClients: o.maxSseClients || Number(e.ABBY_MAX_SSE || 4),
     sseHeartbeatMs: o.sseHeartbeatMs || Number(e.ABBY_SSE_HEARTBEAT_MS || 20000),
@@ -202,8 +206,8 @@ function buildConfig(env, overrides) {
     qwenConnectTimeoutMs: o.qwenConnectTimeoutMs || Number(e.ABBY_QWEN_CONNECT_MS || 2500),
     qwenCbThreshold: o.qwenCbThreshold || Number(e.ABBY_QWEN_CB_THRESHOLD || 2),
     qwenCbCooldownMs: o.qwenCbCooldownMs || Number(e.ABBY_QWEN_CB_COOLDOWN_MS || 60000),
-    defaultMaxTokens: clampInt(o.defaultMaxTokens || e.ABBY_DEFAULT_MAX_TOKENS, 1024, 64, 4096),
-    maxTokensCeiling: clampInt(o.maxTokensCeiling || e.ABBY_MAX_TOKENS_CEILING, 4096, 256, 8192),
+    defaultMaxTokens: clampInt(o.defaultMaxTokens || e.ABBY_DEFAULT_MAX_TOKENS, 1024, 64, 8192),
+    maxTokensCeiling: clampInt(o.maxTokensCeiling || e.ABBY_MAX_TOKENS_CEILING, 8192, 256, 32768),
     grokCharCap: 600000,
     clientToken: o.clientToken !== undefined ? o.clientToken : (e.ABBY_EDGE_TOKEN || ''),
     gatewayToken: o.gatewayToken !== undefined ? o.gatewayToken : (e.OPENCLAW_GATEWAY_TOKEN || ''),
@@ -253,11 +257,21 @@ function createEdgeApp(overrides) {
     return timingSafeEqualStr(h.slice(7), cfg.clientToken);
   }
 
-  function resolveMaxTokens(spec, topMaxTokens) {
+  function resolveCloudMaxTokens(spec, topMaxTokens) {
     const candidate = (spec && typeof spec === 'object' && (spec.maxTokens || spec.max_tokens))
       ? (spec.maxTokens || spec.max_tokens)
       : topMaxTokens;
     return clampInt(candidate, cfg.defaultMaxTokens, 64, cfg.maxTokensCeiling);
+  }
+
+  function resolveLocalQwenMaxTokens(spec, explicitTopMaxTokens) {
+    const specLim = (spec && typeof spec === 'object' && (spec.maxTokens !== undefined || spec.max_tokens !== undefined))
+      ? (spec.maxTokens !== undefined ? spec.maxTokens : spec.max_tokens)
+      : explicitTopMaxTokens;
+    if (specLim === undefined || specLim === null || specLim === '' || Number(specLim) <= 0) {
+      return null;
+    }
+    return clampInt(specLim, cfg.maxTokensCeiling, 64, 65536);
   }
 
   function emitSseEvent(eventName, payload) {
@@ -424,7 +438,7 @@ function createEdgeApp(overrides) {
     return { committed: true, historyId: historyId, subjectCount: clusters.length };
   }
 
-  async function invokeQwenRaw(prompt, maxTokens, timeoutMs, correlationId, temperature) {
+  async function invokeQwenRaw(prompt, maxTokens, timeoutMs, correlationId, temperature, topP) {
     const t0 = cfg.nowFn();
     if (!cfg.vllmKey) {
       return { leg: 'qwen', ok: false, status: 'error', timeoutMs: timeoutMs, durationMs: 0, error: 'vllm_key_missing' };
@@ -466,10 +480,14 @@ function createEdgeApp(overrides) {
       const payload = {
         model: cfg.qwenModel,
         stream: false,
-        max_tokens: maxTokens,
         messages: [{ role: 'user', content: prompt }]
       };
+      if (typeof maxTokens === 'number' && Number.isFinite(maxTokens) && maxTokens > 0) {
+        payload.max_tokens = Math.trunc(maxTokens);
+      }
       if (typeof temperature === 'number') payload.temperature = temperature;
+      if (typeof topP === 'number') payload.top_p = topP;
+
       const r = await fetch(cfg.vllmUrl, {
         method: 'POST',
         headers: {
@@ -482,7 +500,9 @@ function createEdgeApp(overrides) {
       });
       if (!r.ok) throw new Error('qwen_http_' + r.status);
       const d = await r.json();
-      const m = d && d.choices && d.choices[0] && d.choices[0].message;
+      const choice = d && d.choices && d.choices[0];
+      const finishReason = String((choice && choice.finish_reason) || '');
+      const m = choice && choice.message;
       const raw = String((m && (m.content || m.reasoning_content)) || '');
       const text = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim() || raw.trim();
       if (!text) throw new Error('qwen_empty');
@@ -490,6 +510,7 @@ function createEdgeApp(overrides) {
         leg: 'qwen',
         ok: true,
         status: 'ok',
+        finishReason: finishReason,
         timeoutMs: timeoutMs,
         durationMs: cfg.nowFn() - t0,
         rawText: raw,
@@ -528,9 +549,18 @@ function createEdgeApp(overrides) {
       });
       if (!r.ok) throw new Error('gemini_http_' + r.status);
       const d = await r.json();
+      const cand = d && d.candidates && d.candidates[0];
+      const finishReason = String((cand && cand.finishReason) || '');
       const text = extractGeminiTextParts(d);
-      if (!text) throw new Error('gemini_empty');
-      return { ok: true, status: 'ok', durationMs: cfg.nowFn() - t0, timeoutMs: timeoutMs, text: text };
+      if (!text) throw new Error(finishReason === 'MAX_TOKENS' ? 'gemini_truncated_empty' : 'gemini_empty');
+      return {
+        ok: true,
+        status: 'ok',
+        finishReason: finishReason,
+        durationMs: cfg.nowFn() - t0,
+        timeoutMs: timeoutMs,
+        text: text
+      };
     } catch (e) {
       const isTo = Boolean(e && (e.name === 'TimeoutError' || e.name === 'AbortError'));
       return {
@@ -543,23 +573,29 @@ function createEdgeApp(overrides) {
     }
   }
 
-  async function runSingleLeg(leg, spec, correlationId, topMaxTokens) {
+  async function runSingleLeg(leg, spec, correlationId, explicitTopMaxTokens) {
     const t0 = cfg.nowFn();
     const prompt = typeof spec === 'string' ? spec : String((spec && (spec.prompt || spec.query || spec.goal)) || '');
-    const maxTokens = resolveMaxTokens(spec, topMaxTokens);
+    const qwenTokens = resolveLocalQwenMaxTokens(spec, explicitTopMaxTokens);
+    const cloudTokens = resolveCloudMaxTokens(spec, explicitTopMaxTokens);
     const timeoutMs = leg === 'browser'
       ? cfg.browserTimeoutMs
-      : computeLlmTimeoutMs(maxTokens, cfg.llmTimeoutMs, cfg.llmMaxTimeoutMs, cfg.maxTokensCeiling);
+      : computeLlmTimeoutMs(
+          leg === 'qwen' ? qwenTokens : cloudTokens,
+          cfg.llmTimeoutMs,
+          cfg.llmMaxTimeoutMs,
+          cfg.maxTokensCeiling
+        );
     try {
       if (leg === 'qwen') {
-        const qRes = await invokeQwenRaw(prompt, maxTokens, timeoutMs, correlationId);
+        const qRes = await invokeQwenRaw(prompt, qwenTokens, timeoutMs, correlationId, 0.6, 0.95);
         if (!qRes.ok) return qRes;
         return { leg: 'qwen', ok: true, status: 'ok', timeoutMs: timeoutMs, durationMs: qRes.durationMs, reply: qRes.reply };
       }
       if (leg === 'gemini') {
         const gRes = await invokeGeminiCall({
           prompt: prompt,
-          maxTokens: maxTokens,
+          maxTokens: cloudTokens,
           timeoutMs: timeoutMs,
           correlationId: correlationId
         });
@@ -577,7 +613,7 @@ function createEdgeApp(overrides) {
           body: JSON.stringify({
             model: cfg.grokModel,
             stream: false,
-            max_tokens: maxTokens,
+            max_tokens: cloudTokens,
             messages: [{ role: 'user', content: prompt }]
           }),
           signal: AbortSignal.timeout(timeoutMs)
@@ -618,7 +654,7 @@ function createEdgeApp(overrides) {
     }
   }
 
-  async function callOpenClawWithFallback(query, correlationId, topMaxTokens) {
+  async function callOpenClawWithFallback(query, correlationId, explicitTopMaxTokens) {
     const t0 = cfg.nowFn();
     try {
       const r = await fetch(cfg.gatewayUrl, {
@@ -638,7 +674,7 @@ function createEdgeApp(overrides) {
       if (typeof reply !== 'string' || !reply.trim()) throw new Error('gateway_no_reply');
       return { reply: reply.trim(), leg: 'openclaw', fallbackUsed: false, durationMs: cfg.nowFn() - t0 };
     } catch (err) {
-      const fb = await runSingleLeg('gemini', query, correlationId, topMaxTokens);
+      const fb = await runSingleLeg('gemini', query, correlationId, explicitTopMaxTokens);
       if (fb.ok) return { reply: fb.reply, leg: 'gemini-fallback', fallbackUsed: true, durationMs: cfg.nowFn() - t0 };
       throw err;
     }
@@ -750,7 +786,7 @@ function createEdgeApp(overrides) {
     const now = cfg.nowFn();
     sendJson(res, 200, {
       status: 'ok',
-      version: 'd055',
+      version: 'd056',
       workflows: ['cr'],
       pools: {
         inFlight: inFlight,
@@ -759,10 +795,11 @@ function createEdgeApp(overrides) {
         maxSseClients: cfg.maxSseClients
       },
       limits: {
-        defaultMaxTokens: cfg.defaultMaxTokens,
-        maxTokensCeiling: cfg.maxTokensCeiling,
-        baseLlmTimeoutMs: cfg.llmTimeoutMs,
-        maxLlmTimeoutMs: cfg.llmMaxTimeoutMs,
+        qwenLocalMaxTokens: 'unconstrained_vllm_context',
+        cloudDefaultMaxTokens: cfg.defaultMaxTokens,
+        cloudMaxTokensCeiling: cfg.maxTokensCeiling,
+        workflowGeminiReviewMaxTokens: cfg.workflowGeminiReviewMaxTokens,
+        workflowStage2TimeoutMs: cfg.workflowStage2TimeoutMs,
         maxWorkflowBody: cfg.maxWorkflowBody
       },
       qwenCircuit: {
@@ -855,12 +892,10 @@ function createEdgeApp(overrides) {
           sendJson(res, 400, { error: 'requirement_invalid' }, correlationId, startedAt);
           return;
         }
-        const codingMaxTokens = clampInt(
-          parsed.codingMaxTokens !== undefined ? parsed.codingMaxTokens : parsed.maxTokens,
-          4096,
-          256,
-          cfg.maxTokensCeiling
-        );
+        const rawQwenLimit = parsed.qwenMaxTokens !== undefined ? parsed.qwenMaxTokens : parsed.codingMaxTokens;
+        const qwenMaxTokens = (rawQwenLimit !== undefined && rawQwenLimit !== null && Number(rawQwenLimit) > 0)
+          ? clampInt(rawQwenLimit, 16384, 256, 65536)
+          : null;
         const mediaPointers = sanitizeMediaPointers(parsed.media);
 
         inFlight += 1;
@@ -869,11 +904,13 @@ function createEdgeApp(overrides) {
             correlationId: correlationId,
             crText: crText,
             rawRequirement: rawReq,
-            codingMaxTokens: codingMaxTokens,
+            qwenMaxTokens: qwenMaxTokens,
+            repair: Boolean(parsed.repair),
             mediaPointers: mediaPointers,
             subjects: parsed.subjects
           }, {
             nowFn: cfg.nowFn,
+            geminiReviewMaxTokens: cfg.workflowGeminiReviewMaxTokens,
             stage1TimeoutMs: cfg.workflowStage1TimeoutMs,
             stage2TimeoutMs: cfg.workflowStage2TimeoutMs,
             stage3TimeoutMs: cfg.workflowStage3TimeoutMs,
@@ -895,7 +932,8 @@ function createEdgeApp(overrides) {
                 opts.maxTokens,
                 opts.timeoutMs,
                 opts.correlationId,
-                opts.temperature
+                opts.temperature,
+                opts.topP
               );
             }
           });
@@ -903,6 +941,7 @@ function createEdgeApp(overrides) {
             route: 'workflow_cr',
             workflowStatus: wfResult.workflowStatus,
             failedStage: wfResult.failedStage,
+            repairUsed: wfResult.repairUsed,
             reefCommitted: Boolean(wfResult.reef && wfResult.reef.committed)
           });
         } catch (wfErr) {
@@ -919,8 +958,8 @@ function createEdgeApp(overrides) {
         return;
       }
 
-      const topMaxTokens = parsed.maxTokens !== undefined ? parsed.maxTokens : parsed.max_tokens;
-      const resolvedTopMaxTokens = clampInt(topMaxTokens, cfg.defaultMaxTokens, 64, cfg.maxTokensCeiling);
+      const explicitTopMaxTokens = parsed.maxTokens !== undefined ? parsed.maxTokens : parsed.max_tokens;
+      const cloudMaxTokens = clampInt(explicitTopMaxTokens, cfg.defaultMaxTokens, 64, cfg.maxTokensCeiling);
       const mediaPointers = sanitizeMediaPointers(parsed.media);
       const isFanout = cleanPath === '/fanout' || Array.isArray(parsed.legs) || Boolean(parsed.branches);
 
@@ -937,7 +976,7 @@ function createEdgeApp(overrides) {
 
           const branches = await Promise.all(legs.map(function (leg) {
             const spec = (parsed.branches && parsed.branches[leg]) ? parsed.branches[leg] : query;
-            return runSingleLeg(leg, spec, correlationId, resolvedTopMaxTokens);
+            return runSingleLeg(leg, spec, correlationId, explicitTopMaxTokens);
           }));
           const stitched = branches.map(function (b) {
             return '[' + b.leg + ':' + b.status + ':' + b.durationMs + 'ms] ' + (b.ok ? b.reply : b.error);
@@ -953,15 +992,15 @@ function createEdgeApp(overrides) {
           sendJson(res, anyOk ? 200 : 502, {
             correlationId: correlationId,
             totalDurationMs: cfg.nowFn() - startedAt,
-            maxTokens: resolvedTopMaxTokens,
+            maxTokens: explicitTopMaxTokens !== undefined ? cloudMaxTokens : 'qwen:unconstrained|cloud:' + cloudMaxTokens,
             branches: branches,
             reply: stitched,
             reef: reef
-          }, correlationId, startedAt, { route: 'fanout', reefCommitted: reef.committed, maxTokens: resolvedTopMaxTokens });
+          }, correlationId, startedAt, { route: 'fanout', reefCommitted: reef.committed });
           return;
         }
 
-        const gw = await callOpenClawWithFallback(query, correlationId, resolvedTopMaxTokens);
+        const gw = await callOpenClawWithFallback(query, correlationId, explicitTopMaxTokens);
         const branchWrap = [{ leg: gw.leg, ok: true, status: 'ok', timeoutMs: cfg.gatewayTimeoutMs, durationMs: gw.durationMs, reply: gw.reply }];
         let reef = { committed: false };
         try {
@@ -1009,11 +1048,12 @@ if (require.main === module) {
   app.server.listen(app.cfg.port, app.cfg.host, function () {
     console.log(JSON.stringify({
       ts: new Date().toISOString(),
-      msg: 'abby-edge listening (d055)',
+      msg: 'abby-edge listening (d056)',
       host: app.cfg.host,
       port: app.cfg.port,
       workflows: ['cr'],
-      defaultMaxTokens: app.cfg.defaultMaxTokens,
+      qwenLocalMaxTokens: 'unconstrained_vllm_context',
+      workflowGeminiReviewMaxTokens: app.cfg.workflowGeminiReviewMaxTokens,
       maxSseClients: app.cfg.maxSseClients
     }));
   });

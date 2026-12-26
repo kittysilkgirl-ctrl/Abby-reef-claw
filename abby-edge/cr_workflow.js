@@ -55,16 +55,35 @@ function parseStrictJsonObject(rawText) {
   return parsed;
 }
 
-function stripAndValidateQwenCode(rawOutput) {
+function extractCleanCodeArtifact(rawOutput, deliverableMode) {
   const raw = String(rawOutput || '');
-  const openIdx = raw.toLowerCase().indexOf('<think>');
-  const closeIdx = raw.toLowerCase().indexOf('</think>');
+  const low = raw.toLowerCase();
+  const openIdx = low.indexOf('<think>');
+  const closeIdx = low.indexOf('</think>');
   if (openIdx !== -1 && closeIdx === -1) {
     throw new Error('qwen_truncated_inside_think_block');
   }
   const stripped = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
   if (!stripped) {
     throw new Error('qwen_code_empty');
+  }
+
+  if (deliverableMode === 'SINGLE_FILE_CODE') {
+    const blocks = [];
+    const fenceRe = /```(?:[A-Za-z0-9_+-]+)?[ \t]*\n([\s\S]*?)```/g;
+    let m;
+    while ((m = fenceRe.exec(stripped)) !== null) {
+      if (m[1] && m[1].trim()) {
+        blocks.push(m[1].trim());
+      }
+    }
+    if (blocks.length === 1) {
+      return blocks[0];
+    }
+    const wholeFence = stripped.match(/^```(?:[A-Za-z0-9_+-]+)?\s*([\s\S]*?)\s*```$/);
+    if (wholeFence && wholeFence[1] && wholeFence[1].trim()) {
+      return wholeFence[1].trim();
+    }
   }
   return stripped;
 }
@@ -75,15 +94,21 @@ function buildStage1PrepassPrompt(crText, rawRequirement) {
     'Review the Change Request (CR) and Raw Requirement below.',
     'Rules:',
     '1. Do not use Markdown tables, grids, or ASCII boxes anywhere.',
-    '2. Identify missing functional edge cases, boundary validations, error states, and architectural invariants implied by the CR and requirement without inventing unrelated scope bloat.',
-    '3. If the CR and Raw Requirement are fundamentally contradictory or impossible to implement without guessing critical missing facts, set prepassDecision to "BLOCKED" and populate blockingIssues.',
-    '4. Otherwise set prepassDecision to "READY", write concise functionalReviewNotes, produce a clear, complete augmentedRequirement ready for an implementation engineer, and list 2 to 8 concrete, verifiable acceptanceCriteria (each prefixed AC-1, AC-2, etc.).',
-    '5. Respond ONLY with a valid JSON object matching this exact schema:',
+    '2. Identify missing functional edge cases, type/shape invariants, boundary validations, and error states implied by the CR and requirement without adding unrequested files or scope bloat.',
+    '3. Determine deliverableMode:',
+    '   - Use "SINGLE_FILE_CODE" whenever the user asks for a script, function, module, class, or single file (unless they explicitly ask for a separate test file or multi-file patch).',
+    '   - Use "MULTI_FILE_CODE" ONLY when the CR or requirement explicitly requests multiple distinct files.',
+    '4. Populate implementationTraps with 2 to 5 concrete pitfalls the coder must avoid (for example: exact matrix/tensor shapes at every step, native return types vs library wrappers, off-by-one/transpose traps, resource cleanup, or forbidden extra files).',
+    '5. If the CR and Raw Requirement are fundamentally contradictory or impossible to implement without guessing critical missing facts, set prepassDecision to "BLOCKED" and populate blockingIssues.',
+    '6. Otherwise set prepassDecision to "READY", write concise functionalReviewNotes, produce a clear augmentedRequirement, and list 2 to 8 concrete acceptanceCriteria (each prefixed AC-1, AC-2, etc.).',
+    '7. Keep JSON strings concise and properly escaped. Respond ONLY with a valid JSON object matching this exact schema:',
     '{',
     '  "prepassDecision": "READY" | "BLOCKED",',
+    '  "deliverableMode": "SINGLE_FILE_CODE" | "MULTI_FILE_CODE",',
     '  "functionalReviewNotes": ["string"],',
     '  "augmentedRequirement": "string",',
     '  "acceptanceCriteria": ["AC-1: ..."],',
+    '  "implementationTraps": ["TRAP-1: ..."],',
     '  "blockingIssues": ["string"]',
     '}',
     '',
@@ -95,43 +120,77 @@ function buildStage1PrepassPrompt(crText, rawRequirement) {
   ].join('\n');
 }
 
-function buildStage2QwenCodingPrompt(crText, augmentedRequirement, acceptanceCriteria) {
-  return [
-    'You are Stage 2 (Implementation Engineer) in the Abby Reef gated software engineering pipeline.',
-    'Implement the requested change cleanly and completely so it satisfies the Change Request, the Augmented Requirement, and every Acceptance Criterion below.',
-    'Rules:',
-    '1. Write production-grade, clean, modular code with explicit error handling. Do not leave placeholder TODO stubs or fake sample fallbacks.',
-    '2. Do not use Markdown tables or grids in any comments or notes.',
-    '3. Keep any reasoning brief so your token budget goes into complete, runnable code.',
-    '4. Return the complete implementation artifact(s) clearly labeled by file/section.',
+function buildStage2QwenCodingPrompt(crText, prepass, repairContext) {
+  const isSingle = prepass.deliverableMode === 'SINGLE_FILE_CODE';
+  const scopeRules = isSingle
+    ? [
+        '1. DELIVERABLE SCOPE (STRICT SINGLE FILE): Output ONLY the single requested code file inside one fenced code block. Do NOT generate a separate test file, do NOT add "## File:" headers, and do NOT add trailing "**Notes**" or prose commentary outside the code.',
+        '2. If self-verification is helpful, include lightweight assertions or clean CLI execution inside the single module entry point only if consistent with the requirement.'
+      ]
+    : [
+        '1. DELIVERABLE SCOPE (MULTI-FILE): Output ONLY the specific files requested by the CR and Augmented Requirement, each labeled "## File: <path>" followed by its fenced code block. Do NOT invent unrequested bonus files or trailing "**Notes**" prose.'
+      ];
+
+  const lines = [
+    'You are Stage 2 (Principal Implementation Engineer) in the Abby Reef gated software engineering pipeline.',
+    'Implement the requested change so it satisfies the Change Request, Augmented Requirement, every Mandatory Acceptance Criterion, and avoids every Implementation Trap.',
+    'Rules:'
+  ].concat(scopeRules, [
+    '3. REASONING CHECKLIST: Inside your <think> block, trace concrete example inputs, intermediate data/matrix shapes, return types, and error paths step-by-step against every AC-* and TRAP-* before emitting final code.',
+    '4. Write production-grade, clean, modular code with explicit error handling. Do not leave TODO stubs or sample fallbacks, and do not use Markdown tables or grids.',
     '',
     '=== CHANGE REQUEST (CR) ===',
     crText,
     '',
     '=== AUGMENTED REQUIREMENT ===',
-    augmentedRequirement,
+    prepass.augmentedRequirement,
     '',
     '=== MANDATORY ACCEPTANCE CRITERIA ===',
-    acceptanceCriteria.map(function (ac, idx) { return (idx + 1) + '. ' + ac; }).join('\n')
-  ].join('\n');
+    prepass.acceptanceCriteria.map(function (ac, idx) { return (idx + 1) + '. ' + ac; }).join('\n')
+  ]);
+
+  if (prepass.implementationTraps && prepass.implementationTraps.length) {
+    lines.push(
+      '',
+      '=== IMPLEMENTATION TRAPS TO AVOID ===',
+      prepass.implementationTraps.map(function (t, idx) { return (idx + 1) + '. ' + t; }).join('\n')
+    );
+  }
+
+  if (repairContext) {
+    lines.push(
+      '',
+      '=== PRIOR GATE REVIEW REJECTION (FIX ALL DEFECTS BELOW IN THIS REPAIR PASS) ===',
+      'Gate Summary: ' + (repairContext.summary || ''),
+      'Unmet Criteria:\n' + (repairContext.unmetCriteria || []).map(function (u) { return '- ' + u; }).join('\n'),
+      'Defects:\n' + (repairContext.defects || []).map(function (d) { return '- ' + d; }).join('\n'),
+      'Remediation Guidance:\n' + (repairContext.remediationGuidance || []).map(function (g) { return '- ' + g; }).join('\n'),
+      '',
+      '=== PREVIOUS CANDIDATE CODE TO FIX ===',
+      repairContext.priorCode || ''
+    );
+  }
+
+  return lines.join('\n');
 }
 
-function buildStage3GateReviewPrompt(crText, rawRequirement, augmentedRequirement, acceptanceCriteria, codeArtifact) {
+function buildStage3GateReviewPrompt(crText, rawRequirement, prepass, codeArtifact) {
   return [
     'You are Stage 3 (Adversarial Gate Auditor) in the Abby Reef software engineering pipeline.',
-    'Audit the Candidate Implementation produced by Qwen against the Change Request, Raw Requirement, Augmented Requirement, and Mandatory Acceptance Criteria.',
+    'Audit the Candidate Implementation produced by Qwen against the Change Request, Raw Requirement, Augmented Requirement, Deliverable Mode (' + prepass.deliverableMode + '), Mandatory Acceptance Criteria, and Implementation Traps.',
     'Rules:',
-    '1. Be candid, concrete, and strict. Do not rubber-stamp incomplete, buggy, insecure, or truncated code.',
-    '2. Do not use Markdown tables or grids.',
-    '3. Check every Acceptance Criterion one by one. If ANY criterion is unmet, partially stubbed, or broken, or if any concrete defect exists, set verdict to "FAIL".',
-    '4. Set verdict to "PASS" ONLY when all acceptance criteria are genuinely satisfied and defects is empty.',
-    '5. Respond ONLY with a valid JSON object matching this exact schema:',
+    '1. Be candid, concrete, and strict. Do not rubber-stamp incomplete, buggy, dimension-mismatched, insecure, or truncated code.',
+    '2. If deliverableMode is "SINGLE_FILE_CODE", verify the candidate is a clean single-file implementation without broken extra files.',
+    '3. Do not use Markdown tables or grids.',
+    '4. Check every Acceptance Criterion one by one. If ANY criterion is unmet or any concrete bug exists anywhere in the candidate output, set verdict to "FAIL".',
+    '5. Set verdict to "PASS" ONLY when all acceptance criteria are genuinely satisfied and defects is empty.',
+    '6. Keep JSON array strings concise (under 220 chars per item) and properly escaped so the JSON object closes cleanly. Respond ONLY with a valid JSON object matching this exact schema:',
     '{',
     '  "verdict": "PASS" | "FAIL",',
-    '  "summary": "string",',
-    '  "metCriteria": ["AC-1: ..."],',
-    '  "unmetCriteria": ["AC-2: ..."],',
-    '  "defects": ["exact defect description"],',
+    '  "summary": "concise 1-3 sentence verdict summary",',
+    '  "metCriteria": ["AC-1"],',
+    '  "unmetCriteria": ["AC-2: exact reason"],',
+    '  "defects": ["exact defect location and cause"],',
     '  "remediationGuidance": ["concrete fix step"]',
     '}',
     '',
@@ -142,10 +201,13 @@ function buildStage3GateReviewPrompt(crText, rawRequirement, augmentedRequiremen
     rawRequirement,
     '',
     '=== AUGMENTED REQUIREMENT ===',
-    augmentedRequirement,
+    prepass.augmentedRequirement,
     '',
     '=== MANDATORY ACCEPTANCE CRITERIA ===',
-    acceptanceCriteria.join('\n'),
+    prepass.acceptanceCriteria.join('\n'),
+    '',
+    '=== IMPLEMENTATION TRAPS CHECKLIST ===',
+    (prepass.implementationTraps || []).join('\n'),
     '',
     '=== CANDIDATE IMPLEMENTATION (FROM QWEN) ===',
     codeArtifact
@@ -158,6 +220,9 @@ function buildFailureDossier(state) {
     'FAILED STAGE: ' + state.failedStage,
     'FAILURE REASON: ' + state.failureReason
   ];
+  if (state.prepass && state.prepass.deliverableMode) {
+    lines.push('DELIVERABLE MODE: ' + state.prepass.deliverableMode);
+  }
   if (state.prepass && state.prepass.functionalReviewNotes && state.prepass.functionalReviewNotes.length) {
     lines.push('', 'STAGE 1 FUNCTIONAL REVIEW NOTES:');
     state.prepass.functionalReviewNotes.forEach(function (n) { lines.push('* ' + n); });
@@ -172,6 +237,10 @@ function buildFailureDossier(state) {
   if (state.prepass && state.prepass.acceptanceCriteria && state.prepass.acceptanceCriteria.length) {
     lines.push('', 'ACCEPTANCE CRITERIA:');
     state.prepass.acceptanceCriteria.forEach(function (ac) { lines.push('* ' + ac); });
+  }
+  if (state.prepass && state.prepass.implementationTraps && state.prepass.implementationTraps.length) {
+    lines.push('', 'IMPLEMENTATION TRAPS:');
+    state.prepass.implementationTraps.forEach(function (t) { lines.push('* ' + t); });
   }
   if (state.gateReview) {
     if (state.gateReview.summary) {
@@ -197,8 +266,11 @@ function buildFailureDossier(state) {
 }
 
 /**
- * Executes the deterministic 3-stage CR workflow:
- *   Stage 1 (Gemini Pre-Pass) -> Stage 2 (Qwen Coding) -> Stage 3 (Gemini Gate)
+ * Executes the deterministic CR workflow:
+ *   Stage 1 (Gemini Pre-Pass, 8192 maxOutputTokens)
+ *   -> Stage 2 (Unleashed Local Qwen Coding, max_tokens omitted unless explicitly overridden, temp=0.6, top_p=0.95)
+ *   -> Stage 3 (Gemini Gate Review, 8192 maxOutputTokens)
+ *   [Optional opt-in: 1 repair pass if input.repair === true and Stage 3 rejects]
  */
 async function executeCrWorkflow(input, deps) {
   const nowFn = deps.nowFn || Date.now;
@@ -206,15 +278,18 @@ async function executeCrWorkflow(input, deps) {
   const correlationId = input.correlationId;
   const crText = input.crText;
   const rawRequirement = input.rawRequirement;
-  const codingMaxTokens = input.codingMaxTokens;
-  const stage1TimeoutMs = deps.stage1TimeoutMs || 35000;
-  const stage2TimeoutMs = deps.stage2TimeoutMs || 90000;
-  const stage3TimeoutMs = deps.stage3TimeoutMs || 40000;
+  const qwenMaxTokens = input.qwenMaxTokens !== undefined ? input.qwenMaxTokens : null;
+  const allowRepair = Boolean(input.repair);
+  const geminiReviewMaxTokens = deps.geminiReviewMaxTokens || 8192;
+  const stage1TimeoutMs = deps.stage1TimeoutMs || 60000;
+  const stage2TimeoutMs = deps.stage2TimeoutMs || 180000;
+  const stage3TimeoutMs = deps.stage3TimeoutMs || 60000;
 
   const stages = [];
   let prepass = null;
   let codeArtifact = '';
   let gateReview = null;
+  let repairUsed = false;
 
   function notifyStage(stageName, status, extra) {
     if (typeof deps.emitSseEvent === 'function') {
@@ -272,6 +347,7 @@ async function executeCrWorkflow(input, deps) {
 
     notifyStage('completed', workflowStatus, {
       failedStage: failedStage || null,
+      repairUsed: repairUsed,
       reefCommitted: Boolean(reef && reef.committed)
     });
 
@@ -280,14 +356,18 @@ async function executeCrWorkflow(input, deps) {
       workflowStatus: workflowStatus,
       failedStage: failedStage || null,
       failureReason: failureReason || null,
+      repairUsed: repairUsed,
       correlationId: correlationId,
       totalDurationMs: nowFn() - startedAt,
-      codingMaxTokens: codingMaxTokens,
+      qwenMaxTokens: qwenMaxTokens === null ? 'unconstrained_vllm_context' : qwenMaxTokens,
+      geminiReviewMaxTokens: geminiReviewMaxTokens,
       cr: crText,
       rawRequirement: rawRequirement,
+      deliverableMode: prepass ? prepass.deliverableMode : 'SINGLE_FILE_CODE',
       prepass: prepass,
       augmentedRequirement: prepass ? prepass.augmentedRequirement : '',
       acceptanceCriteria: prepass ? prepass.acceptanceCriteria : [],
+      implementationTraps: prepass ? prepass.implementationTraps : [],
       codeArtifact: codeArtifact,
       gateReview: gateReview,
       reply: ok ? codeArtifact : augmentedFailureReport,
@@ -302,7 +382,7 @@ async function executeCrWorkflow(input, deps) {
   const t1 = nowFn();
   const s1Res = await deps.callGeminiJson({
     prompt: buildStage1PrepassPrompt(crText, rawRequirement),
-    maxTokens: 2048,
+    maxTokens: geminiReviewMaxTokens,
     temperature: 0.2,
     timeoutMs: stage1TimeoutMs,
     correlationId: correlationId
@@ -320,15 +400,32 @@ async function executeCrWorkflow(input, deps) {
     });
     return await finalizeAndCommit(false, 'gemini_prepass', s1Res.error || 'gemini_prepass_failed');
   }
+  if (s1Res.finishReason === 'MAX_TOKENS') {
+    const truncErr = 'gemini_prepass_truncated_max_tokens_' + geminiReviewMaxTokens;
+    stages.push({
+      stage: 'gemini_prepass',
+      engine: 'gemini',
+      ok: false,
+      status: 'truncated',
+      durationMs: nowFn() - t1,
+      timeoutMs: stage1TimeoutMs,
+      error: truncErr,
+      preview: ''
+    });
+    return await finalizeAndCommit(false, 'gemini_prepass', truncErr);
+  }
 
   try {
     const pObj = parseStrictJsonObject(s1Res.text);
     const decision = String(pObj.prepassDecision || '').trim().toUpperCase();
+    const rawMode = String(pObj.deliverableMode || '').trim().toUpperCase();
     prepass = {
       prepassDecision: decision === 'READY' ? 'READY' : 'BLOCKED',
+      deliverableMode: rawMode === 'MULTI_FILE_CODE' ? 'MULTI_FILE_CODE' : 'SINGLE_FILE_CODE',
       functionalReviewNotes: cleanStringList(pObj.functionalReviewNotes, 12, 500),
       augmentedRequirement: String(pObj.augmentedRequirement || '').trim(),
       acceptanceCriteria: cleanStringList(pObj.acceptanceCriteria, 12, 500),
+      implementationTraps: cleanStringList(pObj.implementationTraps, 8, 500),
       blockingIssues: cleanStringList(pObj.blockingIssues, 10, 500)
     };
 
@@ -361,7 +458,7 @@ async function executeCrWorkflow(input, deps) {
       durationMs: nowFn() - t1,
       timeoutMs: stage1TimeoutMs,
       error: '',
-      preview: prepass.augmentedRequirement.slice(0, 360)
+      preview: ('[' + prepass.deliverableMode + '] ' + prepass.augmentedRequirement).slice(0, 360)
     });
   } catch (parseErr) {
     const errMsg = 'gemini_prepass_schema_invalid: ' + String((parseErr && parseErr.message) || 'parse_error');
@@ -378,158 +475,211 @@ async function executeCrWorkflow(input, deps) {
     return await finalizeAndCommit(false, 'gemini_prepass', errMsg);
   }
 
-  // --- STAGE 2: Qwen Coding Pass (No Gemini coder fallback!) ---
-  notifyStage('qwen_coding', 'running');
-  const t2 = nowFn();
-  const s2Res = await deps.callQwenCoder({
-    prompt: buildStage2QwenCodingPrompt(crText, prepass.augmentedRequirement, prepass.acceptanceCriteria),
-    maxTokens: codingMaxTokens,
-    temperature: 0.2,
-    timeoutMs: stage2TimeoutMs,
-    correlationId: correlationId
-  });
-  if (!s2Res.ok) {
-    stages.push({
-      stage: 'qwen_coding',
-      engine: 'qwen',
-      ok: false,
-      status: s2Res.status || 'error',
-      durationMs: nowFn() - t2,
+  async function runCodingAndGateAttempt(stageSuffix, repairCtx) {
+    const codeStageName = stageSuffix ? ('qwen_coding_' + stageSuffix) : 'qwen_coding';
+    const gateStageName = stageSuffix ? ('gemini_gate_review_' + stageSuffix) : 'gemini_gate_review';
+
+    // --- STAGE 2: Unleashed Qwen Coding Pass (No Gemini coder fallback!) ---
+    notifyStage(codeStageName, 'running');
+    const t2 = nowFn();
+    const s2Res = await deps.callQwenCoder({
+      prompt: buildStage2QwenCodingPrompt(crText, prepass, repairCtx),
+      maxTokens: qwenMaxTokens,
+      temperature: 0.6,
+      topP: 0.95,
       timeoutMs: stage2TimeoutMs,
-      error: s2Res.error || 'qwen_coding_failed',
-      preview: ''
+      correlationId: correlationId
     });
-    return await finalizeAndCommit(false, 'qwen_coding', s2Res.error || 'qwen_coding_failed');
-  }
-
-  try {
-    codeArtifact = stripAndValidateQwenCode(s2Res.rawText !== undefined ? s2Res.rawText : s2Res.reply);
-    stages.push({
-      stage: 'qwen_coding',
-      engine: 'qwen',
-      ok: true,
-      status: 'ok',
-      durationMs: nowFn() - t2,
-      timeoutMs: stage2TimeoutMs,
-      error: '',
-      preview: codeArtifact.slice(0, 360)
-    });
-  } catch (qErr) {
-    const qMsg = String((qErr && qErr.message) || 'qwen_invalid_output');
-    stages.push({
-      stage: 'qwen_coding',
-      engine: 'qwen',
-      ok: false,
-      status: 'invalid_output',
-      durationMs: nowFn() - t2,
-      timeoutMs: stage2TimeoutMs,
-      error: qMsg,
-      preview: ''
-    });
-    return await finalizeAndCommit(false, 'qwen_coding', qMsg);
-  }
-
-  // --- STAGE 3: Gemini Adversarial Post-Coding Gate Review ---
-  notifyStage('gemini_gate_review', 'running');
-  const t3 = nowFn();
-  const s3Res = await deps.callGeminiJson({
-    prompt: buildStage3GateReviewPrompt(
-      crText,
-      rawRequirement,
-      prepass.augmentedRequirement,
-      prepass.acceptanceCriteria,
-      codeArtifact
-    ),
-    maxTokens: 2048,
-    temperature: 0.1,
-    timeoutMs: stage3TimeoutMs,
-    correlationId: correlationId
-  });
-  if (!s3Res.ok) {
-    stages.push({
-      stage: 'gemini_gate_review',
-      engine: 'gemini',
-      ok: false,
-      status: s3Res.status || 'error',
-      durationMs: nowFn() - t3,
-      timeoutMs: stage3TimeoutMs,
-      error: s3Res.error || 'gemini_gate_failed',
-      preview: ''
-    });
-    return await finalizeAndCommit(false, 'gemini_gate_review', s3Res.error || 'gemini_gate_failed');
-  }
-
-  try {
-    const gObj = parseStrictJsonObject(s3Res.text);
-    const rawVerdict = String(gObj.verdict || '').trim().toUpperCase();
-    const metCriteria = cleanStringList(gObj.metCriteria, 16, 500);
-    const unmetCriteria = cleanStringList(gObj.unmetCriteria, 16, 500);
-    const defects = cleanStringList(gObj.defects, 16, 600);
-    const remediationGuidance = cleanStringList(gObj.remediationGuidance, 16, 600);
-    const summary = String(gObj.summary || '').trim().slice(0, 1200);
-
-    // Fail-closed: PASS requires explicit PASS verdict AND zero unmet criteria AND zero defects
-    const passed = rawVerdict === 'PASS' && unmetCriteria.length === 0 && defects.length === 0;
-    const downgraded = rawVerdict === 'PASS' && !passed;
-
-    gateReview = {
-      verdict: passed ? 'PASS' : 'FAIL',
-      downgradedFromPass: downgraded,
-      summary: summary || (passed ? 'All acceptance criteria satisfied.' : 'Candidate implementation failed gate review.'),
-      metCriteria: metCriteria,
-      unmetCriteria: unmetCriteria,
-      defects: defects,
-      remediationGuidance: remediationGuidance
-    };
-
-    if (!passed) {
-      const failReason = downgraded
-        ? 'gate_downgraded_pass_with_unmet_criteria_or_defects'
-        : ('gate_rejected: ' + (defects[0] || unmetCriteria[0] || gateReview.summary));
+    if (!s2Res.ok) {
       stages.push({
-        stage: 'gemini_gate_review',
-        engine: 'gemini',
+        stage: codeStageName,
+        engine: 'qwen',
         ok: false,
-        status: 'rejected',
-        durationMs: nowFn() - t3,
-        timeoutMs: stage3TimeoutMs,
-        error: failReason,
-        preview: gateReview.summary.slice(0, 360)
+        status: s2Res.status || 'error',
+        durationMs: nowFn() - t2,
+        timeoutMs: stage2TimeoutMs,
+        error: s2Res.error || 'qwen_coding_failed',
+        preview: ''
       });
-      return await finalizeAndCommit(false, 'gemini_gate_review', failReason);
+      return { done: true, result: await finalizeAndCommit(false, codeStageName, s2Res.error || 'qwen_coding_failed') };
+    }
+    if (s2Res.finishReason === 'length') {
+      const lenErr = 'qwen_context_limit_reached';
+      stages.push({
+        stage: codeStageName,
+        engine: 'qwen',
+        ok: false,
+        status: 'truncated',
+        durationMs: nowFn() - t2,
+        timeoutMs: stage2TimeoutMs,
+        error: lenErr,
+        preview: ''
+      });
+      return { done: true, result: await finalizeAndCommit(false, codeStageName, lenErr) };
     }
 
-    stages.push({
-      stage: 'gemini_gate_review',
-      engine: 'gemini',
-      ok: true,
-      status: 'ok',
-      durationMs: nowFn() - t3,
-      timeoutMs: stage3TimeoutMs,
-      error: '',
-      preview: gateReview.summary.slice(0, 360)
-    });
+    try {
+      codeArtifact = extractCleanCodeArtifact(
+        s2Res.rawText !== undefined ? s2Res.rawText : s2Res.reply,
+        prepass.deliverableMode
+      );
+      stages.push({
+        stage: codeStageName,
+        engine: 'qwen',
+        ok: true,
+        status: 'ok',
+        durationMs: nowFn() - t2,
+        timeoutMs: stage2TimeoutMs,
+        error: '',
+        preview: codeArtifact.slice(0, 360)
+      });
+    } catch (qErr) {
+      const qMsg = String((qErr && qErr.message) || 'qwen_invalid_output');
+      stages.push({
+        stage: codeStageName,
+        engine: 'qwen',
+        ok: false,
+        status: 'invalid_output',
+        durationMs: nowFn() - t2,
+        timeoutMs: stage2TimeoutMs,
+        error: qMsg,
+        preview: ''
+      });
+      return { done: true, result: await finalizeAndCommit(false, codeStageName, qMsg) };
+    }
 
-    return await finalizeAndCommit(true, null, null);
-  } catch (gParseErr) {
-    const gMsg = 'gemini_gate_schema_invalid: ' + String((gParseErr && gParseErr.message) || 'parse_error');
-    stages.push({
-      stage: 'gemini_gate_review',
-      engine: 'gemini',
-      ok: false,
-      status: 'schema_error',
-      durationMs: nowFn() - t3,
+    // --- STAGE 3: Gemini Adversarial Post-Coding Gate Review (8192 maxOutputTokens) ---
+    notifyStage(gateStageName, 'running');
+    const t3 = nowFn();
+    const s3Res = await deps.callGeminiJson({
+      prompt: buildStage3GateReviewPrompt(crText, rawRequirement, prepass, codeArtifact),
+      maxTokens: geminiReviewMaxTokens,
+      temperature: 0.1,
       timeoutMs: stage3TimeoutMs,
-      error: gMsg,
-      preview: ''
+      correlationId: correlationId
     });
-    return await finalizeAndCommit(false, 'gemini_gate_review', gMsg);
+    if (!s3Res.ok) {
+      stages.push({
+        stage: gateStageName,
+        engine: 'gemini',
+        ok: false,
+        status: s3Res.status || 'error',
+        durationMs: nowFn() - t3,
+        timeoutMs: stage3TimeoutMs,
+        error: s3Res.error || 'gemini_gate_failed',
+        preview: ''
+      });
+      return { done: true, result: await finalizeAndCommit(false, gateStageName, s3Res.error || 'gemini_gate_failed') };
+    }
+    if (s3Res.finishReason === 'MAX_TOKENS') {
+      const gTruncErr = 'gemini_gate_truncated_max_tokens_' + geminiReviewMaxTokens;
+      stages.push({
+        stage: gateStageName,
+        engine: 'gemini',
+        ok: false,
+        status: 'truncated',
+        durationMs: nowFn() - t3,
+        timeoutMs: stage3TimeoutMs,
+        error: gTruncErr,
+        preview: ''
+      });
+      return { done: true, result: await finalizeAndCommit(false, gateStageName, gTruncErr) };
+    }
+
+    try {
+      const gObj = parseStrictJsonObject(s3Res.text);
+      const rawVerdict = String(gObj.verdict || '').trim().toUpperCase();
+      const metCriteria = cleanStringList(gObj.metCriteria, 16, 500);
+      const unmetCriteria = cleanStringList(gObj.unmetCriteria, 16, 500);
+      const defects = cleanStringList(gObj.defects, 16, 600);
+      const remediationGuidance = cleanStringList(gObj.remediationGuidance, 16, 600);
+      const summary = String(gObj.summary || '').trim().slice(0, 1200);
+
+      const passed = rawVerdict === 'PASS' && unmetCriteria.length === 0 && defects.length === 0;
+      const downgraded = rawVerdict === 'PASS' && !passed;
+
+      gateReview = {
+        verdict: passed ? 'PASS' : 'FAIL',
+        downgradedFromPass: downgraded,
+        summary: summary || (passed ? 'All acceptance criteria satisfied.' : 'Candidate implementation failed gate review.'),
+        metCriteria: metCriteria,
+        unmetCriteria: unmetCriteria,
+        defects: defects,
+        remediationGuidance: remediationGuidance
+      };
+
+      if (!passed) {
+        const failReason = downgraded
+          ? 'gate_downgraded_pass_with_unmet_criteria_or_defects'
+          : ('gate_rejected: ' + (defects[0] || unmetCriteria[0] || gateReview.summary));
+        stages.push({
+          stage: gateStageName,
+          engine: 'gemini',
+          ok: false,
+          status: 'rejected',
+          durationMs: nowFn() - t3,
+          timeoutMs: stage3TimeoutMs,
+          error: failReason,
+          preview: gateReview.summary.slice(0, 360)
+        });
+        return { done: false, gateStageName: gateStageName, failReason: failReason };
+      }
+
+      stages.push({
+        stage: gateStageName,
+        engine: 'gemini',
+        ok: true,
+        status: 'ok',
+        durationMs: nowFn() - t3,
+        timeoutMs: stage3TimeoutMs,
+        error: '',
+        preview: gateReview.summary.slice(0, 360)
+      });
+
+      return { done: true, result: await finalizeAndCommit(true, null, null) };
+    } catch (gParseErr) {
+      const gMsg = 'gemini_gate_schema_invalid: ' + String((gParseErr && gParseErr.message) || 'parse_error');
+      stages.push({
+        stage: gateStageName,
+        engine: 'gemini',
+        ok: false,
+        status: 'schema_error',
+        durationMs: nowFn() - t3,
+        timeoutMs: stage3TimeoutMs,
+        error: gMsg,
+        preview: ''
+      });
+      return { done: true, result: await finalizeAndCommit(false, gateStageName, gMsg) };
+    }
   }
+
+  const firstAttempt = await runCodingAndGateAttempt('', null);
+  if (firstAttempt.done) {
+    return firstAttempt.result;
+  }
+
+  if (!allowRepair) {
+    return await finalizeAndCommit(false, firstAttempt.gateStageName, firstAttempt.failReason);
+  }
+
+  // Opt-in single self-repair pass (--repair)
+  repairUsed = true;
+  const repairAttempt = await runCodingAndGateAttempt('repair1', {
+    summary: gateReview.summary,
+    unmetCriteria: gateReview.unmetCriteria,
+    defects: gateReview.defects,
+    remediationGuidance: gateReview.remediationGuidance,
+    priorCode: codeArtifact
+  });
+  if (repairAttempt.done) {
+    return repairAttempt.result;
+  }
+  return await finalizeAndCommit(false, repairAttempt.gateStageName, repairAttempt.failReason);
 }
 
 module.exports = {
   normalizeCrText: normalizeCrText,
   parseStrictJsonObject: parseStrictJsonObject,
-  stripAndValidateQwenCode: stripAndValidateQwenCode,
+  extractCleanCodeArtifact: extractCleanCodeArtifact,
   executeCrWorkflow: executeCrWorkflow
 };

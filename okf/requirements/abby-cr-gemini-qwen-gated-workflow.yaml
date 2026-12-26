@@ -3,17 +3,19 @@ type: "requirement"
 id: "abby-cr-gemini-qwen-gated-workflow"
 project: "abby-reef"
 status: "approved"
-updated_at: "2026-12-26T14:25:00Z"
+updated_at: "2026-12-26T15:05:00Z"
 
 feature:
-  name: "Three-Stage Gated CR Coding Workflow (Gemini Pre-Pass, Qwen Coding, Gemini Gate)"
+  name: "Three-Stage Gated CR Coding Workflow (Unleashed Local Qwen + 8192 Gemini Gate)"
   description: >
     Accept a Change Request (CR) and requirement on Abby Edge, pre-pass the
-    requirement through Gemini for functional review and augmentation, pass the
-    CR and augmented requirement to Qwen for coding with reviewer independence
-    enforced, pass Qwen's code back through Gemini for gate verification, return
-    PASSED on clean verification or STEP_FAILED augmented with all feedback on
-    any failure, and commit the full audit record to SurrealDB in D-028 order.
+    requirement through Gemini (8192 output budget) for functional review,
+    deliverable-scope locking (SINGLE_FILE_CODE vs MULTI_FILE_CODE), and
+    implementation-trap extraction, pass the augmented spec to self-hosted
+    Colab Qwen with no artificial max_tokens cap and thinking-mode sampling
+    (temperature 0.6, top_p 0.95), audit Qwen's artifact back through Gemini
+    (8192 output budget), and return clean runnable code on PASSED or a full
+    STEP_FAILED dossier without overwriting source files with prose.
 
 context:
   application_state: "edge-communication"
@@ -21,67 +23,68 @@ context:
 
 scenarios:
   - number: 1
-    id: "cr-workflow-passes-all-three-stages"
-    name: "CR and requirement pass Gemini pre-pass, Qwen coding, and Gemini final gate"
+    id: "cr-workflow-unleashed-qwen-passes-single-file"
+    name: "Unleashed Qwen omits max_tokens, strips outer fences on SINGLE_FILE_CODE, and passes 8192-token Gemini gate"
     status: "verified"
     given:
-      - "abby-edge is online with valid Bearer auth, Gemini API key, Colab Qwen /health 200, and SurrealDB /rpc"
+      - "abby-edge is online with Bearer auth, Gemini API key, Colab Qwen /health 200, and SurrealDB /rpc"
     when:
-      - "SK posts a valid cr and requirement to POST /workflow/cr"
-      - "Gemini Stage 1 returns READY with functionalReviewNotes, augmentedRequirement, and acceptanceCriteria"
-      - "Qwen Stage 2 generates a non-empty codeArtifact"
-      - "Gemini Stage 3 returns PASS with zero unmetCriteria and zero defects"
+      - "SK submits a single-file Python CR and requirement to POST /workflow/cr without specifying qwenMaxTokens"
+      - "Gemini Stage 1 (maxOutputTokens=8192) returns READY with deliverableMode=SINGLE_FILE_CODE, augmentedRequirement, acceptanceCriteria, and implementationTraps"
+      - "Qwen Stage 2 runs with max_tokens omitted, temperature=0.6, top_p=0.95, and emits a fenced Python module"
+      - "Gemini Stage 3 (maxOutputTokens=8192) audits the unwrapped Python module and returns verdict=PASS"
     then:
-      - "abby-edge commits D-028 sequence=1 history (8812) before sequence=2 cache (8811) and sequence=3+ subject_fact"
-      - "abby-edge returns HTTP 200 with ok=true, workflowStatus=PASSED, augmentedRequirement, codeArtifact, and gateReview"
+      - "vLLM receives no artificial max_tokens field on the Stage 2 request"
+      - "codeArtifact is unwrapped to pure runnable Python without outer Markdown fences"
+      - "abby-edge commits D-028 sequence=1 history (8812) before sequence=2 cache (8811) and sequence=3+ subject_fact and returns workflowStatus=PASSED"
 
   - number: 2
-    id: "gemini-gate-rejects-qwen-code-with-augmented-feedback"
-    name: "Gemini Stage 3 rejects Qwen output and returns full STEP_FAILED feedback bundle"
+    id: "gemini-gate-rejects-qwen-code-single-pass-default"
+    name: "Gemini Stage 3 rejects buggy code and returns STEP_FAILED dossier without hidden retries by default"
     type: "negative"
     status: "verified"
     given:
-      - "Gemini Stage 1 produced augmentedRequirement and acceptanceCriteria"
-      - "Qwen Stage 2 returned candidate code missing a required check"
+      - "repair is false (default)"
+      - "Qwen Stage 2 returns candidate code violating an acceptance criterion"
     when:
       - "Gemini Stage 3 returns verdict=FAIL with unmetCriteria, defects, and remediationGuidance"
     then:
-      - "abby-edge does not loop or retry Qwen behind the scenes"
-      - "abby-edge returns HTTP 200 with ok=false, workflowStatus=STEP_FAILED, failedStage=gemini_gate_review, augmentedRequirement, codeArtifact, gateReview, and augmentedFailureReport"
+      - "abby-edge does not re-invoke Qwen"
+      - "abby-edge returns workflowStatus=STEP_FAILED with failedStage=gemini_gate_review and full augmentedFailureReport"
 
   - number: 3
-    id: "qwen-offline-fails-stage-2-without-gemini-self-coding"
-    name: "Unreachable Qwen fails Stage 2 cleanly without falling back to Gemini coder"
-    type: "negative"
+    id: "opt-in-single-repair-pass-recovers-gate-rejection"
+    name: "Opt-in repair=true runs at most one Qwen repair pass with Stage 3 defects and passes re-audit"
     status: "verified"
     given:
-      - "Gemini Stage 1 succeeded and produced augmentedRequirement"
-      - "Colab Qwen is unreachable or circuit-open"
+      - "SK explicitly sets repair=true (abbey --cr --repair)"
+      - "Initial Stage 3 gate review returns verdict=FAIL with concrete defects"
     when:
-      - "Stage 2 dispatches the coding pass"
+      - "abby-edge feeds Stage 3 defects and remediationGuidance to Qwen for one repair pass and re-runs Gemini gate review"
     then:
-      - "abby-edge refuses Gemini coding fallback, skips Stage 3, and returns workflowStatus=STEP_FAILED with failedStage=qwen_coding and Stage 1 augmentedRequirement preserved"
+      - "Qwen runs twice total (initial + 1 repair) and returns workflowStatus=PASSED when the repaired code satisfies all criteria"
 
   - number: 4
-    id: "gemini-prepass-blocks-contradictory-requirement"
-    name: "Gemini Stage 1 blocks contradictory CR before calling Qwen"
+    id: "qwen-context-limit-or-offline-fails-closed-without-gemini-self-coding"
+    name: "Qwen offline or hitting physical vLLM finish_reason=length fails Stage 2 without Gemini coder fallback"
     type: "negative"
     status: "verified"
     given:
-      - "SK submits a contradictory CR and requirement"
+      - "Stage 1 succeeded"
+      - "Colab Qwen is unreachable or returns finish_reason=length"
     when:
-      - "Gemini Stage 1 returns prepassDecision=BLOCKED with blockingIssues"
+      - "Stage 2 executes"
     then:
-      - "Stages 2 and 3 do not run and abby-edge returns workflowStatus=STEP_FAILED with failedStage=gemini_prepass"
+      - "abby-edge refuses Gemini coding fallback, skips Stage 3, and returns workflowStatus=STEP_FAILED (failedStage=qwen_coding) with Stage 1 augmentedRequirement preserved"
 
   - number: 5
-    id: "malformed-or-contradictory-gemini-json-fails-closed"
-    name: "Malformed JSON or PASS with non-empty unmetCriteria fails closed as STEP_FAILED"
+    id: "gemini-max-tokens-truncation-or-contradictory-pass-fails-closed"
+    name: "Gemini MAX_TOKENS truncation or PASS with unmetCriteria fails closed as STEP_FAILED"
     type: "negative"
     status: "verified"
     given:
-      - "Gemini Stage 3 returns verdict=PASS while unmetCriteria or defects is non-empty, or emits invalid JSON"
+      - "Gemini Stage 3 returns finishReason=MAX_TOKENS or verdict=PASS alongside non-empty unmetCriteria"
     when:
-      - "abby-edge validates the Stage 3 payload"
+      - "abby-edge validates Stage 3 output"
     then:
-      - "abby-edge downgrades the result to workflowStatus=STEP_FAILED (failedStage=gemini_gate_review)"
+      - "abby-edge fails closed with workflowStatus=STEP_FAILED (failedStage=gemini_gate_review)"
