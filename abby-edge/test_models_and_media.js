@@ -45,6 +45,7 @@ describe('D-067 per-query models, Grok image options, Grok video, and /ARC01 UI'
   const imageCalls = [];
   const videoCalls = [];
   const videoStatusCalls = [];
+  let videoGenerateSeq = 0;
   const historyDocs = [];
   let imageRejectOptionalOnce = false;
 
@@ -111,18 +112,24 @@ describe('D-067 per-query models, Grok image options, Grok video, and /ARC01 UI'
 
         if (parsedUrl.pathname === '/xai/v1/videos/generations') {
           videoCalls.push(body);
+          videoGenerateSeq += 1;
+          const requestId = 'vidreq_d067_' + String(videoGenerateSeq).padStart(3, '0');
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ request_id: 'vidreq_d067_001', status: 'pending' }));
+          res.end(JSON.stringify({ request_id: requestId, status: 'pending' }));
           return;
         }
 
         if (parsedUrl.pathname.indexOf('/xai/v1/videos/') === 0) {
           videoStatusCalls.push(parsedUrl.pathname);
+          const statusId = parsedUrl.pathname.split('/').pop();
+          const clip = statusId === 'vidreq_d067_001'
+            ? 'https://vidgen.x.ai/renders/abby-d067.mp4'
+            : ('https://vidgen.x.ai/renders/' + statusId + '.mp4');
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
             status: 'done',
             model: 'grok-imagine-video',
-            video: { url: 'https://vidgen.x.ai/renders/abby-d067.mp4', duration: 8 }
+            video: { url: clip, duration: 8 }
           }));
           return;
         }
@@ -180,7 +187,7 @@ describe('D-067 per-query models, Grok image options, Grok video, and /ARC01 UI'
     const health = await (await fetch(baseUrl + '/health', {
       headers: { Authorization: 'Bearer ' + TOKEN }
     })).json();
-    assert.strictEqual(health.version, 'd069');
+    assert.strictEqual(health.version, 'd070');
     assert.ok(health.models);
     assert.strictEqual(health.models.defaults.gemini, 'gemini-3.8-flash');
     assert.strictEqual(health.models.defaults.grok, 'grok-4.3');
@@ -355,6 +362,7 @@ describe('D-067 per-query models, Grok image options, Grok video, and /ARC01 UI'
       })
     });
     assert.strictEqual(gen.status, 200);
+    assert.strictEqual(gen.headers.get('cache-control'), 'no-store');
     const genJson = await gen.json();
     assert.strictEqual(genJson.requestId, 'vidreq_d067_001');
     assert.strictEqual(genJson.status, 'pending');
@@ -373,6 +381,7 @@ describe('D-067 per-query models, Grok image options, Grok video, and /ARC01 UI'
       headers: { Authorization: 'Bearer ' + TOKEN }
     });
     assert.strictEqual(poll.status, 200);
+    assert.strictEqual(poll.headers.get('cache-control'), 'no-store');
     const pollJson = await poll.json();
     assert.strictEqual(pollJson.requestId, 'vidreq_d067_001');
     assert.strictEqual(pollJson.status, 'done');
@@ -428,6 +437,14 @@ describe('D-067 per-query models, Grok image options, Grok video, and /ARC01 UI'
     assert.ok(html.indexOf('id="btnGenerateVideo"') !== -1);
     assert.ok(html.indexOf('id="btnPollVideo"') !== -1);
     assert.ok(html.indexOf('id="btnSaveVideoConfig"') !== -1);
+    assert.ok(html.indexOf('id="btnVideoCleanReset"') !== -1);
+    assert.ok(html.indexOf('New / Clean Reset') !== -1);
+    assert.ok(html.indexOf('id="btnVideoRegenFresh"') !== -1);
+    assert.ok(html.indexOf('Regenerate Fresh') !== -1);
+    assert.ok(html.indexOf('videoGenSeq') !== -1);
+    assert.ok(html.indexOf('isStaleVideoJob') !== -1);
+    assert.ok(html.indexOf('cancelVideoPoll') !== -1);
+    assert.ok(html.indexOf('cacheBustVideoUrl') !== -1);
     assert.ok(html.indexOf('Save Config') !== -1);
     assert.ok(html.indexOf('<table') === -1);
     assert.ok(html.indexOf('display:grid') === -1 && html.indexOf('display: grid') === -1);
@@ -437,5 +454,78 @@ describe('D-067 per-query models, Grok image options, Grok video, and /ARC01 UI'
     assert.ok(!/\|[-: ]+\|/.test(uiSrc));
     assert.ok(html.indexOf('min-height:var(--tap)') !== -1);
     assert.ok(html.indexOf('#0B0E14') !== -1);
+    assert.ok(html.indexOf('min-height:var(--tap)') !== -1);
+  });
+
+  it('sets Cache-Control no-store and issues a fresh requestId when the prompt is edited', async function () {
+    videoCalls.length = 0;
+    const first = await fetch(baseUrl + '/v1/grok/video/generate', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        correlationId: 'd070-vid-a',
+        prompt: 'A paper boat on the Isis at dusk',
+        requestId: 'vidreq_should_not_reuse'
+      })
+    });
+    assert.strictEqual(first.status, 200);
+    assert.strictEqual(first.headers.get('cache-control'), 'no-store');
+    const firstJson = await first.json();
+    assert.ok(firstJson.requestId);
+    assert.notStrictEqual(firstJson.requestId, 'vidreq_should_not_reuse');
+
+    const second = await fetch(baseUrl + '/v1/grok/video/generate', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        correlationId: 'd070-vid-b',
+        prompt: 'A heron lifting off the Isis at dawn',
+        requestId: firstJson.requestId
+      })
+    });
+    assert.strictEqual(second.status, 200);
+    assert.strictEqual(second.headers.get('cache-control'), 'no-store');
+    const secondJson = await second.json();
+    assert.ok(secondJson.requestId);
+    assert.notStrictEqual(secondJson.requestId, firstJson.requestId);
+    assert.strictEqual(videoCalls.length, 2);
+    assert.ok(String(videoCalls[0].prompt).indexOf('paper boat') !== -1);
+    assert.ok(String(videoCalls[1].prompt).indexOf('heron lifting off') !== -1);
+    assert.notStrictEqual(videoCalls[0].prompt, videoCalls[1].prompt);
+
+    const statusA = await fetch(baseUrl + '/v1/grok/video/status/' + encodeURIComponent(firstJson.requestId) + '?_ts=1&seq=1', {
+      headers: { Authorization: 'Bearer ' + TOKEN }
+    });
+    const statusB = await fetch(baseUrl + '/v1/grok/video/status/' + encodeURIComponent(secondJson.requestId) + '?_ts=2&seq=2', {
+      headers: { Authorization: 'Bearer ' + TOKEN }
+    });
+    assert.strictEqual(statusA.status, 200);
+    assert.strictEqual(statusB.status, 200);
+    assert.strictEqual(statusA.headers.get('cache-control'), 'no-store');
+    assert.strictEqual(statusB.headers.get('cache-control'), 'no-store');
+    const statusAJson = await statusA.json();
+    const statusBJson = await statusB.json();
+    assert.strictEqual(statusAJson.requestId, firstJson.requestId);
+    assert.strictEqual(statusBJson.requestId, secondJson.requestId);
+    assert.notStrictEqual(statusAJson.videoUrl, statusBJson.videoUrl);
+  });
+
+  it('renders /ARC01 clean video reset controls with a stale-poll guard and D-051 compliance', function () {
+    const html = buildConsoleHtml({ mountPrefix: '', manifestHref: '/ARC01/manifest.json' });
+    const uiSrc = fs.readFileSync(path.join(__dirname, 'console_ui.js'), 'utf8');
+    assert.ok(html.indexOf('id="btnVideoCleanReset"') !== -1);
+    assert.ok(html.indexOf('New / Clean Reset') !== -1);
+    assert.ok(html.indexOf('id="vidPrompt"') !== -1);
+    assert.ok(html.indexOf('id="vidPlayer"') !== -1);
+    assert.ok(html.indexOf('videoGenSeq') !== -1);
+    assert.ok(html.indexOf('isStaleVideoJob') !== -1);
+    assert.ok(html.indexOf('beginFreshVideoJob') !== -1);
+    assert.ok(html.indexOf('cache: "no-store"') !== -1);
+    assert.ok(html.indexOf('<table') === -1);
+    assert.ok(html.indexOf('display:grid') === -1 && html.indexOf('display: grid') === -1);
+    assert.ok(html.indexOf('display:inline-grid') === -1 && html.indexOf('display: inline-grid') === -1);
+    assert.ok(uiSrc.indexOf('<table') === -1);
+    assert.ok(uiSrc.indexOf('display:grid') === -1 && uiSrc.indexOf('display: grid') === -1);
+    assert.ok(!/\|[-: ]+\|/.test(uiSrc));
   });
 });

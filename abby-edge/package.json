@@ -1,8 +1,8 @@
 {
   "name": "abby-edge",
-  "version": "0.69.0",
+  "version": "0.70.0",
   "private": true,
-  "description": "Abby Reef loopback TLS edge router, SurrealDB D-028 persistence client, 3-stage CR workflow, jailed drive.file Asset Sink, temporary /ARC01 mobile console, live Jira GW panel, D-064 chat perimeter, D-065 sliding sessions with WebAuthn passkeys, D-066 live web search with Google browser research augmentation, D-067 per-query models and media, D-068 truth-gated prequery with multi-query Google research, and D-069 Qwen-first image and film prompt builder",
+  "description": "Abby Reef loopback TLS edge router, SurrealDB D-028 persistence client, 3-stage CR workflow, jailed drive.file Asset Sink, temporary /ARC01 mobile console, live Jira GW panel, D-064 chat perimeter, D-065 sliding sessions with WebAuthn passkeys, D-066 live web search with Google browser research augmentation, D-067 per-query models and media, D-068 truth-gated prequery with multi-query Google research, D-069 Qwen-first image and film prompt builder, and D-070 clean Grok Video regeneration on /ARC01",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",

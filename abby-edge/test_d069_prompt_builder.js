@@ -357,7 +357,7 @@ describe('D-069 /v1/prompt-builder HTTP, webhook relay, and /health', function (
 
   it('exposes prompt builder capability on /health without secrets and rejects unauthenticated builds', async function () {
     const health = await (await fetch(baseUrl + '/health', { headers: { Authorization: 'Bearer ' + TOKEN } })).json();
-    assert.strictEqual(health.version, 'd069');
+    assert.strictEqual(health.version, 'd070');
     assert.ok(health.promptBuilder);
     assert.strictEqual(health.promptBuilder.available, true);
     assert.strictEqual(health.promptBuilder.defaultProvider, 'qwen');

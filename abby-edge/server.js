@@ -712,7 +712,11 @@ function createEdgeApp(overrides) {
 
   function sendJson(res, status, obj, correlationId, startedAt, extra) {
     const body = JSON.stringify(obj);
-    const headers = { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) };
+    const headers = {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(body),
+      'Cache-Control': 'no-store'
+    };
     if (correlationId) headers['X-Correlation-Id'] = correlationId;
     res.writeHead(status, headers);
     res.end(body);
@@ -2092,7 +2096,7 @@ function createEdgeApp(overrides) {
     const now = cfg.nowFn();
     sendJson(res, 200, {
       status: 'ok',
-      version: 'd069',
+      version: 'd070',
       workflows: ['cr'],
       models: buildHealthModels(cfg),
       promptBuilder: promptBuilder.healthSnapshot(),
@@ -2620,7 +2624,10 @@ function createEdgeApp(overrides) {
         sendJson(res, 400, { ok: false, error: 'gkvideo_request_id_invalid' }, '', startedAt, { route: 'grok_video_status' });
         return;
       }
-      grokVideoService.pollStatus(requestId, '').then(function (statusBody) {
+      const statusCid = (typeof req.headers['x-correlation-id'] === 'string')
+        ? String(req.headers['x-correlation-id']).trim()
+        : '';
+      grokVideoService.pollStatus(requestId, statusCid).then(function (statusBody) {
         sendJson(res, 200, statusBody, '', startedAt, { route: 'grok_video_status', requestId: requestId });
       }).catch(function (err) {
         sendGrokVideoError(res, err, '', startedAt, 'grok_video_status');
@@ -3861,7 +3868,7 @@ if (require.main === module) {
   app.server.listen(app.cfg.port, app.cfg.host, function () {
     console.log(JSON.stringify({
       ts: new Date().toISOString(),
-      msg: 'abby-edge listening (d069)',
+      msg: 'abby-edge listening (d070)',
       host: app.cfg.host,
       port: app.cfg.port,
       workflows: ['cr'],
