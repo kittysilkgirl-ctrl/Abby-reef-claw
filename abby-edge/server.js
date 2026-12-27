@@ -39,14 +39,16 @@ const STOP_WORDS = new Set([
   'where', 'which', 'while', 'with', 'without', 'would', 'your',
   'last', 'night', 'today', 'tonight', 'yesterday', 'morning', 'evening', 'thoughts', 'thought', 'think',
   'shocked', 'accidentally', 'accidental', 'cared', 'care', 'lived', 'live', 'living', 'much', 'many',
-  'really', 'feel', 'felt', 'feeling', 'went', 'wrong', 'things', 'thing', 'inspect', 'help', 'while'
+  'really', 'feel', 'felt', 'feeling', 'went', 'wrong', 'things', 'thing', 'inspect', 'help', 'while',
+  'the', 'and', 'for', 'from', 'your', 'own', 'look', 'making', 'scratch', 'phone'
 ]);
 
 const QWEN_FAST_TRIP_CODES = ['EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH'];
 
 const REEF_CANONICAL_ANCHORS = [
   'insulin', 'Humalog', 'Tresiba', 'gliclazide', 'GlucoRx', 'LibreLink', 'fibromyalgia',
-  'POTS', 'Section', 'housing', 'Kitty', 'Maya', 'SurrealDB', 'OpenClaw', 'Jira'
+  'POTS', 'Section', 'housing', 'Kitty', 'Maya', 'SurrealDB', 'OpenClaw', 'Jira',
+  'LLM', 'mobile'
 ];
 
 const REEF_NOT_QUARANTINED = '(quarantined IS NONE OR quarantined = false)';
@@ -126,18 +128,18 @@ function consoleMountPrefix(originalPathname) {
 }
 
 function localShapeFallback(rawInput) {
-  const text = String(rawInput || '').trim().replace(/\s+/g, ' ');
+  const text = normalizeReefDomainTerms(String(rawInput || '').trim().replace(/\s+/g, ' '));
   const first = text.slice(0, 180) || 'Carry out the requested work.';
   return [
     'TL;DR:',
     first,
-    'Scope: preserve the original request without adding unstated work.',
+    'Scope: preserve the normalised request without adding unstated work.',
     '',
     'FACTS:',
-    '- ' + (text.slice(0, 400) || 'The user supplied an empty request.'),
+    '- The request was cleaned of mobile typos and kept as one structured prompt.',
     '',
     'DIRECTIVES:',
-    '- Carry out the request exactly as stated.'
+    '- Carry out the normalised request exactly as stated.'
   ].join('\n');
 }
 
@@ -230,7 +232,10 @@ function normalizeReefDomainTerms(text) {
     [/\bdidnt\b/gi, 'did not'],
     [/\bdont\b/gi, 'do not'],
     [/\bimdpect\b/gi, 'inspect'],
-    [/\bwebt\b/gi, 'went']
+    [/\bwebt\b/gi, 'went'],
+    [/\bmibile\b/gi, 'mobile'],
+    [/\brealidtic\b/gi, 'realistic'],
+    [/\bthd\b/gi, 'the']
   ];
   replacements.forEach(function (pair) {
     out = out.replace(pair[0], pair[1]);
@@ -301,6 +306,12 @@ function hostnameIsBlocked(hostname) {
     if (second >= 16 && second <= 31) return true;
   }
   return false;
+}
+
+function isBrowserSafetyBlocked(text) {
+  const s = String(text || '');
+  if (s.indexOf("Blocked by safety policy: {'decision': 'require_confirmation'") !== -1) return true;
+  return s.indexOf('Blocked by safety policy') !== -1 && s.indexOf('require_confirmation') !== -1;
 }
 
 function resolveBrowserTargetUrl(spec, prompt) {
@@ -679,6 +690,7 @@ function createEdgeApp(overrides) {
   }
 
   async function shapeRawInput(rawInput, correlationId) {
+    const cleanedInput = normalizeReefDomainTerms(rawInput);
     const prompt = [
       'Rewrite the user request into this exact British English format.',
       'Do not add commentary, markdown fences, or extra headings.',
@@ -698,7 +710,7 @@ function createEdgeApp(overrides) {
       '- <Hard boundary or exclusion>',
       '',
       'User request:',
-      String(rawInput || '')
+      String(cleanedInput || '')
     ].join('\n');
     const gem = await invokeGeminiCall({
       prompt: prompt,
@@ -710,7 +722,7 @@ function createEdgeApp(overrides) {
     if (gem && gem.ok && shapedOutputLooksCanonical(gem.text)) {
       return { shaped: gem.text.trim(), source: 'gemini', fallbackUsed: false };
     }
-    return { shaped: localShapeFallback(rawInput), source: 'local_fallback', fallbackUsed: true };
+    return { shaped: localShapeFallback(cleanedInput), source: 'local_fallback', fallbackUsed: true };
   }
 
   function resolveCloudMaxTokens(spec, topMaxTokens) {
@@ -874,7 +886,7 @@ function createEdgeApp(overrides) {
     const persist = persistOpts || {};
     const qHash = sha256Hex(queryText);
     const okBranches = (Array.isArray(branchList) ? branchList : []).filter(function (r) {
-      return r && r.ok && typeof r.reply === 'string' && r.reply.trim();
+      return r && r.ok && r.status !== 'safety_blocked' && typeof r.reply === 'string' && r.reply.trim();
     });
     const cleanCacheReply = persist.cacheReply !== undefined
       ? String(persist.cacheReply || '')
@@ -1274,6 +1286,18 @@ function createEdgeApp(overrides) {
         const d = await r.json();
         const out = (d && (d.final_response || d.result || d.answer || d.output)) || d;
         const text = typeof out === 'string' ? out.trim() : JSON.stringify(out);
+        const rawDump = typeof d === 'string' ? d : JSON.stringify(d || {});
+        if (isBrowserSafetyBlocked(text) || isBrowserSafetyBlocked(rawDump)) {
+          return {
+            leg: 'browser',
+            ok: false,
+            status: 'safety_blocked',
+            timeoutMs: timeoutMs,
+            durationMs: cfg.nowFn() - t0,
+            error: 'browser_safety_confirmation_required',
+            reply: text
+          };
+        }
         return { leg: leg, ok: true, status: 'ok', timeoutMs: timeoutMs, durationMs: cfg.nowFn() - t0, reply: text };
       }
       throw new Error('unknown_leg_' + leg);
@@ -2050,12 +2074,23 @@ function createEdgeApp(overrides) {
           const last = stmts.length ? stmts[stmts.length - 1].result : [];
           const rows = Array.isArray(last) ? last : (last ? [last] : []);
           const ids = rows.map(function (row) { return row && row.id ? String(row.id) : ''; }).filter(Boolean);
+          const resolvedHistoryId = historyId || ((rows[0] && rows[0].historyId) ? String(rows[0].historyId) : '');
+          const resolvedCorrelationId = correlationId || ((rows[0] && rows[0].correlationId) ? String(rows[0].correlationId) : '');
+          emitSseEvent('reef.turn.quarantined', {
+            historyId: resolvedHistoryId,
+            correlationId: resolvedCorrelationId,
+            quarantinedCount: ids.length,
+            historyPreserved: true
+          });
           sendJson(res, 200, {
             ok: true,
+            historyPreserved: true,
+            historyId: resolvedHistoryId,
+            correlationId: resolvedCorrelationId,
             quarantinedCount: ids.length,
             ids: ids,
             historyImmutable: true
-          }, correlationId || '', startedAt, { route: 'reef_quarantine', quarantinedCount: ids.length });
+          }, resolvedCorrelationId, startedAt, { route: 'reef_quarantine', quarantinedCount: ids.length });
         } catch (qErr) {
           sendJson(res, 502, { ok: false, error: String((qErr && qErr.message) || 'quarantine_failed') }, correlationId || '', startedAt, {
             route: 'reef_quarantine'
@@ -2106,7 +2141,7 @@ function createEdgeApp(overrides) {
           sendJson(res, 200, {
             ok: true,
             correlationId: correlationId,
-            shaped: localShapeFallback(rawInput),
+            shaped: localShapeFallback(normalizeReefDomainTerms(rawInput)),
             source: 'local_fallback',
             fallbackUsed: true,
             reefWritten: false
@@ -2624,6 +2659,7 @@ module.exports = {
   extractSubjectFacts: extractSubjectFacts,
   normalizeReefDomainTerms: normalizeReefDomainTerms,
   resolveBrowserTargetUrl: resolveBrowserTargetUrl,
+  isBrowserSafetyBlocked: isBrowserSafetyBlocked,
   snapshotQwenCircuit: snapshotQwenCircuit,
   clampInt: clampInt,
   computeLlmTimeoutMs: computeLlmTimeoutMs,

@@ -106,3 +106,21 @@ scenarios:
       - "invalid start_url returns error browser_invalid_start_url without calling cfg.browserUrl"
       - "when zero legs succeed, 8812 history commits with degraded true"
       - "zero 8811 cache or subject_fact rows are created"
+      - "a browser HTTP 200 body matching Blocked by safety policy and require_confirmation is classified safety_blocked and never enters 8811 cache"
+
+  - number: 7
+    id: "quarantine-sse-and-arc01-tail-guards"
+    name: "Quarantine emits SSE, extra typos normalise, and /ARC01 guards empty fan-out and duplicate Send Raw"
+    status: "approved"
+    given:
+      - "POST /v1/reef/quarantine succeeds"
+      - "SK uses /ARC01 Shape Preview, CHAT fan-out, and token pills"
+    when:
+      - "quarantine, typo extraction, and console dispatch run"
+    then:
+      - "the quarantine response includes ok, historyPreserved, historyId, correlationId, and quarantinedCount"
+      - "SSE broadcasts reef.turn.quarantined"
+      - "extractSubjectFacts recognises LLM and mobile from the mibile / realidtic query"
+      - "CHAT defaults to Text 3 and the 4-leg pill is All 4 (+ Browser)"
+      - "the healthy-leg guard offers Enable Gem + Grok and Send"
+      - "opening Shaped request preview hides the bottom Send and Send Raw row"

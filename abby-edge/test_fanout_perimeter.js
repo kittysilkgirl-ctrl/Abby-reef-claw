@@ -47,6 +47,7 @@ async function runTests() {
   let openclawUp = true;
   let failAllLegs = false;
   let failGemini = false;
+  let browserSafetyBlock = false;
 
   const mockUpstream = http.createServer(function (req, res) {
     const chunks = [];
@@ -149,6 +150,12 @@ async function runTests() {
       if (parsedUrl.pathname === '/browser/run') {
         llmPayloads.browser.push(body);
         res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (browserSafetyBlock) {
+          res.end(JSON.stringify({
+            final_response: "Blocked by safety policy: {'decision': 'require_confirmation', 'reason': 'needs SK confirm'}"
+          }));
+          return;
+        }
         res.end(JSON.stringify({ final_response: 'Browser fetched the page.' }));
         return;
       }
@@ -219,6 +226,17 @@ async function runTests() {
     assert.ok(html.indexOf('rawBypass: rawBypass') !== -1);
     assert.ok(html.indexOf('qwen.circuit.updated') !== -1);
     assert.ok(html.indexOf('state.legs = ["qwen", "gemini", "grok"]') !== -1);
+    assert.ok(html.indexOf('Text 3 (Qwen + Gem + Grok)') !== -1);
+    assert.ok(html.indexOf('All 4 (+ Browser)') !== -1);
+    assert.ok(html.indexOf('Browser Target URL (https://...)') !== -1);
+    assert.ok(html.indexOf('Enable Gem + Grok') !== -1);
+    assert.ok(html.indexOf('healthyTextLegBlocked') !== -1);
+    assert.ok(html.indexOf('[2048, 4096, 8192]') !== -1);
+    assert.ok(html.indexOf('Close Preview') !== -1);
+    assert.ok(html.indexOf('id="sendRow"') !== -1);
+    assert.ok(html.indexOf('setPreviewOpen') !== -1);
+    assert.ok(html.indexOf('normalizeMobileTypos') !== -1);
+    assert.ok(html.indexOf('mibile') !== -1);
 
     const health = await (await fetch(baseUrl + '/health', { headers: { Authorization: 'Bearer ' + TOKEN } })).json();
     assert.strictEqual(health.version, 'd064');
@@ -339,6 +357,14 @@ async function runTests() {
     assert.ok(subjects.indexOf('insulin') !== -1, 'indulin must normalise to insulin from the query');
     assert.ok(subjects.indexOf('last') === -1, 'ladt becomes last and is filtered as a stopword');
     assert.ok(subjects.indexOf('ladt') === -1);
+    const llmFacts = extractSubjectFacts(
+      'look at making your own llm from scratch in a mibile phone is it realidtic',
+      'A local mobile LLM can be realistic with a small quantised model.'
+    );
+    const llmSubjects = llmFacts.map(function (f) { return String(f.subject); });
+    assert.ok(llmSubjects.indexOf('LLM') !== -1, 'llm must be recognised as LLM');
+    assert.ok(llmSubjects.map(function (s) { return s.toLowerCase(); }).indexOf('mobile') !== -1, 'mibile must normalise to mobile');
+    assert.strictEqual(normalizeReefDomainTerms('thd mibile realidtic').indexOf('the mobile realistic') !== -1, true);
 
     rpcCalls.length = 0;
     failGemini = true;
@@ -379,6 +405,24 @@ async function runTests() {
     });
     assert.strictEqual(csrfMissing.status, 403);
 
+    const quarSseAbort = new AbortController();
+    const quarSse = await fetch(baseUrl + '/v1/events', {
+      headers: { Authorization: 'Bearer ' + TOKEN },
+      signal: quarSseAbort.signal
+    });
+    assert.strictEqual(quarSse.status, 200);
+    const quarReader = quarSse.body.getReader();
+    const quarDecoder = new TextDecoder();
+    let quarSseBuf = '';
+    const quarSseWait = (async function () {
+      while (quarSseBuf.indexOf('reef.turn.quarantined') === -1) {
+        const chunk = await quarReader.read();
+        if (chunk.done) break;
+        quarSseBuf += quarDecoder.decode(chunk.value, { stream: true });
+      }
+      return quarSseBuf;
+    })();
+
     rpcCalls.length = 0;
     const quar = await fetch(baseUrl + '/v1/reef/quarantine', {
       method: 'POST',
@@ -392,8 +436,16 @@ async function runTests() {
     assert.strictEqual(quar.status, 200);
     const quarJson = await quar.json();
     assert.strictEqual(quarJson.ok, true);
-    assert.strictEqual(quarJson.historyImmutable, true);
+    assert.strictEqual(quarJson.historyPreserved, true);
+    assert.strictEqual(quarJson.historyId, 'adhesive_token:hist_perm_001');
+    assert.strictEqual(quarJson.correlationId, 'd064-cache-hygiene');
     assert.ok(quarJson.quarantinedCount >= 1);
+    const quarSseText = await Promise.race([
+      quarSseWait,
+      new Promise(function (resolve) { setTimeout(function () { resolve(quarSseBuf); }, 1500); })
+    ]);
+    assert.ok(String(quarSseText).indexOf('reef.turn.quarantined') !== -1, 'SSE must broadcast reef.turn.quarantined');
+    quarSseAbort.abort();
     const quarSql = rpcCalls[0].body.params[0];
     assert.ok(quarSql.indexOf('UPDATE adhesive_token SET quarantined = true') !== -1);
     assert.ok(quarSql.indexOf('8812') === -1);
@@ -489,6 +541,48 @@ async function runTests() {
     assert.strictEqual(browserSsrf.error, 'browser_invalid_start_url');
     assert.strictEqual(browserSsrf.status, 'rejected');
     assert.strictEqual(llmPayloads.browser.length, 0);
+
+    browserSafetyBlock = true;
+    llmPayloads.browser.length = 0;
+    rpcCalls.length = 0;
+    const fanSafety = await fetch(baseUrl + '/fanout', {
+      method: 'POST',
+      headers: bearer,
+      body: JSON.stringify({
+        correlationId: 'd064-safety-blocked',
+        query: 'Open the public docs page',
+        legs: ['browser', 'gemini'],
+        branches: { browser: { start_url: 'https://en.wikipedia.org/wiki/Insulin' } }
+      })
+    });
+    const fanSafetyBody = await fanSafety.json();
+    const browserSafety = fanSafetyBody.branches.find(function (b) { return b.leg === 'browser'; });
+    assert.strictEqual(browserSafety.ok, false);
+    assert.strictEqual(browserSafety.status, 'safety_blocked');
+    assert.strictEqual(browserSafety.error, 'browser_safety_confirmation_required');
+    assert.strictEqual(fanSafety.status, 200);
+    const safetyCache = rpcCalls[1] && rpcCalls[1].body.params[1].doc0;
+    assert.ok(safetyCache && safetyCache.replyPreview.indexOf('Blocked by safety policy') === -1);
+    assert.ok(safetyCache.replyPreview.indexOf('[gemini]') !== -1);
+
+    rpcCalls.length = 0;
+    const fanSafetyOnly = await fetch(baseUrl + '/fanout', {
+      method: 'POST',
+      headers: bearer,
+      body: JSON.stringify({
+        correlationId: 'd064-safety-only',
+        query: 'Open the public docs page alone',
+        legs: ['browser'],
+        branches: { browser: { start_url: 'https://en.wikipedia.org/wiki/Insulin' } }
+      })
+    });
+    browserSafetyBlock = false;
+    assert.strictEqual(fanSafetyOnly.status, 502);
+    const fanSafetyOnlyBody = await fanSafetyOnly.json();
+    assert.strictEqual(fanSafetyOnlyBody.branches[0].status, 'safety_blocked');
+    assert.strictEqual(fanSafetyOnlyBody.reef.cacheCommitted, false);
+    assert.strictEqual(rpcCalls.length, 1, 'all-blocked fanout writes history only');
+    assert.strictEqual(rpcCalls[0].body.params[1].doc.degraded, true);
 
     failAllLegs = true;
     rpcCalls.length = 0;
