@@ -96,6 +96,9 @@ function buildConsoleHtml(opts) {
     '.legCard,.researchCard,.turn{overflow-wrap:anywhere;word-break:break-word}\n' +
     '.sourceList{display:flex;flex-direction:column;gap:4px}\n' +
     '.listenPill{display:inline-flex;align-items:center;min-height:var(--tap);padding:8px 12px;border-radius:999px;border:1px solid var(--line);color:var(--cyan);background:#182131}\n' +
+    '.factPills,.searchChips{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n' +
+    '.factPill,.searchChip{display:inline-flex;align-items:center;min-height:var(--tap);padding:8px 12px;border-radius:999px;border:1px solid var(--line);color:var(--cyan);background:#182131;text-decoration:none;overflow-wrap:anywhere}\n' +
+    '.factCard{display:flex;flex-direction:column;gap:8px;border:1px solid var(--line);border-radius:14px;padding:10px;background:#101722}\n' +
     '.composerRow{display:flex;flex-wrap:nowrap;gap:8px;align-items:stretch}\n' +
     '.composerRow label{flex:1 1 auto;min-width:0}\n' +
     '#btnVoice{flex:0 0 auto;align-self:stretch}\n' +
@@ -182,8 +185,10 @@ function buildConsoleHtml(opts) {
     '<div class="row" id="presetPills"></div>\n' +
     '<div class="row" id="webSearchPills"></div>\n' +
     '<p class="caption" id="webSearchCaption">Web Search grounds Gemini and Grok. Non-CHAT and non-CR modes automatically run Google Browser Research and Augmentation after the legs return.</p>\n' +
+    '<div class="row" id="geminiOptionPills"></div>\n' +
+    '<p class="caption" id="geminiOptionCaption">Gemini Decisions API uses the Interactions endpoint. Antigravity (AG) asks Gemini for a handoff spec, or forwards it live when the bridge URL is configured on claw-vm.</p>\n' +
     '<details id="modelsBar">\n' +
-    '<summary>Models</summary>\n' +
+    '<summary>Models / Options</summary>\n' +
     '<p class="caption">Pick a preset or type a custom model for each text leg. Choices stay on this phone and travel with every fan-out.</p>\n' +
     '<label>Gemini model<select id="modelGemini"></select></label>\n' +
     '<label>Gemini custom model<input id="modelGeminiCustom" type="text" maxlength="120" autocomplete="off" spellcheck="false"></label>\n' +
@@ -337,6 +342,8 @@ function buildConsoleHtml(opts) {
     '    qwenCircuitOpen: false,\n' +
     '    passkeyStatus: null,\n' +
     '    webSearch: false,\n' +
+    '    geminiApiMode: "generateContent",\n' +
+    '    geminiUseAntigravity: false,\n' +
     '    models: { gemini: "", grok: "", qwen: "" },\n' +
     '    modelDefaults: { gemini: "gemini-3.8-flash", grok: "grok-4.3", qwen: "qwen4-35b-a3b", grokImage: "grok-imagine-image", grokVideo: "grok-imagine-video" },\n' +
     '    modelPresets: { gemini: [], grok: [], qwen: [], grokImage: [], grokVideo: [] },\n' +
@@ -1237,6 +1244,18 @@ function buildConsoleHtml(opts) {
     '        ? "Web Search is on. Gemini and Grok will use live search. Non-CHAT and non-CR modes automatically run Google Browser Research and Augmentation after the legs return."\n' +
     '        : "Web Search is off. Non-CHAT and non-CR modes automatically run Google Browser Research and Augmentation after the legs return.";\n' +
     '    }\n' +
+    '    var gemOptHost = $("geminiOptionPills");\n' +
+    '    if (gemOptHost) {\n' +
+    '      gemOptHost.innerHTML = "";\n' +
+    '      gemOptHost.appendChild(pill("Gemini Decisions API", state.geminiApiMode === "interactions", function () {\n' +
+    '        state.geminiApiMode = state.geminiApiMode === "interactions" ? "generateContent" : "interactions";\n' +
+    '        renderChrome();\n' +
+    '      }));\n' +
+    '      gemOptHost.appendChild(pill("Use Antigravity (AG)", state.geminiUseAntigravity === true, function () {\n' +
+    '        state.geminiUseAntigravity = !state.geminiUseAntigravity;\n' +
+    '        renderChrome();\n' +
+    '      }));\n' +
+    '    }\n' +
     '    $("browserFields").classList.toggle("hidden", state.legs.indexOf("browser") === -1);\n' +
     '    if ($("healthyLegGuard")) $("healthyLegGuard").classList.toggle("hidden", !healthyTextLegBlocked());\n' +
     '    if (!healthyTextLegBlocked() && $("sendStatus") && $("sendStatus").textContent === "No healthy text leg is selected.") {\n' +
@@ -1289,6 +1308,28 @@ function buildConsoleHtml(opts) {
     '    if (list.childNodes.length) host.appendChild(list);\n' +
     '  }\n' +
     '  function renderFanoutDetails(card, response) {\n' +
+    '    var pre = response.preQuery;\n' +
+    '    if (pre && Array.isArray(pre.shapedFactList) && pre.shapedFactList.length) {\n' +
+    '      var factBox = document.createElement("section");\n' +
+    '      factBox.className = "factCard";\n' +
+    '      var factTitle = document.createElement("h3");\n' +
+    '      factTitle.textContent = "Shaped Fact List";\n' +
+    '      var factMeta = document.createElement("p");\n' +
+    '      factMeta.className = "caption";\n' +
+    '      factMeta.textContent = "Provider " + String(pre.provider || "unknown") + (pre.model ? (" · " + pre.model) : "");\n' +
+    '      var pills = document.createElement("div");\n' +
+    '      pills.className = "factPills";\n' +
+    '      pre.shapedFactList.forEach(function (fact) {\n' +
+    '        var pillEl = document.createElement("span");\n' +
+    '        pillEl.className = "factPill";\n' +
+    '        pillEl.textContent = String(fact || "");\n' +
+    '        pills.appendChild(pillEl);\n' +
+    '      });\n' +
+    '      factBox.appendChild(factTitle);\n' +
+    '      factBox.appendChild(factMeta);\n' +
+    '      factBox.appendChild(pills);\n' +
+    '      card.appendChild(factBox);\n' +
+    '    }\n' +
     '    (response.branches || []).forEach(function (b) {\n' +
     '      var legCard = document.createElement("section");\n' +
     '      legCard.className = "legCard";\n' +
@@ -1307,6 +1348,24 @@ function buildConsoleHtml(opts) {
     '        note.className = "caption";\n' +
     '        note.textContent = "This fan-out browser leg had no target URL. Google research below used the browser separately.";\n' +
     '        legCard.appendChild(note);\n' +
+    '      }\n' +
+    '      if (b.leg === "gemini" && b.geminiApiMode) {\n' +
+    '        var modeBadge = document.createElement("span");\n' +
+    '        modeBadge.className = "badge";\n' +
+    '        modeBadge.textContent = "Gemini API " + String(b.geminiApiMode);\n' +
+    '        legCard.appendChild(modeBadge);\n' +
+    '      }\n' +
+    '      if (b.leg === "gemini" && b.fallbackNote) {\n' +
+    '        var fb = document.createElement("p");\n' +
+    '        fb.className = "caption";\n' +
+    '        fb.textContent = String(b.fallbackNote);\n' +
+    '        legCard.appendChild(fb);\n' +
+    '      }\n' +
+    '      if (b.leg === "gemini" && b.antigravity) {\n' +
+    '        var ag = document.createElement("p");\n' +
+    '        ag.className = "caption";\n' +
+    '        ag.textContent = "Antigravity " + String(b.antigravity.mode || "") + (b.antigravity.status ? (" · " + b.antigravity.status) : "");\n' +
+    '        legCard.appendChild(ag);\n' +
     '      }\n' +
     '      if ((b.leg === "gemini" || b.leg === "grok") && b.groundingSources) {\n' +
     '        appendSourceLinks(legCard, b.groundingSources);\n' +
@@ -1329,8 +1388,33 @@ function buildConsoleHtml(opts) {
     '      var reply = document.createElement("pre");\n' +
     '      reply.textContent = String(research.augmentedReply || research.browserFindings || "");\n' +
     '      box.appendChild(title);\n' +
+    '      var planner = document.createElement("span");\n' +
+    '      planner.className = "badge";\n' +
+    '      var plannerName = String(research.plannerProvider || "deterministic");\n' +
+    '      planner.textContent = "Planner " + plannerName.charAt(0).toUpperCase() + plannerName.slice(1);\n' +
+    '      box.appendChild(planner);\n' +
     '      box.appendChild(query);\n' +
     '      box.appendChild(status);\n' +
+    '      if (Array.isArray(research.searchChips) && research.searchChips.length) {\n' +
+    '        var chipHost = document.createElement("div");\n' +
+    '        chipHost.className = "searchChips";\n' +
+    '        research.searchChips.forEach(function (chip) {\n' +
+    '          var a = document.createElement("a");\n' +
+    '          a.className = "searchChip tap";\n' +
+    '          a.href = String((chip && chip.url) || "#");\n' +
+    '          a.rel = "noreferrer";\n' +
+    '          a.target = "_blank";\n' +
+    '          a.textContent = "G " + String((chip && chip.query) || "search");\n' +
+    '          chipHost.appendChild(a);\n' +
+    '        });\n' +
+    '        box.appendChild(chipHost);\n' +
+    '      }\n' +
+    '      if (Array.isArray(research.unverifiedClaims) && research.unverifiedClaims.length) {\n' +
+    '        var unver = document.createElement("p");\n' +
+    '        unver.className = "caption";\n' +
+    '        unver.textContent = "Unverified: " + research.unverifiedClaims.join("; ");\n' +
+    '        box.appendChild(unver);\n' +
+    '      }\n' +
     '      if (research.googleUrl) {\n' +
     '        var g = document.createElement("a");\n' +
     '        g.className = "citeLink tap";\n' +
@@ -1479,7 +1563,9 @@ function buildConsoleHtml(opts) {
     '          rawBypass: rawBypass,\n' +
     '          maxTokens: maxTokens,\n' +
     '          webSearch: state.webSearch === true,\n' +
-    '          models: collectSelectedModels()\n' +
+    '          models: collectSelectedModels(),\n' +
+    '          geminiApiMode: state.geminiApiMode === "interactions" ? "interactions" : "generateContent",\n' +
+    '          geminiUseAntigravity: state.geminiUseAntigravity === true\n' +
     '        };\n' +
     '        if ($("saveDriveToggle").checked) body.saveToDrive = saveDriveSpec("drivePath", "driveMime", "driveLeg");\n' +
     '        var f = await postJson("/fanout", body, true);\n' +
