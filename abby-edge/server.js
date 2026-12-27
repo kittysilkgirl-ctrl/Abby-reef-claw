@@ -32,6 +32,14 @@ const {
   loadChatSystemPrompt,
   resolveLegSystemPrompt
 } = require('./chat_perimeter.js');
+const {
+  resolveFanoutWebSearch,
+  shouldAttachGeminiGoogleSearch,
+  extractGeminiGrounding,
+  extractGrokCitations,
+  compactResearchProvenance,
+  createWebResearchAugmenter
+} = require('./web_research_augmenter.js');
 
 const STOP_WORDS = new Set([
   'about', 'after', 'again', 'against', 'also', 'because', 'been', 'before', 'being', 'between', 'both',
@@ -410,6 +418,7 @@ function buildConfig(env, overrides) {
     qwenModel: o.qwenModel || e.ABBY_QWEN_MODEL || 'qwen4-35b-a3b',
     geminiModel: o.geminiModel || e.ABBY_GEMINI_MODEL || 'gemini-3.8-flash',
     grokModel: o.grokModel || e.ABBY_GROK_MODEL || 'grok-4.3',
+    grokSearchMode: o.grokSearchMode || e.ABBY_GROK_SEARCH_MODE || 'auto',
     grokImageModel: o.grokImageModel || e.ABBY_GROK_IMAGE_MODEL || 'grok-imagine-image',
     grokImageTimeoutMs: o.grokImageTimeoutMs || Number(e.ABBY_GROK_IMAGE_TIMEOUT_MS || 60000),
     surrealRpcUrl: o.surrealRpcUrl || ('http://' + surrealBind + '/rpc'),
@@ -1025,6 +1034,9 @@ function createEdgeApp(overrides) {
       committedAt: committedIso
     };
     if (persist.historyDegraded) historyDoc.degraded = true;
+    if (persist.researchAugmentation) {
+      historyDoc.researchAugmentation = compactResearchProvenance(persist.researchAugmentation);
+    }
 
     let histStatements;
     try {
@@ -1073,6 +1085,9 @@ function createEdgeApp(overrides) {
       mediaPointers: mediaPointers,
       committedAt: committedIso
     };
+    if (persist.researchAugmentation) {
+      cacheDoc.researchAugmentation = compactResearchProvenance(persist.researchAugmentation);
+    }
 
     const batchVars = { doc0: cacheDoc };
     let batchSql = 'CREATE adhesive_token CONTENT $doc0;\n';
@@ -1250,6 +1265,9 @@ function createEdgeApp(overrides) {
       if (opts.systemInstruction && String(opts.systemInstruction).trim()) {
         geminiBody.systemInstruction = { parts: [{ text: String(opts.systemInstruction).trim() }] };
       }
+      if (shouldAttachGeminiGoogleSearch(opts)) {
+        geminiBody.tools = [{ google_search: {} }];
+      }
       const r = await fetch(u, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Correlation-Id': opts.correlationId },
@@ -1262,13 +1280,16 @@ function createEdgeApp(overrides) {
       const finishReason = String((cand && cand.finishReason) || '');
       const text = extractGeminiTextParts(d);
       if (!text) throw new Error(finishReason === 'MAX_TOKENS' ? 'gemini_truncated_empty' : 'gemini_empty');
+      const grounding = extractGeminiGrounding(d);
       return {
         ok: true,
         status: 'ok',
         finishReason: finishReason,
         durationMs: cfg.nowFn() - t0,
         timeoutMs: timeoutMs,
-        text: text
+        text: text,
+        groundingSources: grounding.groundingSources,
+        webSearchQueries: grounding.webSearchQueries
       };
     } catch (e) {
       const isTo = Boolean(e && (e.name === 'TimeoutError' || e.name === 'AbortError'));
@@ -1316,34 +1337,72 @@ function createEdgeApp(overrides) {
           maxTokens: cloudTokens,
           timeoutMs: timeoutMs,
           correlationId: correlationId,
-          systemInstruction: sysPrompt
+          systemInstruction: sysPrompt,
+          webSearch: branchOpts.webSearch === true
         });
         if (!gRes.ok) {
           return { leg: 'gemini', ok: false, status: gRes.status, timeoutMs: timeoutMs, durationMs: gRes.durationMs, error: gRes.error };
         }
-        return { leg: 'gemini', ok: true, status: 'ok', timeoutMs: timeoutMs, durationMs: gRes.durationMs, reply: gRes.text };
+        return {
+          leg: 'gemini',
+          ok: true,
+          status: 'ok',
+          timeoutMs: timeoutMs,
+          durationMs: gRes.durationMs,
+          reply: gRes.text,
+          groundingSources: gRes.groundingSources || []
+        };
       }
       if (leg === 'grok') {
         if (!cfg.xaiKey) throw new Error('xai_key_missing');
         if (prompt.length > cfg.grokCharCap) throw new Error('grok_200k_cap_exceeded');
-        const r = await fetch(cfg.grokUrl, {
-          method: 'POST',
-          headers: { 'Authorization': 'Bearer ' + cfg.xaiKey, 'Content-Type': 'application/json', 'X-Correlation-Id': correlationId },
-          body: JSON.stringify({
-            model: cfg.grokModel,
-            stream: false,
-            max_tokens: cloudTokens,
-            messages: sysPrompt
-              ? [{ role: 'system', content: sysPrompt }, { role: 'user', content: prompt }]
-              : [{ role: 'user', content: prompt }]
-          }),
-          signal: AbortSignal.timeout(timeoutMs)
-        });
+        const grokMessages = sysPrompt
+          ? [{ role: 'system', content: sysPrompt }, { role: 'user', content: prompt }]
+          : [{ role: 'user', content: prompt }];
+        const grokPayload = {
+          model: cfg.grokModel,
+          stream: false,
+          max_tokens: cloudTokens,
+          messages: grokMessages
+        };
+        const wantGrokSearch = branchOpts.webSearch === true;
+        if (wantGrokSearch) {
+          grokPayload.search_parameters = {
+            mode: cfg.grokSearchMode || 'auto',
+            return_citations: true
+          };
+        }
+        async function postGrok(payload) {
+          return fetch(cfg.grokUrl, {
+            method: 'POST',
+            headers: { 'Authorization': 'Bearer ' + cfg.xaiKey, 'Content-Type': 'application/json', 'X-Correlation-Id': correlationId },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(timeoutMs)
+          });
+        }
+        let r = await postGrok(grokPayload);
+        if (wantGrokSearch && (r.status === 400 || r.status === 422)) {
+          const retryPayload = {
+            model: grokPayload.model,
+            stream: grokPayload.stream,
+            max_tokens: grokPayload.max_tokens,
+            messages: grokPayload.messages
+          };
+          r = await postGrok(retryPayload);
+        }
         if (!r.ok) throw new Error('grok_http_' + r.status);
         const d = await r.json();
         const text = String((d && d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content) || '').trim();
         if (!text) throw new Error('grok_empty');
-        return { leg: leg, ok: true, status: 'ok', timeoutMs: timeoutMs, durationMs: cfg.nowFn() - t0, reply: text };
+        return {
+          leg: leg,
+          ok: true,
+          status: 'ok',
+          timeoutMs: timeoutMs,
+          durationMs: cfg.nowFn() - t0,
+          reply: text,
+          groundingSources: extractGrokCitations(d)
+        };
       }
       if (leg === 'browser') {
         const target = resolveBrowserTargetUrl(spec && typeof spec === 'object' ? spec : {}, prompt);
@@ -1451,6 +1510,13 @@ function createEdgeApp(overrides) {
     }
   }
 
+  const webResearch = createWebResearchAugmenter({
+    cfg: cfg,
+    nowFn: cfg.nowFn,
+    emitSseEvent: emitSseEvent,
+    invokeGeminiCall: invokeGeminiCall
+  });
+
   function handleSseEvents(req, res, url, startedAt) {
     if (sseInFlight >= cfg.maxSseClients) {
       sendJson(res, 429, { error: 'too_many_sse_streams', maxSseClients: cfg.maxSseClients }, '', startedAt);
@@ -1557,7 +1623,7 @@ function createEdgeApp(overrides) {
     const now = cfg.nowFn();
     sendJson(res, 200, {
       status: 'ok',
-      version: 'd065',
+      version: 'd066',
       workflows: ['cr'],
       jira: {
         configured: Boolean(jiraBridge.isConfigured()),
@@ -2699,6 +2765,7 @@ function createEdgeApp(overrides) {
       const mediaPointers = sanitizeMediaPointers(parsed.media);
       const reqMode = typeof parsed.mode === 'string' ? parsed.mode.trim().toUpperCase() : 'CHAT';
       const rawBypass = parsed.rawBypass === true;
+      const webSearch = resolveFanoutWebSearch(parsed, reqMode);
       const isFanout = cleanPath === '/fanout' || cleanPath === '/v1/fanout' || Array.isArray(parsed.legs) || Boolean(parsed.branches);
 
       inFlight += 1;
@@ -2716,12 +2783,39 @@ function createEdgeApp(overrides) {
             const spec = (parsed.branches && parsed.branches[leg]) ? parsed.branches[leg] : query;
             return runSingleLeg(leg, spec, correlationId, explicitTopMaxTokens, {
               mode: reqMode,
-              rawBypass: rawBypass
+              rawBypass: rawBypass,
+              webSearch: webSearch
             });
           }));
           const stitched = branches.map(function (b) {
             return '[' + b.leg + ':' + b.status + ':' + b.durationMs + 'ms] ' + (b.ok ? b.reply : b.error);
           }).join('\n');
+
+          let researchAugmentation = { ran: false, reason: 'not_fanout' };
+          try {
+            researchAugmentation = await webResearch.runBrowserResearchAugmentation({
+              mode: reqMode,
+              userPrompt: query,
+              legReturns: branches,
+              correlationId: correlationId,
+              maxTokens: cloudMaxTokens,
+              timeoutMs: computeLlmTimeoutMs(cloudMaxTokens, cfg.llmTimeoutMs, cfg.llmMaxTimeoutMs, cfg.maxTokensCeiling),
+              systemInstruction: resolveLegSystemPrompt({
+                cfg: cfg,
+                mode: reqMode,
+                rawBypass: rawBypass
+              }),
+              opts: {
+                skipBrowserAugmentation: parsed.skipBrowserAugmentation === true
+              }
+            });
+          } catch (researchErr) {
+            researchAugmentation = {
+              ran: false,
+              reason: 'research_error',
+              error: String((researchErr && researchErr.message) || 'research_error').slice(0, 180)
+            };
+          }
 
           const anyOk = branches.some(function (b) { return b.ok; });
           let driveAsset = null;
@@ -2765,7 +2859,8 @@ function createEdgeApp(overrides) {
           try {
             reef = await commitD028Reef(correlationId, 'fanout', query, branches, stitched, mediaPointers, parsed.subjects, {
               fanoutHygiene: true,
-              historyDegraded: !anyOk
+              historyDegraded: !anyOk,
+              researchAugmentation: researchAugmentation
             });
             if (uploadedFanoutAsset && reef.committed) {
               emitSseEvent('drive.asset.saved', {
@@ -2796,6 +2891,8 @@ function createEdgeApp(overrides) {
             driveAsset: driveAsset,
             reply: stitched,
             reef: reef,
+            webSearch: webSearch,
+            researchAugmentation: researchAugmentation,
             qwenCircuit: snapshotQwenCircuit(qwenCircuit, cfg.nowFn())
           }, correlationId, startedAt, { route: 'fanout', reefCommitted: reef.committed });
           return;
@@ -2868,7 +2965,7 @@ if (require.main === module) {
   app.server.listen(app.cfg.port, app.cfg.host, function () {
     console.log(JSON.stringify({
       ts: new Date().toISOString(),
-      msg: 'abby-edge listening (d065)',
+      msg: 'abby-edge listening (d066)',
       host: app.cfg.host,
       port: app.cfg.port,
       workflows: ['cr'],
@@ -2895,5 +2992,6 @@ module.exports = {
   originIsAllowed: originIsAllowed,
   validateJiraBaseUrl: validateJiraBaseUrl,
   textToAdfDoc: textToAdfDoc,
-  DEFAULT_REEF_CHAT_SYSTEM_PROMPT: DEFAULT_REEF_CHAT_SYSTEM_PROMPT
+  DEFAULT_REEF_CHAT_SYSTEM_PROMPT: DEFAULT_REEF_CHAT_SYSTEM_PROMPT,
+  resolveFanoutWebSearch: resolveFanoutWebSearch
 };

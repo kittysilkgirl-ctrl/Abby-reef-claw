@@ -88,8 +88,13 @@ function buildConsoleHtml(opts) {
     '#passkeyList{display:flex;flex-direction:column;gap:8px}\n' +
     '.passkeyRow{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n' +
     'pre{white-space:pre-wrap;word-break:break-word;margin:0;font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;color:#D5DEE8}\n' +
+    'summary{min-height:var(--tap);display:flex;align-items:center}\n' +
     'img.preview{max-width:100%;border-radius:12px;border:1px solid var(--line)}\n' +
     'a{color:var(--cyan)}\n' +
+    '.legCard,.researchCard{display:flex;flex-direction:column;gap:8px;border:1px solid var(--line);border-radius:14px;padding:10px;background:#101722}\n' +
+    '.citeLink{display:flex;align-items:center;min-height:var(--tap);padding:8px 4px;overflow-wrap:anywhere;word-break:break-word;white-space:normal}\n' +
+    '.legCard,.researchCard,.turn{overflow-wrap:anywhere;word-break:break-word}\n' +
+    '.sourceList{display:flex;flex-direction:column;gap:4px}\n' +
     '@media (prefers-reduced-motion:reduce){*{animation:none !important;transition:none !important}}\n' +
     '</style>\n' +
     '</head>\n' +
@@ -170,6 +175,8 @@ function buildConsoleHtml(opts) {
     '<h2>Fan-out legs</h2>\n' +
     '<div class="row" id="legPills"></div>\n' +
     '<div class="row" id="presetPills"></div>\n' +
+    '<div class="row" id="webSearchPills"></div>\n' +
+    '<p class="caption" id="webSearchCaption">Web Search grounds Gemini and Grok. Non-CHAT and non-CR modes automatically run Google Browser Research and Augmentation after the legs return.</p>\n' +
     '<div id="browserFields" class="hidden">\n' +
     '<label>Browser Target URL (https://...)<input id="startUrl" type="url" placeholder="https://"></label>\n' +
     '<label>Browser goal (optional)<input id="browserGoal" type="text"></label>\n' +
@@ -276,7 +283,8 @@ function buildConsoleHtml(opts) {
     '    jiraConfigured: false,\n' +
     '    previewOpen: false,\n' +
     '    qwenCircuitOpen: false,\n' +
-    '    passkeyStatus: null\n' +
+    '    passkeyStatus: null,\n' +
+    '    webSearch: false\n' +
     '  };\n' +
     '  var MODES = ["CHAT", "DEV", "DOCS", "RESEARCH", "IMAGE / VIDEO"];\n' +
     '  var ROUTES = [\n' +
@@ -702,6 +710,7 @@ function buildConsoleHtml(opts) {
     '    if (state.mode === "DEV") state.legs = ["qwen"];\n' +
     '    if (state.mode === "DOCS") state.legs = ["gemini"];\n' +
     '    if (state.mode === "RESEARCH") state.legs = ["grok", "browser"];\n' +
+    '    state.webSearch = state.mode !== "CHAT";\n' +
     '    if ($("maxTokens") && !$("maxTokens").value) $("maxTokens").value = "8192";\n' +
     '    $("autoShape").checked = defaultShaperOn();\n' +
     '    $("autoShape").disabled = shouldBypassShaper();\n' +
@@ -922,6 +931,19 @@ function buildConsoleHtml(opts) {
     '        }));\n' +
     '      });\n' +
     '    }\n' +
+    '    var webHost = $("webSearchPills");\n' +
+    '    if (webHost) {\n' +
+    '      webHost.innerHTML = "";\n' +
+    '      webHost.appendChild(pill("Web Search", state.webSearch === true, function () {\n' +
+    '        state.webSearch = !state.webSearch;\n' +
+    '        renderChrome();\n' +
+    '      }));\n' +
+    '    }\n' +
+    '    if ($("webSearchCaption")) {\n' +
+    '      $("webSearchCaption").textContent = state.webSearch\n' +
+    '        ? "Web Search is on. Gemini and Grok will use live search. Non-CHAT and non-CR modes automatically run Google Browser Research and Augmentation after the legs return."\n' +
+    '        : "Web Search is off. Non-CHAT and non-CR modes automatically run Google Browser Research and Augmentation after the legs return.";\n' +
+    '    }\n' +
     '    $("browserFields").classList.toggle("hidden", state.legs.indexOf("browser") === -1);\n' +
     '    if ($("healthyLegGuard")) $("healthyLegGuard").classList.toggle("hidden", !healthyTextLegBlocked());\n' +
     '    if (!healthyTextLegBlocked() && $("sendStatus") && $("sendStatus").textContent === "No healthy text leg is selected.") {\n' +
@@ -944,6 +966,88 @@ function buildConsoleHtml(opts) {
     '      perHost.classList.add("hidden");\n' +
     '    }\n' +
     '  }\n' +
+    '  function citationItems(sources) {\n' +
+    '    if (!sources) return [];\n' +
+    '    if (Array.isArray(sources)) return sources;\n' +
+    '    if (Array.isArray(sources.chunks)) return sources.chunks;\n' +
+    '    return [];\n' +
+    '  }\n' +
+    '  function appendSourceLinks(host, sources) {\n' +
+    '    var list = document.createElement("div");\n' +
+    '    list.className = "sourceList";\n' +
+    '    citationItems(sources).forEach(function (src) {\n' +
+    '      var url = String((src && (src.url || src.uri)) || "").trim();\n' +
+    '      var title = String((src && (src.title || src.query)) || url || "Source");\n' +
+    '      if (url) {\n' +
+    '        var a = document.createElement("a");\n' +
+    '        a.className = "citeLink tap";\n' +
+    '        a.href = url;\n' +
+    '        a.rel = "noreferrer";\n' +
+    '        a.target = "_blank";\n' +
+    '        a.textContent = title;\n' +
+    '        list.appendChild(a);\n' +
+    '      } else if (title) {\n' +
+    '        var p = document.createElement("p");\n' +
+    '        p.className = "caption";\n' +
+    '        p.textContent = title;\n' +
+    '        list.appendChild(p);\n' +
+    '      }\n' +
+    '    });\n' +
+    '    if (list.childNodes.length) host.appendChild(list);\n' +
+    '  }\n' +
+    '  function renderFanoutDetails(card, response) {\n' +
+    '    (response.branches || []).forEach(function (b) {\n' +
+    '      var legCard = document.createElement("section");\n' +
+    '      legCard.className = "legCard";\n' +
+    '      var h = document.createElement("h3");\n' +
+    '      h.textContent = String(b.leg || "leg") + " · " + String(b.status || "");\n' +
+    '      var pre = document.createElement("pre");\n' +
+    '      pre.textContent = b.ok ? String(b.reply || "") : String(b.error || "");\n' +
+    '      legCard.appendChild(h);\n' +
+    '      legCard.appendChild(pre);\n' +
+    '      if (b.leg === "browser" && b.status === "skipped" && response.researchAugmentation && response.researchAugmentation.ran === true) {\n' +
+    '        var note = document.createElement("p");\n' +
+    '        note.className = "caption";\n' +
+    '        note.textContent = "This fan-out browser leg had no target URL. Google research below used the browser separately.";\n' +
+    '        legCard.appendChild(note);\n' +
+    '      }\n' +
+    '      if ((b.leg === "gemini" || b.leg === "grok") && b.groundingSources) {\n' +
+    '        appendSourceLinks(legCard, b.groundingSources);\n' +
+    '      }\n' +
+    '      card.appendChild(legCard);\n' +
+    '    });\n' +
+    '    var research = response.researchAugmentation;\n' +
+    '    if (research && research.ran === true) {\n' +
+    '      var box = document.createElement("section");\n' +
+    '      box.className = "researchCard";\n' +
+    '      var title = document.createElement("h3");\n' +
+    '      title.textContent = "GOOGLE RESEARCH & AUGMENTATION";\n' +
+    '      var query = document.createElement("p");\n' +
+    '      query.className = "caption";\n' +
+    '      query.textContent = "Google query: " + String(research.googleQuery || "");\n' +
+    '      query.style.overflowWrap = "anywhere";\n' +
+    '      var status = document.createElement("span");\n' +
+    '      status.className = "badge";\n' +
+    '      status.textContent = "Browser " + String(research.browserStatus || "unknown");\n' +
+    '      var reply = document.createElement("pre");\n' +
+    '      reply.textContent = String(research.augmentedReply || research.browserFindings || "");\n' +
+    '      box.appendChild(title);\n' +
+    '      box.appendChild(query);\n' +
+    '      box.appendChild(status);\n' +
+    '      if (research.googleUrl) {\n' +
+    '        var g = document.createElement("a");\n' +
+    '        g.className = "citeLink tap";\n' +
+    '        g.href = research.googleUrl;\n' +
+    '        g.rel = "noreferrer";\n' +
+    '        g.target = "_blank";\n' +
+    '        g.textContent = "Open Google search";\n' +
+    '        box.appendChild(g);\n' +
+    '      }\n' +
+    '      box.appendChild(reply);\n' +
+    '      appendSourceLinks(box, research.sources);\n' +
+    '      card.appendChild(box);\n' +
+    '    }\n' +
+    '  }\n' +
     '  function addTurn(title, body, meta) {\n' +
     '    var card = document.createElement("article");\n' +
     '    card.className = "turn";\n' +
@@ -952,7 +1056,11 @@ function buildConsoleHtml(opts) {
     '    var pre = document.createElement("pre");\n' +
     '    pre.textContent = body;\n' +
     '    card.appendChild(h);\n' +
-    '    card.appendChild(pre);\n' +
+    '    if (meta && meta.response && Array.isArray(meta.response.branches)) {\n' +
+    '      renderFanoutDetails(card, meta.response);\n' +
+    '    } else {\n' +
+    '      card.appendChild(pre);\n' +
+    '    }\n' +
     '    if (meta && meta.imageUrl) {\n' +
     '      var img = document.createElement("img");\n' +
     '      img.className = "preview";\n' +
@@ -1065,7 +1173,8 @@ function buildConsoleHtml(opts) {
     '          subjects: parseSubjects($("subjects").value),\n' +
     '          mode: state.mode,\n' +
     '          rawBypass: rawBypass,\n' +
-    '          maxTokens: maxTokens\n' +
+    '          maxTokens: maxTokens,\n' +
+    '          webSearch: state.webSearch === true\n' +
     '        };\n' +
     '        if ($("saveDriveToggle").checked) body.saveToDrive = saveDriveSpec("drivePath", "driveMime", "driveLeg");\n' +
     '        var f = await postJson("/fanout", body, true);\n' +
