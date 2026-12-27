@@ -25,6 +25,9 @@ const {
   textToAdfDoc
 } = require('./jira_bridge.js');
 const {
+  createPasskeyAuth
+} = require('./passkey_auth.js');
+const {
   DEFAULT_REEF_CHAT_SYSTEM_PROMPT,
   loadChatSystemPrompt,
   resolveLegSystemPrompt
@@ -436,8 +439,12 @@ function buildConfig(env, overrides) {
     driveTimeoutMs: o.driveTimeoutMs || Number(e.ABBY_DRIVE_TIMEOUT_MS || 30000),
     shapeTimeoutMs: o.shapeTimeoutMs || Number(e.ABBY_SHAPE_TIMEOUT_MS || 6000),
     sessionTtlSec: o.sessionTtlSec || 2592000,
+    sessionSlideAfterSec: o.sessionSlideAfterSec || 86400,
     sessionFailMax: o.sessionFailMax || 5,
     sessionFailWindowMs: o.sessionFailWindowMs || 60000,
+    passkeysFile: o.passkeysFile !== undefined ? o.passkeysFile : (e.ABBY_PASSKEYS_FILE || '/etc/abby-reef/passkeys.json'),
+    webauthnRpId: o.webauthnRpId || e.ABBY_WEBAUTHN_RP_ID || 'claw.codebabe.dev',
+    webauthnOrigin: o.webauthnOrigin || e.ABBY_WEBAUTHN_ORIGIN || 'https://claw.codebabe.dev',
     qwenConnectTimeoutMs: o.qwenConnectTimeoutMs || Number(e.ABBY_QWEN_CONNECT_MS || 2500),
     qwenCbThreshold: o.qwenCbThreshold || Number(e.ABBY_QWEN_CB_THRESHOLD || 2),
     qwenCbCooldownMs: o.qwenCbCooldownMs || Number(e.ABBY_QWEN_CB_COOLDOWN_MS || 60000),
@@ -568,7 +575,7 @@ function createEdgeApp(overrides) {
     const parts = [
       'abby_session=' + value,
       'HttpOnly',
-      'SameSite=Strict',
+      'SameSite=Lax',
       'Path=/',
       'Max-Age=' + String(maxAge)
     ];
@@ -628,6 +635,93 @@ function createEdgeApp(overrides) {
 
   function authorised(req) {
     return authoriseRequest(req, false).ok;
+  }
+
+  const passkeyAuth = createPasskeyAuth({
+    filePath: cfg.passkeysFile,
+    nowFn: cfg.nowFn
+  });
+
+  function requestHostName(req) {
+    const host = String(req.headers.host || '').split(',')[0].trim().toLowerCase();
+    if (!host) return '';
+    if (host.charAt(0) === '[') {
+      const end = host.indexOf(']');
+      return end === -1 ? host : host.slice(1, end);
+    }
+    return host.split(':')[0];
+  }
+
+  function isLocalWebAuthnHost(host) {
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  }
+
+  function resolveWebAuthnRpId(req) {
+    const host = requestHostName(req);
+    if (isLocalWebAuthnHost(host)) return host;
+    return cfg.webauthnRpId;
+  }
+
+  function resolveWebAuthnOrigin(req) {
+    const hostHeader = String(req.headers.host || '').trim();
+    const host = requestHostName(req);
+    if (isLocalWebAuthnHost(host) && hostHeader) {
+      const proto = requestIsHttps(req) ? 'https' : 'http';
+      return proto + '://' + hostHeader;
+    }
+    return cfg.webauthnOrigin;
+  }
+
+  function sessionTimestamp(raw) {
+    const s = String(raw || '');
+    const dot = s.indexOf('.');
+    if (dot <= 0) return 0;
+    const ts = Number(s.slice(0, dot));
+    return Number.isFinite(ts) ? ts : 0;
+  }
+
+  function shouldSlideSession(req, cleanPath) {
+    if (cleanPath === '/v1/console/logout' || cleanPath === '/v1/auth/passkey/login/verify') return false;
+    const cookies = parseCookieHeader(req.headers.cookie);
+    if (!verifyConsoleSessionValue(cookies.abby_session)) return false;
+    if (isArc01HtmlPath(cleanPath) || cleanPath === '/v1/auth/passkey/status' || cleanPath === '/fanout' || cleanPath === '/v1/fanout') {
+      return true;
+    }
+    const ts = sessionTimestamp(cookies.abby_session);
+    const nowSec = Math.floor(cfg.nowFn() / 1000);
+    const remaining = cfg.sessionTtlSec - (nowSec - ts);
+    return remaining < (cfg.sessionTtlSec - cfg.sessionSlideAfterSec);
+  }
+
+  function installSlidingSessionCookie(req, res, cleanPath) {
+    if (!shouldSlideSession(req, cleanPath)) return;
+    const cookie = buildSessionCookie(req, mintConsoleSessionValue(), cfg.sessionTtlSec);
+    const originalWriteHead = res.writeHead;
+    res.writeHead = function () {
+      const args = Array.prototype.slice.call(arguments);
+      let headers = null;
+      let headerIdx = -1;
+      if (args.length >= 2 && args[1] && typeof args[1] === 'object' && !Array.isArray(args[1])) {
+        headers = Object.assign({}, args[1]);
+        headerIdx = 1;
+      } else if (args.length >= 3 && args[2] && typeof args[2] === 'object') {
+        headers = Object.assign({}, args[2]);
+        headerIdx = 2;
+      } else {
+        headers = {};
+        args.push(headers);
+        headerIdx = args.length - 1;
+      }
+      if (!headers['Set-Cookie'] && !headers['set-cookie']) headers['Set-Cookie'] = cookie;
+      args[headerIdx] = headers;
+      return originalWriteHead.apply(res, args);
+    };
+  }
+
+  function sendPasskeyError(res, err, startedAt, route) {
+    const status = (err && err.httpStatus) || 400;
+    const code = (err && (err.code || err.message)) || 'passkey_error';
+    sendJson(res, status, { ok: false, error: code }, '', startedAt, { route: route, error: code });
   }
 
   function readJsonBody(req, bodyLimit) {
@@ -1463,7 +1557,7 @@ function createEdgeApp(overrides) {
     const now = cfg.nowFn();
     sendJson(res, 200, {
       status: 'ok',
-      version: 'd064',
+      version: 'd065',
       workflows: ['cr'],
       jira: {
         configured: Boolean(jiraBridge.isConfigured()),
@@ -1668,6 +1762,7 @@ function createEdgeApp(overrides) {
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     const originalPath = url.pathname;
     const cleanPath = originalPath.replace(/^\/abby-edge(?=\/)/i, '');
+    installSlidingSessionCookie(req, res, cleanPath);
 
     if (req.method === 'GET' && isLegacyConsolePath(cleanPath)) {
       sendJson(res, 404, { error: 'not_found' }, '', startedAt);
@@ -1730,6 +1825,138 @@ function createEdgeApp(overrides) {
         res.end(payload);
         logLine(200, '', startedAt, { route: 'console_session' });
       });
+      return;
+    }
+
+    if (cleanPath === '/v1/auth/passkey/status' && req.method === 'GET') {
+      const rpId = resolveWebAuthnRpId(req);
+      try {
+        sendJson(res, 200, passkeyAuth.status(authorised(req), rpId), '', startedAt, { route: 'passkey_status' });
+      } catch (err) {
+        sendPasskeyError(res, err, startedAt, 'passkey_status');
+      }
+      return;
+    }
+
+    if (cleanPath === '/v1/auth/passkey/register/options' && req.method === 'POST') {
+      const gate = authoriseRequest(req, true);
+      if (!gate.ok) {
+        sendJson(res, gate.status, { error: gate.error }, '', startedAt);
+        return;
+      }
+      if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
+        sendJson(res, 415, { error: 'json_only' }, '', startedAt);
+        return;
+      }
+      readJsonBody(req, cfg.maxBody).then(function (bodyRes) {
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
+          return;
+        }
+        try {
+          const options = passkeyAuth.createRegisterOptions(resolveWebAuthnRpId(req), resolveWebAuthnOrigin(req));
+          sendJson(res, 200, options, '', startedAt, { route: 'passkey_register_options' });
+        } catch (err) {
+          sendPasskeyError(res, err, startedAt, 'passkey_register_options');
+        }
+      });
+      return;
+    }
+
+    if (cleanPath === '/v1/auth/passkey/register/verify' && req.method === 'POST') {
+      const gate = authoriseRequest(req, true);
+      if (!gate.ok) {
+        sendJson(res, gate.status, { error: gate.error }, '', startedAt);
+        return;
+      }
+      if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
+        sendJson(res, 415, { error: 'json_only' }, '', startedAt);
+        return;
+      }
+      readJsonBody(req, cfg.maxBody).then(function (bodyRes) {
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
+          return;
+        }
+        try {
+          const saved = passkeyAuth.verifyRegister(bodyRes.parsed, resolveWebAuthnRpId(req), resolveWebAuthnOrigin(req));
+          sendJson(res, 200, saved, '', startedAt, { route: 'passkey_register_verify' });
+        } catch (err) {
+          sendPasskeyError(res, err, startedAt, 'passkey_register_verify');
+        }
+      });
+      return;
+    }
+
+    if (cleanPath === '/v1/auth/passkey/login/options' && req.method === 'POST') {
+      const afterBody = function () {
+        try {
+          if (passkeyAuth.count() === 0) {
+            sendJson(res, 404, { ok: false, error: 'no_passkeys' }, '', startedAt, { route: 'passkey_login_options' });
+            return;
+          }
+          const options = passkeyAuth.createLoginOptions(resolveWebAuthnRpId(req), resolveWebAuthnOrigin(req));
+          sendJson(res, 200, options, '', startedAt, { route: 'passkey_login_options' });
+        } catch (err) {
+          sendPasskeyError(res, err, startedAt, 'passkey_login_options');
+        }
+      };
+      if ((req.headers['content-type'] || '').indexOf('application/json') !== -1) {
+        readJsonBody(req, cfg.maxBody).then(function (bodyRes) {
+          if (!bodyRes.ok) {
+            sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
+            return;
+          }
+          afterBody();
+        });
+        return;
+      }
+      afterBody();
+      return;
+    }
+
+    if (cleanPath === '/v1/auth/passkey/login/verify' && req.method === 'POST') {
+      if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
+        sendJson(res, 415, { error: 'json_only' }, '', startedAt);
+        return;
+      }
+      readJsonBody(req, cfg.maxBody).then(function (bodyRes) {
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
+          return;
+        }
+        try {
+          passkeyAuth.verifyLogin(bodyRes.parsed, resolveWebAuthnRpId(req), resolveWebAuthnOrigin(req));
+          const signed = mintConsoleSessionValue();
+          const payload = JSON.stringify({ ok: true, sessionDays: 30, sliding: true });
+          res.writeHead(200, {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payload),
+            'Set-Cookie': buildSessionCookie(req, signed, cfg.sessionTtlSec),
+            'Cache-Control': 'no-store'
+          });
+          res.end(payload);
+          logLine(200, '', startedAt, { route: 'passkey_login_verify' });
+        } catch (err) {
+          sendPasskeyError(res, err, startedAt, 'passkey_login_verify');
+        }
+      });
+      return;
+    }
+
+    const passkeyDeleteMatch = cleanPath.match(/^\/v1\/auth\/passkey\/([^/]+)$/);
+    if (passkeyDeleteMatch && req.method === 'DELETE') {
+      const gate = authoriseRequest(req, true);
+      if (!gate.ok) {
+        sendJson(res, gate.status, { error: gate.error }, '', startedAt);
+        return;
+      }
+      try {
+        const removed = passkeyAuth.deleteCredential(decodeURIComponent(passkeyDeleteMatch[1]));
+        sendJson(res, 200, removed, '', startedAt, { route: 'passkey_delete' });
+      } catch (err) {
+        sendPasskeyError(res, err, startedAt, 'passkey_delete');
+      }
       return;
     }
 
@@ -2641,7 +2868,7 @@ if (require.main === module) {
   app.server.listen(app.cfg.port, app.cfg.host, function () {
     console.log(JSON.stringify({
       ts: new Date().toISOString(),
-      msg: 'abby-edge listening (d064)',
+      msg: 'abby-edge listening (d065)',
       host: app.cfg.host,
       port: app.cfg.port,
       workflows: ['cr'],
