@@ -287,7 +287,8 @@ function buildConsoleHtml(opts) {
     '</section>\n' +
     '<section class="card hidden" id="videoCard">\n' +
     '<h2>Grok video and sub-agent</h2>\n' +
-    '<p class="muted">Video jobs stay on claw-vm. Save the sub-agent defaults, then generate and poll from this phone.</p>\n' +
+    '<p class="muted">Video jobs stay on claw-vm. Save the sub-agent defaults, then generate and poll from this phone. New / Clean Reset clears the last job so an edited prompt can start a fresh clip.</p>\n' +
+    '<label>Video prompt<textarea id="vidPrompt" maxlength="4000" placeholder="Describe the clip. This live prompt is sent on every Generate."></textarea></label>\n' +
     '<label>Video model<select id="vidModel"></select></label>\n' +
     '<label>Custom video model<input id="vidModelCustom" type="text" maxlength="120" autocomplete="off" spellcheck="false"></label>\n' +
     '<label>Duration seconds (1 to 15)<input id="vidDuration" type="number" min="1" max="15" inputmode="numeric" value="8"></label>\n' +
@@ -304,9 +305,15 @@ function buildConsoleHtml(opts) {
     '<div class="row">\n' +
     '<button type="button" class="primary" id="btnSaveVideoConfig">Save Config</button>\n' +
     '<button type="button" class="primary" id="btnGenerateVideo">Generate Video</button>\n' +
+    '<button type="button" class="primary" id="btnVideoRegenFresh">Regenerate Fresh</button>\n' +
+    '<button type="button" id="btnVideoCleanReset">New / Clean Reset</button>\n' +
     '<button type="button" id="btnPollVideo">Poll Status</button>\n' +
     '</div>\n' +
     '<p class="status" id="videoStatus"></p>\n' +
+    '<video class="preview hidden" id="vidPlayer" controls playsinline preload="metadata"></video>\n' +
+    '<a class="citeLink tap hidden" id="vidDownload" rel="noreferrer" target="_blank">Download clip</a>\n' +
+    '<a class="citeLink tap hidden" id="vidDriveLink" rel="noreferrer" target="_blank">Open Drive clip</a>\n' +
+    '<pre class="hidden" id="vidReceipt"></pre>\n' +
     '</section>\n' +
     '<section class="card hidden" id="driveCard">\n' +
     '<h2>Direct Drive upload</h2>\n' +
@@ -391,7 +398,11 @@ function buildConsoleHtml(opts) {
     '    pbMode: "image",\n' +
     '    pbTarget: "grok-image",\n' +
     '    pbProvider: "qwen",\n' +
-    '    pbResult: null\n' +
+    '    pbResult: null,\n' +
+    '    videoGenSeq: 0,\n' +
+    '    videoPollTimer: null,\n' +
+    '    videoActiveRequestId: "",\n' +
+    '    videoPromptSource: "composer"\n' +
     '  };\n' +
     '  var MODES = ["CHAT", "DEV", "DOCS", "RESEARCH", "IMAGE / VIDEO"];\n' +
     '  var ROUTES = [\n' +
@@ -675,6 +686,7 @@ function buildConsoleHtml(opts) {
     '        method: "POST",\n' +
     '        credentials: "same-origin",\n' +
     '        headers: headers,\n' +
+    '        cache: "no-store",\n' +
     '        body: JSON.stringify(payload)\n' +
     '      });\n' +
     '      var text = await res.text();\n' +
@@ -898,48 +910,213 @@ function buildConsoleHtml(opts) {
     '    var r = await postJson("/v1/grok/video/config", videoConfigPayload(), true);\n' +
     '    $("videoStatus").textContent = r.ok ? "Video config saved." : ((r.json && r.json.error) || "Could not save video config.");\n' +
     '  }\n' +
+    '  function cacheBustVideoUrl(url, seq) {\n' +
+    '    var raw = String(url || "").trim();\n' +
+    '    if (!raw) return "";\n' +
+    '    var token = String(seq || 0) + "-" + String(Date.now());\n' +
+    '    return raw + (raw.indexOf("?") === -1 ? "?" : "&") + "abbyVid=" + encodeURIComponent(token);\n' +
+    '  }\n' +
+    '  function liveVideoPrompt() {\n' +
+    '    var panel = $("vidPrompt") ? $("vidPrompt").value.trim() : "";\n' +
+    '    var composer = $("composer") ? $("composer").value.trim() : "";\n' +
+    '    if (state.videoPromptSource === "vidPrompt") return panel || composer;\n' +
+    '    return composer || panel;\n' +
+    '  }\n' +
+    '  function syncVideoPromptFromComposer() {\n' +
+    '    if (!$("vidPrompt") || !$("composer")) return;\n' +
+    '    if (state.videoPromptSource === "vidPrompt") return;\n' +
+    '    $("vidPrompt").value = $("composer").value;\n' +
+    '  }\n' +
+    '  function syncComposerFromVideoPrompt() {\n' +
+    '    if (!$("vidPrompt") || !$("composer")) return;\n' +
+    '    $("composer").value = $("vidPrompt").value;\n' +
+    '    state.videoPromptSource = "vidPrompt";\n' +
+    '  }\n' +
+    '  function cancelVideoPoll() {\n' +
+    '    if (state.videoPollTimer) {\n' +
+    '      clearTimeout(state.videoPollTimer);\n' +
+    '      clearInterval(state.videoPollTimer);\n' +
+    '      state.videoPollTimer = null;\n' +
+    '    }\n' +
+    '  }\n' +
+    '  function clearVideoPlayer() {\n' +
+    '    var vid = $("vidPlayer");\n' +
+    '    if (vid) {\n' +
+    '      try { vid.pause(); } catch (ePause) {}\n' +
+    '      vid.removeAttribute("src");\n' +
+    '      try { vid.load(); } catch (eLoad) {}\n' +
+    '      vid.classList.add("hidden");\n' +
+    '    }\n' +
+    '    if ($("vidDownload")) {\n' +
+    '      $("vidDownload").removeAttribute("href");\n' +
+    '      $("vidDownload").classList.add("hidden");\n' +
+    '    }\n' +
+    '    if ($("vidDriveLink")) {\n' +
+    '      $("vidDriveLink").removeAttribute("href");\n' +
+    '      $("vidDriveLink").classList.add("hidden");\n' +
+    '    }\n' +
+    '  }\n' +
+    '  function clearVideoReceipt() {\n' +
+    '    if ($("vidReceipt")) {\n' +
+    '      $("vidReceipt").textContent = "";\n' +
+    '      $("vidReceipt").classList.add("hidden");\n' +
+    '    }\n' +
+    '  }\n' +
+    '  function isStaleVideoJob(seq, requestId) {\n' +
+    '    if (seq !== state.videoGenSeq) return true;\n' +
+    '    if (requestId && state.videoActiveRequestId && requestId !== state.videoActiveRequestId) return true;\n' +
+    '    return false;\n' +
+    '  }\n' +
+    '  function showVideoResult(videoUrl, driveUri, seq) {\n' +
+    '    if (seq !== state.videoGenSeq) return;\n' +
+    '    var bust = cacheBustVideoUrl(videoUrl, seq);\n' +
+    '    var vid = $("vidPlayer");\n' +
+    '    if (vid && bust) {\n' +
+    '      try { vid.pause(); } catch (ePause) {}\n' +
+    '      vid.removeAttribute("src");\n' +
+    '      try { vid.load(); } catch (eLoad) {}\n' +
+    '      vid.src = bust;\n' +
+    '      try { vid.load(); } catch (eLoad2) {}\n' +
+    '      vid.classList.remove("hidden");\n' +
+    '    }\n' +
+    '    if ($("vidDownload") && bust) {\n' +
+    '      $("vidDownload").href = bust;\n' +
+    '      $("vidDownload").classList.remove("hidden");\n' +
+    '    }\n' +
+    '    if ($("vidDriveLink") && driveUri) {\n' +
+    '      $("vidDriveLink").href = driveUri;\n' +
+    '      $("vidDriveLink").classList.remove("hidden");\n' +
+    '    }\n' +
+    '  }\n' +
+    '  function beginFreshVideoJob() {\n' +
+    '    state.videoGenSeq += 1;\n' +
+    '    cancelVideoPoll();\n' +
+    '    state.videoActiveRequestId = "";\n' +
+    '    if ($("vidRequestId")) $("vidRequestId").value = "";\n' +
+    '    clearVideoPlayer();\n' +
+    '    clearVideoReceipt();\n' +
+    '    clearSticky();\n' +
+    '    return state.videoGenSeq;\n' +
+    '  }\n' +
+    '  function resetVideoJob(opts) {\n' +
+    '    var options = opts || {};\n' +
+    '    beginFreshVideoJob();\n' +
+    '    if (options.clearImage && $("vidImageUrl")) $("vidImageUrl").value = "";\n' +
+    '    if ($("videoStatus")) {\n' +
+    '      $("videoStatus").textContent = options.statusText || "Video job cleared. Edit the prompt and tap Generate Video or Regenerate Fresh.";\n' +
+    '    }\n' +
+    '    if (options.focusPrompt !== false) {\n' +
+    '      var focusEl = $("vidPrompt") || $("composer");\n' +
+    '      if (focusEl) focusEl.focus();\n' +
+    '    }\n' +
+    '  }\n' +
     '  async function generateVideo() {\n' +
-    '    var prompt = $("composer").value.trim();\n' +
+    '    var prompt = liveVideoPrompt();\n' +
     '    if (!prompt) {\n' +
     '      $("videoStatus").textContent = "Write a video prompt first.";\n' +
     '      return;\n' +
     '    }\n' +
-    '    $("videoStatus").textContent = "Submitting video job.";\n' +
+    '    var seq = beginFreshVideoJob();\n' +
+    '    $("videoStatus").textContent = "Submitting a fresh video job.";\n' +
+    '    var correlationId = uuid();\n' +
     '    var body = {\n' +
     '      prompt: prompt,\n' +
+    '      correlationId: correlationId,\n' +
     '      model: selectedMediaModel("vidModel", "vidModelCustom", state.modelDefaults.grokVideo),\n' +
     '      duration: Number($("vidDuration").value || 8),\n' +
     '      aspect_ratio: $("vidAspect").value,\n' +
     '      resolution: $("vidResolution").value,\n' +
     '      subAgentProfile: $("vidApplyProfile").checked\n' +
     '    };\n' +
-    '    if ($("vidImageUrl").value.trim()) body.image_url = $("vidImageUrl").value.trim();\n' +
+    '    if ($("vidImageUrl") && $("vidImageUrl").value.trim()) body.image_url = $("vidImageUrl").value.trim();\n' +
     '    var r = await postJson("/v1/grok/video/generate", body, true);\n' +
-    '    if (r.json && r.json.requestId && $("vidRequestId")) $("vidRequestId").value = r.json.requestId;\n' +
+    '    if (seq !== state.videoGenSeq) return;\n' +
+    '    var nextId = r.json && r.json.requestId ? String(r.json.requestId) : "";\n' +
+    '    if (r.ok && nextId) {\n' +
+    '      state.videoActiveRequestId = nextId;\n' +
+    '      if ($("vidRequestId")) $("vidRequestId").value = nextId;\n' +
+    '    }\n' +
     '    $("videoStatus").textContent = r.ok\n' +
-    '      ? ("Video submitted: " + (r.json.requestId || "") + " · " + (r.json.status || ""))\n' +
+    '      ? ("Video submitted: " + (nextId || "") + " · " + ((r.json && r.json.status) || ""))\n' +
     '      : ((r.json && r.json.error) || "Video generate failed.");\n' +
+    '    if ($("vidReceipt")) {\n' +
+    '      $("vidReceipt").textContent = JSON.stringify({\n' +
+    '        seq: seq,\n' +
+    '        prompt: prompt,\n' +
+    '        correlationId: (r.json && r.json.correlationId) || correlationId,\n' +
+    '        requestId: nextId,\n' +
+    '        status: r.json && r.json.status,\n' +
+    '        error: r.json && r.json.error\n' +
+    '      }, null, 2);\n' +
+    '      $("vidReceipt").classList.remove("hidden");\n' +
+    '    }\n' +
     '    addTurn("Grok video", (r.json && (r.json.requestId || r.json.error)) || JSON.stringify(r.json), {\n' +
-    '      correlationId: r.headers["X-Correlation-Id"],\n' +
+    '      correlationId: (r.json && r.json.correlationId) || correlationId,\n' +
     '      historyId: r.json && r.json.reef && r.json.reef.historyId,\n' +
     '      response: r.json\n' +
     '    });\n' +
+    '    if (r.ok && nextId) startVideoPollLoop(seq, nextId);\n' +
     '  }\n' +
-    '  async function pollVideo() {\n' +
-    '    var requestId = $("vidRequestId").value.trim();\n' +
+    '  function startVideoPollLoop(seq, requestId) {\n' +
+    '    cancelVideoPoll();\n' +
+    '    var attempts = 0;\n' +
+    '    function tick() {\n' +
+    '      if (isStaleVideoJob(seq, requestId)) return;\n' +
+    '      attempts += 1;\n' +
+    '      pollVideo(seq, requestId).then(function (done) {\n' +
+    '        if (done || isStaleVideoJob(seq, requestId) || attempts >= 90) return;\n' +
+    '        state.videoPollTimer = setTimeout(tick, 2000);\n' +
+    '      }).catch(function () {\n' +
+    '        if (isStaleVideoJob(seq, requestId) || attempts >= 90) return;\n' +
+    '        state.videoPollTimer = setTimeout(tick, 2000);\n' +
+    '      });\n' +
+    '    }\n' +
+    '    tick();\n' +
+    '  }\n' +
+    '  async function pollVideo(seqArg, requestIdArg) {\n' +
+    '    var seq = seqArg == null ? state.videoGenSeq : seqArg;\n' +
+    '    var requestId = String(requestIdArg || ($("vidRequestId") && $("vidRequestId").value) || "").trim();\n' +
     '    if (!requestId) {\n' +
     '      $("videoStatus").textContent = "Generate a video first, or paste a request id.";\n' +
-    '      return;\n' +
+    '      return true;\n' +
     '    }\n' +
+    '    if (seqArg == null) {\n' +
+    '      state.videoActiveRequestId = requestId;\n' +
+    '    }\n' +
+    '    if (isStaleVideoJob(seq, requestId)) return true;\n' +
     '    $("videoStatus").textContent = "Polling video status.";\n' +
-    '    var r = await getJson("/v1/grok/video/status/" + encodeURIComponent(requestId));\n' +
+    '    var bust = "_ts=" + Date.now() + "&seq=" + encodeURIComponent(String(seq));\n' +
+    '    var r = await getJson("/v1/grok/video/status/" + encodeURIComponent(requestId) + "?" + bust);\n' +
+    '    if (isStaleVideoJob(seq, requestId)) return true;\n' +
+    '    if (r.json && r.json.requestId && String(r.json.requestId) !== requestId) return true;\n' +
     '    $("videoStatus").textContent = r.ok\n' +
     '      ? ("Status " + (r.json.status || "") + (r.json.videoUrl ? " · ready" : ""))\n' +
     '      : ((r.json && r.json.error) || "Poll failed.");\n' +
-    '    addTurn("Grok video status", (r.json && (r.json.videoUrl || r.json.status || r.json.error)) || JSON.stringify(r.json), {\n' +
-    '      videoUrl: r.json && r.json.videoUrl,\n' +
-    '      response: r.json\n' +
-    '    });\n' +
+    '    if (r.ok && r.json && r.json.videoUrl) {\n' +
+    '      showVideoResult(r.json.videoUrl, r.json.driveUri || (r.json.driveAsset && r.json.driveAsset.driveUri), seq);\n' +
+    '      cancelVideoPoll();\n' +
+    '      addTurn("Grok video status", r.json.videoUrl, {\n' +
+    '        videoUrl: r.json.videoUrl,\n' +
+    '        driveUri: r.json.driveUri || (r.json.driveAsset && r.json.driveAsset.driveUri),\n' +
+    '        response: r.json\n' +
+    '      });\n' +
+    '      return true;\n' +
+    '    }\n' +
+    '    var statusName = String((r.json && r.json.status) || "").toLowerCase();\n' +
+    '    if (!r.ok || statusName === "failed" || statusName === "error" || statusName === "expired") {\n' +
+    '      cancelVideoPoll();\n' +
+    '      addTurn("Grok video status", (r.json && (r.json.status || r.json.error)) || JSON.stringify(r.json), {\n' +
+    '        response: r.json\n' +
+    '      });\n' +
+    '      return true;\n' +
+    '    }\n' +
+    '    return false;\n' +
+    '  }\n' +
+    '  function cleanResetVideo() {\n' +
+    '    resetVideoJob({ clearImage: true, focusPrompt: true });\n' +
+    '  }\n' +
+    '  function regenerateFreshVideo() {\n' +
+    '    generateVideo();\n' +
     '  }\n' +
     '  function renderHealth(h) {\n' +
     '    state.lastHealthAt = Date.now();\n' +
@@ -1094,7 +1271,7 @@ function buildConsoleHtml(opts) {
     '    return "updated " + Math.round(hours / 24) + " d ago";\n' +
     '  }\n' +
     '  async function getJson(path) {\n' +
-    '    var res = await fetch(api(path), { credentials: "same-origin" });\n' +
+    '    var res = await fetch(api(path), { credentials: "same-origin", cache: "no-store" });\n' +
     '    var text = await res.text();\n' +
     '    var json = null;\n' +
     '    try { json = text ? JSON.parse(text) : {}; } catch (e) { json = { raw: text }; }\n' +
@@ -1513,7 +1690,10 @@ function buildConsoleHtml(opts) {
     '      var vid = document.createElement("video");\n' +
     '      vid.className = "preview";\n' +
     '      vid.controls = true;\n' +
-    '      vid.src = meta.videoUrl;\n' +
+    '      vid.setAttribute("playsinline", "");\n' +
+    '      vid.preload = "metadata";\n' +
+    '      vid.src = cacheBustVideoUrl(meta.videoUrl, state.videoGenSeq);\n' +
+    '      try { vid.load(); } catch (eVid) {}\n' +
     '      card.appendChild(vid);\n' +
     '    }\n' +
     '    if (meta && meta.driveUri) {\n' +
@@ -1671,6 +1851,11 @@ function buildConsoleHtml(opts) {
     '          driveUri: im.json && im.json.driveAsset && im.json.driveAsset.driveUri,\n' +
     '          response: im.json\n' +
     '        });\n' +
+    '      } else if (state.route === "video") {\n' +
+    '        if ($("composer") && $("vidPrompt") && state.videoPromptSource !== "vidPrompt") {\n' +
+    '          $("vidPrompt").value = $("composer").value;\n' +
+    '        }\n' +
+    '        await generateVideo();\n' +
     '      }\n' +
     '      $("sendStatus").textContent = "Turn finished.";\n' +
     '    } catch (err) {\n' +
@@ -1996,6 +2181,8 @@ function buildConsoleHtml(opts) {
     '      return;\n' +
     '    }\n' +
     '    $("composer").value = state.pbResult.prompt;\n' +
+    '    if ($("vidPrompt")) $("vidPrompt").value = state.pbResult.prompt;\n' +
+    '    state.videoPromptSource = route === "video" ? "vidPrompt" : "composer";\n' +
     '    state.surface = "console";\n' +
     '    state.mode = "IMAGE / VIDEO";\n' +
     '    state.route = route;\n' +
@@ -2019,13 +2206,20 @@ function buildConsoleHtml(opts) {
     '  renderPromptBuilderChrome();\n' +
     '  if ($("btnSaveVideoConfig")) $("btnSaveVideoConfig").addEventListener("click", function () { saveVideoConfig(); });\n' +
     '  if ($("btnGenerateVideo")) $("btnGenerateVideo").addEventListener("click", function () { generateVideo(); });\n' +
+    '  if ($("btnVideoRegenFresh")) $("btnVideoRegenFresh").addEventListener("click", function () { regenerateFreshVideo(); });\n' +
+    '  if ($("btnVideoCleanReset")) $("btnVideoCleanReset").addEventListener("click", function () { cleanResetVideo(); });\n' +
     '  if ($("btnPollVideo")) $("btnPollVideo").addEventListener("click", function () { pollVideo(); });\n' +
+    '  if ($("vidPrompt")) $("vidPrompt").addEventListener("input", function () { syncComposerFromVideoPrompt(); });\n' +
     '  restoreStoredModels();\n' +
     '  $("perLegToggle").addEventListener("change", renderChrome);\n' +
     '  $("saveDriveToggle").addEventListener("change", function () {\n' +
     '    $("saveDriveFields").classList.toggle("hidden", !$("saveDriveToggle").checked);\n' +
     '  });\n' +
     '  $("composer").addEventListener("input", scheduleShape);\n' +
+    '  $("composer").addEventListener("input", function () {\n' +
+    '    state.videoPromptSource = "composer";\n' +
+    '    syncVideoPromptFromComposer();\n' +
+    '  });\n' +
     '  $("btnShapePreview").addEventListener("click", function () {\n' +
     '    var raw = $("composer").value.trim();\n' +
     '    if (raw) requestShape(raw);\n' +

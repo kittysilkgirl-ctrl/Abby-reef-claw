@@ -123,7 +123,7 @@ async function runTests() {
     const h = await (await fetch(baseUrl + '/health', {
       headers: { Authorization: 'Bearer ' + TOKEN }
     })).json();
-    assert.ok(['d059', 'd060', 'd061', 'd064', 'd065', 'd066', 'd067', 'd068', 'd069'].includes(h.version));
+    assert.ok(['d059', 'd060', 'd061', 'd064', 'd065', 'd066', 'd067', 'd068', 'd069', 'd070'].includes(h.version));
     assert.strictEqual(h.grokImage.configured, true);
 
     const qOk = await (await fetch(baseUrl + '/query', {

@@ -365,7 +365,16 @@ function createGrokVideoService(opts) {
     const startedAt = nowFn();
     const apiKey = getApiKey();
     if (!apiKey) throw new GrokVideoError(503, 'xai_key_missing');
-    const spec = resolveGenerateSpec(rawReq);
+    // Always resolve from the live request body. Never reuse a previous prompt,
+    // requestId, or image_url stored on this service.
+    const liveReq = (rawReq && typeof rawReq === 'object' && !Array.isArray(rawReq))
+      ? Object.assign({}, rawReq)
+      : rawReq;
+    if (liveReq && typeof liveReq === 'object') {
+      delete liveReq.requestId;
+      delete liveReq.request_id;
+    }
+    const spec = resolveGenerateSpec(liveReq);
     const payload = {
       model: spec.model,
       prompt: spec.guidedPrompt,
@@ -376,7 +385,7 @@ function createGrokVideoService(opts) {
     if (spec.imageUrl) {
       payload.image = { url: spec.imageUrl };
     }
-    const correlationId = String((rawReq && rawReq.correlationId) || '');
+    const correlationId = String((liveReq && liveReq.correlationId) || '');
     const attempt = await postJson(generateUrl, apiKey, payload, correlationId);
     if (!attempt.ok) {
       const upstreamMsg = attempt.parsed && attempt.parsed.error
