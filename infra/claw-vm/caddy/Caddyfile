@@ -3,6 +3,10 @@ claw.codebabe.dev {
   handle_path /abby-edge/* {
     reverse_proxy 127.0.0.1:8790
   }
+  @arc01 path_regexp arc01 (?i)^/arc01(/.*)?$
+  handle @arc01 {
+    reverse_proxy 127.0.0.1:8790
+  }
   reverse_proxy 127.0.0.1:18789
 }
 chat.codebabe.dev {

@@ -11,6 +11,11 @@ const {
   GrokImageError,
   createGrokImageService
 } = require('./grok_image.js');
+const {
+  consoleSecurityHeaders,
+  buildManifest,
+  buildConsoleHtml
+} = require('./console_ui.js');
 
 const STOP_WORDS = new Set([
   'about', 'after', 'again', 'against', 'also', 'because', 'been', 'before', 'being', 'between', 'both',
@@ -49,6 +54,84 @@ function timingSafeEqualStr(a, b) {
     return false;
   }
   return crypto.timingSafeEqual(ab, bb);
+}
+
+function hmacSha256Hex(key, msg) {
+  return crypto.createHmac('sha256', String(key || '')).update(String(msg || ''), 'utf8').digest('hex');
+}
+
+function isLoopbackAddress(addr) {
+  const a = String(addr || '');
+  return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
+}
+
+function parseCookieHeader(header) {
+  const out = {};
+  String(header || '').split(';').forEach(function (part) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) return;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = v;
+  });
+  return out;
+}
+
+function normalisePath(pathname) {
+  const raw = String(pathname || '/');
+  if (raw.length > 1 && raw.charAt(raw.length - 1) === '/') return raw.slice(0, -1);
+  return raw || '/';
+}
+
+function isArc01HtmlPath(cleanPath) {
+  return normalisePath(cleanPath).toLowerCase() === '/arc01';
+}
+
+function isArc01ManifestPath(cleanPath) {
+  return normalisePath(cleanPath).toLowerCase() === '/arc01/manifest.json';
+}
+
+function isLegacyConsolePath(cleanPath) {
+  const p = normalisePath(cleanPath).toLowerCase();
+  return p === '/console' || p.indexOf('/console/') === 0;
+}
+
+function consoleMountPrefix(originalPathname) {
+  return /^\/abby-edge(\/|$)/i.test(String(originalPathname || '')) ? '/abby-edge' : '';
+}
+
+function localShapeFallback(rawInput) {
+  const text = String(rawInput || '').trim().replace(/\s+/g, ' ');
+  const first = text.slice(0, 180) || 'Carry out the requested work.';
+  return [
+    'TL;DR:',
+    first,
+    'Scope: preserve the original request without adding unstated work.',
+    '',
+    'FACTS:',
+    '- ' + (text.slice(0, 400) || 'The user supplied an empty request.'),
+    '',
+    'DIRECTIVES:',
+    '- Carry out the request exactly as stated.'
+  ].join('\n');
+}
+
+function shapedOutputLooksCanonical(text) {
+  const s = String(text || '');
+  return s.indexOf('TL;DR:') !== -1 && s.indexOf('FACTS:') !== -1 && s.indexOf('DIRECTIVES:') !== -1;
+}
+
+function originIsAllowed(originHeader) {
+  const origin = String(originHeader || '').trim();
+  if (!origin) return false;
+  if (origin === 'https://claw.codebabe.dev') return true;
+  try {
+    const u = new URL(origin);
+    const host = String(u.hostname || '').toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch (e) {
+    return false;
+  }
 }
 
 function clampInt(raw, fallback, minVal, maxVal) {
@@ -223,6 +306,10 @@ function buildConfig(env, overrides) {
     gatewayTimeoutMs: o.gatewayTimeoutMs || 45000,
     surrealTimeoutMs: o.surrealTimeoutMs || 5000,
     driveTimeoutMs: o.driveTimeoutMs || Number(e.ABBY_DRIVE_TIMEOUT_MS || 30000),
+    shapeTimeoutMs: o.shapeTimeoutMs || Number(e.ABBY_SHAPE_TIMEOUT_MS || 6000),
+    sessionTtlSec: o.sessionTtlSec || 2592000,
+    sessionFailMax: o.sessionFailMax || 5,
+    sessionFailWindowMs: o.sessionFailWindowMs || 60000,
     qwenConnectTimeoutMs: o.qwenConnectTimeoutMs || Number(e.ABBY_QWEN_CONNECT_MS || 2500),
     qwenCbThreshold: o.qwenCbThreshold || Number(e.ABBY_QWEN_CB_THRESHOLD || 2),
     qwenCbCooldownMs: o.qwenCbCooldownMs || Number(e.ABBY_QWEN_CB_COOLDOWN_MS || 60000),
@@ -282,11 +369,213 @@ function createEdgeApp(overrides) {
     logLine(status, correlationId, startedAt, extra);
   }
 
-  function authorised(req) {
+  const sessionFailByIp = new Map();
+
+  function bearerAuthorised(req) {
     if (!cfg.clientToken) return false;
     const h = req.headers.authorization || '';
     if (h.indexOf('Bearer ') !== 0) return false;
     return timingSafeEqualStr(h.slice(7), cfg.clientToken);
+  }
+
+  function mintConsoleSessionValue() {
+    const ts = Math.floor(cfg.nowFn() / 1000);
+    const mac = hmacSha256Hex(cfg.clientToken, 'abby-console-v1|' + ts);
+    return String(ts) + '.' + mac;
+  }
+
+  function verifyConsoleSessionValue(raw) {
+    if (!cfg.clientToken) return false;
+    const s = String(raw || '');
+    const dot = s.indexOf('.');
+    if (dot <= 0) return false;
+    const tsStr = s.slice(0, dot);
+    const mac = s.slice(dot + 1);
+    if (!/^\d{1,12}$/.test(tsStr) || !/^[a-f0-9]{64}$/i.test(mac)) return false;
+    const ts = Number(tsStr);
+    const nowSec = Math.floor(cfg.nowFn() / 1000);
+    if (ts > nowSec + 60) return false;
+    if ((nowSec - ts) > cfg.sessionTtlSec) return false;
+    const expected = hmacSha256Hex(cfg.clientToken, 'abby-console-v1|' + tsStr);
+    return timingSafeEqualStr(mac.toLowerCase(), expected);
+  }
+
+  function cookieAuthorised(req) {
+    const cookies = parseCookieHeader(req.headers.cookie);
+    return verifyConsoleSessionValue(cookies.abby_session);
+  }
+
+  function requestIsHttps(req) {
+    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    if (proto === 'https') return true;
+    const host = String(req.headers.host || '').toLowerCase();
+    return host.indexOf('claw.codebabe.dev') !== -1;
+  }
+
+  function shouldSetSecureCookie(req) {
+    if (requestIsHttps(req)) return true;
+    const remote = req.socket && req.socket.remoteAddress;
+    return !isLoopbackAddress(remote);
+  }
+
+  function buildSessionCookie(req, value, maxAge) {
+    const parts = [
+      'abby_session=' + value,
+      'HttpOnly',
+      'SameSite=Strict',
+      'Path=/',
+      'Max-Age=' + String(maxAge)
+    ];
+    if (shouldSetSecureCookie(req)) parts.splice(2, 0, 'Secure');
+    return parts.join('; ');
+  }
+
+  function clientIp(req) {
+    const sock = (req.socket && req.socket.remoteAddress) || '';
+    if (isLoopbackAddress(sock)) {
+      const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+      if (xff) return xff;
+    }
+    return sock || 'unknown';
+  }
+
+  function sessionRateLimited(ip) {
+    const rec = sessionFailByIp.get(ip);
+    if (!rec) return false;
+    if ((cfg.nowFn() - rec.windowStart) >= cfg.sessionFailWindowMs) {
+      sessionFailByIp.delete(ip);
+      return false;
+    }
+    return rec.count >= cfg.sessionFailMax;
+  }
+
+  function recordSessionFailure(ip) {
+    const now = cfg.nowFn();
+    let rec = sessionFailByIp.get(ip);
+    if (!rec || (now - rec.windowStart) >= cfg.sessionFailWindowMs) {
+      rec = { count: 0, windowStart: now };
+    }
+    rec.count += 1;
+    sessionFailByIp.set(ip, rec);
+    return rec.count;
+  }
+
+  function clearSessionFailures(ip) {
+    sessionFailByIp.delete(ip);
+  }
+
+  function authoriseRequest(req, mutating) {
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && authHeader.length) {
+      if (bearerAuthorised(req)) return { ok: true, mode: 'bearer' };
+      return { ok: false, status: 401, error: 'unauthorized' };
+    }
+    if (!cookieAuthorised(req)) return { ok: false, status: 401, error: 'unauthorized' };
+    if (mutating) {
+      const csrf = String(req.headers['x-abby-csrf'] || '');
+      if (csrf !== '1' || !originIsAllowed(req.headers.origin)) {
+        return { ok: false, status: 403, error: 'csrf_rejected' };
+      }
+    }
+    return { ok: true, mode: 'cookie' };
+  }
+
+  function authorised(req) {
+    return authoriseRequest(req, false).ok;
+  }
+
+  function readJsonBody(req, bodyLimit) {
+    return new Promise(function (resolve) {
+      const chunks = [];
+      let tooLarge = false;
+      let received = 0;
+      req.on('data', function (chunk) {
+        received += chunk.length;
+        if (received > bodyLimit) {
+          tooLarge = true;
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', function () {
+        if (tooLarge) {
+          resolve({ ok: false, status: 413, error: 'body_too_large', maxBytes: bodyLimit });
+          return;
+        }
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          resolve({ ok: true, parsed: parsed });
+        } catch (e) {
+          resolve({ ok: false, status: 400, error: 'invalid_json' });
+        }
+      });
+      req.on('error', function () {
+        resolve({ ok: false, status: 400, error: 'invalid_json' });
+      });
+    });
+  }
+
+  function sendConsoleHtml(req, res, originalPathname, startedAt) {
+    const prefix = consoleMountPrefix(originalPathname);
+    const html = buildConsoleHtml({
+      // APIs stay under /abby-edge so the public /ARC01 page does not collide with OpenClaw on claw.codebabe.dev.
+      mountPrefix: '/abby-edge',
+      manifestHref: (prefix || '') + '/ARC01/manifest.json'
+    });
+    const headers = consoleSecurityHeaders({
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Length': Buffer.byteLength(html)
+    });
+    res.writeHead(200, headers);
+    res.end(html);
+    logLine(200, '', startedAt, { route: 'arc01_console' });
+  }
+
+  function sendConsoleManifest(req, res, originalPathname, startedAt) {
+    const prefix = consoleMountPrefix(originalPathname);
+    const body = JSON.stringify(buildManifest((prefix || '') + '/ARC01'));
+    const headers = consoleSecurityHeaders({
+      'Content-Type': 'application/manifest+json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(body)
+    });
+    res.writeHead(200, headers);
+    res.end(body);
+    logLine(200, '', startedAt, { route: 'arc01_manifest' });
+  }
+
+  async function shapeRawInput(rawInput, correlationId) {
+    const prompt = [
+      'Rewrite the user request into this exact British English format.',
+      'Do not add commentary, markdown fences, or extra headings.',
+      'Omit the CONSTRAINTS section when there are no hard boundaries.',
+      '',
+      'TL;DR:',
+      '<Line 1: Primary goal / what needs to happen>',
+      '<Line 2: Scope, target artifact, or desired output>',
+      '',
+      'FACTS:',
+      '- <Atomic, self-contained fact statement>',
+      '',
+      'DIRECTIVES:',
+      '- <Imperative action verb + exact target>',
+      '',
+      'CONSTRAINTS:',
+      '- <Hard boundary or exclusion>',
+      '',
+      'User request:',
+      String(rawInput || '')
+    ].join('\n');
+    const gem = await invokeGeminiCall({
+      prompt: prompt,
+      maxTokens: 1024,
+      temperature: 0.1,
+      timeoutMs: cfg.shapeTimeoutMs,
+      correlationId: correlationId
+    });
+    if (gem && gem.ok && shapedOutputLooksCanonical(gem.text)) {
+      return { shaped: gem.text.trim(), source: 'gemini', fallbackUsed: false };
+    }
+    return { shaped: localShapeFallback(rawInput), source: 'local_fallback', fallbackUsed: true };
   }
 
   function resolveCloudMaxTokens(spec, topMaxTokens) {
@@ -885,7 +1174,7 @@ function createEdgeApp(overrides) {
     const now = cfg.nowFn();
     sendJson(res, 200, {
       status: 'ok',
-      version: 'd059',
+      version: 'd060',
       workflows: ['cr'],
       grokImage: {
         configured: grokImageService.isConfigured(),
@@ -952,11 +1241,77 @@ function createEdgeApp(overrides) {
   const server = http.createServer(function (req, res) {
     const startedAt = cfg.nowFn();
     const url = new URL(req.url || '/', 'http://127.0.0.1');
-    const cleanPath = url.pathname.replace(/^\/abby-edge(?=\/)/, '');
+    const originalPath = url.pathname;
+    const cleanPath = originalPath.replace(/^\/abby-edge(?=\/)/i, '');
+
+    if (req.method === 'GET' && isLegacyConsolePath(cleanPath)) {
+      sendJson(res, 404, { error: 'not_found' }, '', startedAt);
+      return;
+    }
+
+    if (req.method === 'GET' && isArc01HtmlPath(cleanPath)) {
+      sendConsoleHtml(req, res, originalPath, startedAt);
+      return;
+    }
+
+    if (req.method === 'GET' && isArc01ManifestPath(cleanPath)) {
+      sendConsoleManifest(req, res, originalPath, startedAt);
+      return;
+    }
+
+    if (req.method === 'POST' && (cleanPath === '/v1/console/session' || cleanPath === '/v1/console/logout')) {
+      if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
+        sendJson(res, 415, { error: 'json_only' }, '', startedAt);
+        return;
+      }
+      readJsonBody(req, cfg.maxBody).then(function (bodyRes) {
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
+          return;
+        }
+        if (cleanPath === '/v1/console/logout') {
+          const headers = {
+            'Content-Type': 'application/json',
+            'Set-Cookie': buildSessionCookie(req, '', 0),
+            'Cache-Control': 'no-store'
+          };
+          const payload = JSON.stringify({ ok: true, loggedOut: true });
+          headers['Content-Length'] = Buffer.byteLength(payload);
+          res.writeHead(200, headers);
+          res.end(payload);
+          logLine(200, '', startedAt, { route: 'console_logout' });
+          return;
+        }
+        const ip = clientIp(req);
+        if (sessionRateLimited(ip)) {
+          sendJson(res, 429, { error: 'too_many_session_attempts' }, '', startedAt, { route: 'console_session' });
+          return;
+        }
+        const candidate = bodyRes.parsed && typeof bodyRes.parsed.token === 'string' ? bodyRes.parsed.token : '';
+        if (!cfg.clientToken || !timingSafeEqualStr(candidate, cfg.clientToken)) {
+          recordSessionFailure(ip);
+          sendJson(res, 401, { error: 'unauthorized' }, '', startedAt, { route: 'console_session' });
+          return;
+        }
+        clearSessionFailures(ip);
+        const signed = mintConsoleSessionValue();
+        const payload = JSON.stringify({ ok: true, paired: true, maxAge: cfg.sessionTtlSec });
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+          'Set-Cookie': buildSessionCookie(req, signed, cfg.sessionTtlSec),
+          'Cache-Control': 'no-store'
+        });
+        res.end(payload);
+        logLine(200, '', startedAt, { route: 'console_session' });
+      });
+      return;
+    }
 
     if (req.method === 'GET' && (cleanPath === '/health' || cleanPath === '/v1/events')) {
-      if (!authorised(req)) {
-        sendJson(res, 401, { error: 'unauthorized' }, '', startedAt);
+      const gate = authoriseRequest(req, false);
+      if (!gate.ok) {
+        sendJson(res, gate.status, { error: gate.error }, '', startedAt);
         return;
       }
       if (cleanPath === '/health') {
@@ -964,6 +1319,57 @@ function createEdgeApp(overrides) {
         return;
       }
       handleSseEvents(req, res, url, startedAt);
+      return;
+    }
+
+    if (req.method === 'POST' && cleanPath === '/v1/shape') {
+      const gate = authoriseRequest(req, true);
+      if (!gate.ok) {
+        sendJson(res, gate.status, { error: gate.error }, '', startedAt);
+        return;
+      }
+      if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
+        sendJson(res, 415, { error: 'json_only' }, '', startedAt);
+        return;
+      }
+      readJsonBody(req, cfg.maxBody).then(async function (bodyRes) {
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
+          return;
+        }
+        const parsed = bodyRes.parsed || {};
+        const rawInput = typeof parsed.rawInput === 'string' ? parsed.rawInput
+          : (typeof parsed.query === 'string' ? parsed.query
+            : (typeof parsed.text === 'string' ? parsed.text : ''));
+        if (!rawInput.trim() || rawInput.length > cfg.maxQuery) {
+          sendJson(res, 400, { error: 'shape_input_invalid' }, '', startedAt);
+          return;
+        }
+        const hdrCid = req.headers['x-correlation-id'];
+        const correlationId = (typeof hdrCid === 'string' && hdrCid.trim())
+          ? hdrCid.trim()
+          : ((typeof parsed.correlationId === 'string' && parsed.correlationId) ? parsed.correlationId : ('shape-' + cfg.nowFn()));
+        try {
+          const shaped = await shapeRawInput(rawInput.trim(), correlationId);
+          sendJson(res, 200, {
+            ok: true,
+            correlationId: correlationId,
+            shaped: shaped.shaped,
+            source: shaped.source,
+            fallbackUsed: shaped.fallbackUsed,
+            reefWritten: false
+          }, correlationId, startedAt, { route: 'shape', fallbackUsed: shaped.fallbackUsed });
+        } catch (shapeErr) {
+          sendJson(res, 200, {
+            ok: true,
+            correlationId: correlationId,
+            shaped: localShapeFallback(rawInput),
+            source: 'local_fallback',
+            fallbackUsed: true,
+            reefWritten: false
+          }, correlationId, startedAt, { route: 'shape', fallbackUsed: true });
+        }
+      });
       return;
     }
 
@@ -976,8 +1382,9 @@ function createEdgeApp(overrides) {
       sendJson(res, 404, { error: 'not_found' }, '', startedAt);
       return;
     }
-    if (!authorised(req)) {
-      sendJson(res, 401, { error: 'unauthorized' }, '', startedAt);
+    const postGate = authoriseRequest(req, true);
+    if (!postGate.ok) {
+      sendJson(res, postGate.status, { error: postGate.error }, '', startedAt);
       return;
     }
     if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
@@ -1406,7 +1813,7 @@ if (require.main === module) {
   app.server.listen(app.cfg.port, app.cfg.host, function () {
     console.log(JSON.stringify({
       ts: new Date().toISOString(),
-      msg: 'abby-edge listening (d059)',
+      msg: 'abby-edge listening (d060)',
       host: app.cfg.host,
       port: app.cfg.port,
       workflows: ['cr'],
@@ -1423,5 +1830,7 @@ module.exports = {
   extractSubjectFacts: extractSubjectFacts,
   clampInt: clampInt,
   computeLlmTimeoutMs: computeLlmTimeoutMs,
-  probeQwenHealth: probeQwenHealth
+  probeQwenHealth: probeQwenHealth,
+  localShapeFallback: localShapeFallback,
+  originIsAllowed: originIsAllowed
 };

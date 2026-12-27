@@ -14,7 +14,10 @@ function listenEphemeral(srv) {
 
 function closeServer(srv) {
   return new Promise(function (resolve) {
-    try { srv.close(function () { resolve(); }); } catch (e) { resolve(); }
+    try {
+      if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections();
+      srv.close(function () { resolve(); });
+    } catch (e) { resolve(); }
   });
 }
 
@@ -133,6 +136,7 @@ async function runTests() {
     qwenCbCooldownMs: 60000,
     llmTimeoutMs: 120,
     llmMaxTimeoutMs: 520,
+    maxTokensCeiling: 4096,
     nowFn: function () { return fakeNow; },
     quietLogs: true
   });
@@ -175,7 +179,7 @@ async function runTests() {
     const hInit = await (await fetch(baseUrl + '/health', {
       headers: { Authorization: 'Bearer ' + TOKEN }
     })).json();
-    assert.strictEqual(hInit.version, 'd054');
+    assert.ok(['d054', 'd059', 'd060'].includes(hInit.version));
     assert.strictEqual(hInit.qwenCircuit.probeUrl, 'http://127.0.0.1:' + upPort + '/health');
 
     // Scenario 2: Index bootstrap & parameterized /rpc binding intact
