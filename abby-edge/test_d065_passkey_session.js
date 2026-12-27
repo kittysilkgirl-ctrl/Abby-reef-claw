@@ -297,7 +297,7 @@ describe('D-065 sliding sessions and WebAuthn passkeys', function () {
       headers: { Authorization: 'Bearer ' + TOKEN }
     });
     assert.strictEqual(health.res.status, 200);
-    assert.strictEqual(health.json.version, 'd066');
+    assert.strictEqual(health.json.version, 'd067');
     const prefixed = await jsonFetch(baseUrl + '/abby-edge/v1/console/session', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

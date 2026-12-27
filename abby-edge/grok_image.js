@@ -5,6 +5,7 @@ const DEFAULT_GROK_IMAGE_MODEL = 'grok-imagine-image';
 const LEGACY_FALLBACK_MODEL = 'grok-2-image';
 const DEFAULT_MAX_PROMPT_CHARS = 4000;
 const DEFAULT_TIMEOUT_MS = 60000;
+const MODEL_ID_RE = /^[a-zA-Z0-9._:/-]{1,120}$/;
 
 const ALLOWED_ASPECT_RATIOS = new Set([
   'auto', '1:1', '16:9', '9:16', '4:3', '3:4',
@@ -12,6 +13,9 @@ const ALLOWED_ASPECT_RATIOS = new Set([
 ]);
 
 const ALLOWED_RESOLUTIONS = new Set(['1k', '2k']);
+const ALLOWED_RESPONSE_FORMATS = new Set(['b64_json', 'url']);
+const ALLOWED_QUALITIES = new Set(['standard', 'hd', 'high', 'medium', 'low']);
+const ALLOWED_STYLES = new Set(['natural', 'vivid']);
 
 class GrokImageError extends Error {
   constructor(httpStatus, errorCode, detail) {
@@ -32,6 +36,26 @@ function redactSecrets(rawText, apiKey) {
     .replace(/\bxai-[0-9A-Za-z_-]{12,}/g, '[REDACTED]')
     .replace(/Bearer\s+[0-9A-Za-z._~+/=-]+/gi, 'Bearer [REDACTED]')
     .slice(0, 240);
+}
+
+function clampInt(raw, fallback, minVal, maxVal) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  const rounded = Math.trunc(n);
+  if (rounded < minVal) return minVal;
+  if (rounded > maxVal) return maxVal;
+  return rounded;
+}
+
+function sanitiseFilenamePrefix(raw, fallback) {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 80);
+  const base = cleaned || String(fallback || 'v1-grok-image');
+  if (/^v[0-9]/i.test(base)) return base;
+  return ('v1-' + base).slice(0, 80);
 }
 
 function validateGrokImageRequest(rawReq, maxPromptChars) {
@@ -69,17 +93,60 @@ function validateGrokImageRequest(rawReq, maxPromptChars) {
   let explicitModel = null;
   if (rawReq.model !== undefined && rawReq.model !== null && String(rawReq.model).trim() !== '') {
     const cleanModel = String(rawReq.model).trim();
-    if (!/^[A-Za-z0-9._-]{3,64}$/.test(cleanModel)) {
-      throw new GrokImageError(400, 'gkimage_model_invalid');
+    if (!MODEL_ID_RE.test(cleanModel)) {
+      throw new GrokImageError(400, 'invalid_model_id');
     }
     explicitModel = cleanModel;
   }
+
+  const n = rawReq.n !== undefined && rawReq.n !== null && rawReq.n !== ''
+    ? clampInt(rawReq.n, 1, 1, 10)
+    : 1;
+
+  let responseFormat = 'url';
+  const rawFormat = rawReq.response_format !== undefined ? rawReq.response_format : rawReq.responseFormat;
+  if (rawFormat !== undefined && rawFormat !== null && String(rawFormat).trim() !== '') {
+    const cleanFormat = String(rawFormat).trim().toLowerCase();
+    if (!ALLOWED_RESPONSE_FORMATS.has(cleanFormat)) {
+      throw new GrokImageError(400, 'gkimage_response_format_invalid');
+    }
+    responseFormat = cleanFormat;
+  }
+
+  let quality = null;
+  if (rawReq.quality !== undefined && rawReq.quality !== null && String(rawReq.quality).trim() !== '') {
+    const cleanQuality = String(rawReq.quality).trim().toLowerCase();
+    if (!ALLOWED_QUALITIES.has(cleanQuality)) {
+      throw new GrokImageError(400, 'gkimage_quality_invalid');
+    }
+    quality = cleanQuality;
+  }
+
+  let style = null;
+  if (rawReq.style !== undefined && rawReq.style !== null && String(rawReq.style).trim() !== '') {
+    const cleanStyle = String(rawReq.style).trim().toLowerCase();
+    if (!ALLOWED_STYLES.has(cleanStyle)) {
+      throw new GrokImageError(400, 'gkimage_style_invalid');
+    }
+    style = cleanStyle;
+  }
+
+  const saveToDrive = rawReq.saveToDrive === true || (rawReq.saveToDrive && typeof rawReq.saveToDrive === 'object');
+  const filenamePrefix = rawReq.filenamePrefix !== undefined
+    ? sanitiseFilenamePrefix(rawReq.filenamePrefix, 'v1-grok-image')
+    : '';
 
   return {
     prompt: prompt,
     aspectRatio: aspectRatio,
     resolution: resolution,
-    explicitModel: explicitModel
+    explicitModel: explicitModel,
+    n: n,
+    responseFormat: responseFormat,
+    quality: quality,
+    style: style,
+    saveToDrive: saveToDrive,
+    filenamePrefix: filenamePrefix
   };
 }
 
@@ -139,6 +206,52 @@ function createGrokImageService(opts) {
     return { status: resp.status, ok: resp.ok, parsed: parsed, rawBody: rawBody };
   }
 
+  function buildPayload(model, checked, includeOptional) {
+    const payload = {
+      model: model,
+      prompt: checked.prompt,
+      n: checked.n,
+      response_format: checked.responseFormat
+    };
+    if (checked.aspectRatio) payload.aspect_ratio = checked.aspectRatio;
+    if (checked.resolution) payload.resolution = checked.resolution;
+    if (includeOptional) {
+      if (checked.quality) payload.quality = checked.quality;
+      if (checked.style) payload.style = checked.style;
+    }
+    return payload;
+  }
+
+  function collectImages(parsed, responseFormat) {
+    const items = parsed && Array.isArray(parsed.data) ? parsed.data : [];
+    const images = [];
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i] || {};
+      const mimeType = (typeof item.mime_type === 'string' && item.mime_type.trim())
+        ? item.mime_type.trim()
+        : 'image/jpeg';
+      if (responseFormat === 'b64_json') {
+        const b64 = typeof item.b64_json === 'string' ? item.b64_json.trim() : '';
+        if (!b64) continue;
+        images.push({ b64_json: b64, mimeType: mimeType, url: '' });
+        continue;
+      }
+      const rawUrl = typeof item.url === 'string' ? item.url.trim() : '';
+      if (!rawUrl) continue;
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(rawUrl);
+      } catch (e) {
+        throw new GrokImageError(502, 'gkimage_invalid_url');
+      }
+      if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+        throw new GrokImageError(502, 'gkimage_invalid_url_scheme');
+      }
+      images.push({ url: parsedUrl.toString(), mimeType: mimeType, b64_json: '' });
+    }
+    return images;
+  }
+
   async function generateImage(rawReq) {
     const startedAt = nowFn();
     const apiKey = getApiKey();
@@ -149,18 +262,18 @@ function createGrokImageService(opts) {
     const checked = validateGrokImageRequest(rawReq, maxPromptChars);
     const correlationId = String((rawReq && rawReq.correlationId) || '');
     const chosenModel = checked.explicitModel || defaultModel;
+    const hadOptional = Boolean(checked.quality || checked.style);
 
-    const payload = {
-      model: chosenModel,
-      prompt: checked.prompt,
-      n: 1,
-      response_format: 'url'
-    };
-    if (checked.aspectRatio) payload.aspect_ratio = checked.aspectRatio;
-    if (checked.resolution) payload.resolution = checked.resolution;
-
+    let payload = buildPayload(chosenModel, checked, true);
     let attempt = await postGeneration(apiKey, payload, correlationId);
     let activeModel = chosenModel;
+    let strippedOptional = false;
+
+    if (!attempt.ok && hadOptional && (attempt.status === 400 || attempt.status === 422)) {
+      strippedOptional = true;
+      payload = buildPayload(chosenModel, checked, false);
+      attempt = await postGeneration(apiKey, payload, correlationId);
+    }
 
     if (
       !attempt.ok &&
@@ -170,12 +283,7 @@ function createGrokImageService(opts) {
       /model/i.test(attempt.rawBody)
     ) {
       activeModel = LEGACY_FALLBACK_MODEL;
-      attempt = await postGeneration(apiKey, {
-        model: LEGACY_FALLBACK_MODEL,
-        prompt: checked.prompt,
-        n: 1,
-        response_format: 'url'
-      }, correlationId);
+      attempt = await postGeneration(apiKey, buildPayload(LEGACY_FALLBACK_MODEL, checked, false), correlationId);
     }
 
     if (!attempt.ok) {
@@ -187,31 +295,28 @@ function createGrokImageService(opts) {
       throw new GrokImageError(mappedStatus, 'gkimage_upstream_http_' + attempt.status, safeDetail);
     }
 
-    const firstItem = attempt.parsed && Array.isArray(attempt.parsed.data) ? attempt.parsed.data[0] : null;
-    const rawUrl = firstItem && typeof firstItem.url === 'string' ? firstItem.url.trim() : '';
-    if (!rawUrl) {
-      throw new GrokImageError(502, 'gkimage_missing_url');
+    const images = collectImages(attempt.parsed, checked.responseFormat);
+    if (!images.length) {
+      throw new GrokImageError(502, checked.responseFormat === 'b64_json' ? 'gkimage_missing_b64' : 'gkimage_missing_url');
     }
 
-    let parsedUrl;
-    try {
-      parsedUrl = new URL(rawUrl);
-    } catch (e) {
-      throw new GrokImageError(502, 'gkimage_invalid_url');
-    }
-    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
-      throw new GrokImageError(502, 'gkimage_invalid_url_scheme');
-    }
-
+    const first = images[0];
     return {
       ok: true,
       model: activeModel,
-      url: parsedUrl.toString(),
-      mimeType: (firstItem && typeof firstItem.mime_type === 'string' && firstItem.mime_type.trim())
-        ? firstItem.mime_type.trim()
-        : 'image/jpeg',
+      url: first.url || '',
+      b64_json: first.b64_json || '',
+      images: images,
+      n: checked.n,
+      mimeType: first.mimeType || 'image/jpeg',
       aspectRatio: checked.aspectRatio || 'auto',
       resolution: checked.resolution || 'default',
+      response_format: checked.responseFormat,
+      quality: strippedOptional ? null : checked.quality,
+      style: strippedOptional ? null : checked.style,
+      strippedOptional: strippedOptional,
+      saveToDrive: checked.saveToDrive,
+      filenamePrefix: checked.filenamePrefix,
       durationMs: nowFn() - startedAt
     };
   }
@@ -226,8 +331,13 @@ function createGrokImageService(opts) {
 
 module.exports = {
   GrokImageError: GrokImageError,
+  MODEL_ID_RE: MODEL_ID_RE,
   ALLOWED_ASPECT_RATIOS: ALLOWED_ASPECT_RATIOS,
   ALLOWED_RESOLUTIONS: ALLOWED_RESOLUTIONS,
+  ALLOWED_RESPONSE_FORMATS: ALLOWED_RESPONSE_FORMATS,
+  ALLOWED_QUALITIES: ALLOWED_QUALITIES,
+  ALLOWED_STYLES: ALLOWED_STYLES,
+  sanitiseFilenamePrefix: sanitiseFilenamePrefix,
   validateGrokImageRequest: validateGrokImageRequest,
   createGrokImageService: createGrokImageService
 };

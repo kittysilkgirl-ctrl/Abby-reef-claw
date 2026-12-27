@@ -1,6 +1,6 @@
 'use strict';
 
-const CONSOLE_CSP = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
+const CONSOLE_CSP = "default-src 'self'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
 
 const CONSOLE_THEME = '#0B0E14';
 
@@ -17,7 +17,7 @@ function consoleSecurityHeaders(extra) {
 function shouldBypassShaper(mode, route) {
   const m = String(mode || '').toUpperCase();
   const r = String(route || '').toLowerCase();
-  return m === 'IMAGE' || m === 'IMAGE / VIDEO' || r === 'images' || r === '/v1/images/grok';
+  return m === 'IMAGE' || m === 'IMAGE / VIDEO' || r === 'images' || r === 'video' || r === '/v1/images/grok' || r === '/v1/grok/video/generate';
 }
 
 function defaultShaperEnabled(mode, route) {
@@ -95,6 +95,11 @@ function buildConsoleHtml(opts) {
     '.citeLink{display:flex;align-items:center;min-height:var(--tap);padding:8px 4px;overflow-wrap:anywhere;word-break:break-word;white-space:normal}\n' +
     '.legCard,.researchCard,.turn{overflow-wrap:anywhere;word-break:break-word}\n' +
     '.sourceList{display:flex;flex-direction:column;gap:4px}\n' +
+    '.listenPill{display:inline-flex;align-items:center;min-height:var(--tap);padding:8px 12px;border-radius:999px;border:1px solid var(--line);color:var(--cyan);background:#182131}\n' +
+    '.composerRow{display:flex;flex-wrap:nowrap;gap:8px;align-items:stretch}\n' +
+    '.composerRow label{flex:1 1 auto;min-width:0}\n' +
+    '#btnVoice{flex:0 0 auto;align-self:stretch}\n' +
+    'video.preview{max-width:100%;border-radius:12px;border:1px solid var(--line);background:#0F1520}\n' +
     '@media (prefers-reduced-motion:reduce){*{animation:none !important;transition:none !important}}\n' +
     '</style>\n' +
     '</head>\n' +
@@ -177,6 +182,17 @@ function buildConsoleHtml(opts) {
     '<div class="row" id="presetPills"></div>\n' +
     '<div class="row" id="webSearchPills"></div>\n' +
     '<p class="caption" id="webSearchCaption">Web Search grounds Gemini and Grok. Non-CHAT and non-CR modes automatically run Google Browser Research and Augmentation after the legs return.</p>\n' +
+    '<details id="modelsBar">\n' +
+    '<summary>Models</summary>\n' +
+    '<p class="caption">Pick a preset or type a custom model for each text leg. Choices stay on this phone and travel with every fan-out.</p>\n' +
+    '<label>Gemini model<select id="modelGemini"></select></label>\n' +
+    '<label>Gemini custom model<input id="modelGeminiCustom" type="text" maxlength="120" autocomplete="off" spellcheck="false"></label>\n' +
+    '<label>Grok model<select id="modelGrok"></select></label>\n' +
+    '<label>Grok custom model<input id="modelGrokCustom" type="text" maxlength="120" autocomplete="off" spellcheck="false"></label>\n' +
+    '<label>Qwen model<select id="modelQwen"></select></label>\n' +
+    '<label>Qwen custom model<input id="modelQwenCustom" type="text" maxlength="120" autocomplete="off" spellcheck="false"></label>\n' +
+    '<button type="button" id="btnResetModels">Reset to Defaults</button>\n' +
+    '</details>\n' +
     '<div id="browserFields" class="hidden">\n' +
     '<label>Browser Target URL (https://...)<input id="startUrl" type="url" placeholder="https://"></label>\n' +
     '<label>Browser goal (optional)<input id="browserGoal" type="text"></label>\n' +
@@ -216,9 +232,40 @@ function buildConsoleHtml(opts) {
     '<section class="card hidden" id="imageCard">\n' +
     '<h2>Grok image</h2>\n' +
     '<p class="muted">Visual prompts go to xAI untouched. The request shaper is hard-bypassed on this route.</p>\n' +
-    '<label>Aspect ratio<select id="imgAspect"><option value="1:1">1:1</option><option value="16:9">16:9</option><option value="9:16">9:16</option><option value="4:3">4:3</option><option value="3:4">3:4</option></select></label>\n' +
+    '<label>Image model<select id="imgModel"></select></label>\n' +
+    '<label>Custom image model<input id="imgModelCustom" type="text" maxlength="120" autocomplete="off" spellcheck="false"></label>\n' +
+    '<label>Image count (1 to 10)<input id="imgCount" type="number" min="1" max="10" inputmode="numeric" value="1"></label>\n' +
+    '<label>Aspect ratio<select id="imgAspect"><option value="auto">auto</option><option value="1:1">1:1</option><option value="16:9">16:9</option><option value="9:16">9:16</option><option value="4:3">4:3</option><option value="3:4">3:4</option><option value="3:2">3:2</option><option value="2:3">2:3</option><option value="2:1">2:1</option><option value="1:2">1:2</option><option value="19.5:9">19.5:9</option><option value="9:19.5">9:19.5</option><option value="20:9">20:9</option><option value="9:20">9:20</option></select></label>\n' +
+    '<label>Resolution<select id="imgResolution"><option value="1k">1k</option><option value="2k">2k</option></select></label>\n' +
+    '<label>Response format<select id="imgFormat"><option value="url">url</option><option value="b64_json">b64_json</option></select></label>\n' +
+    '<label>Quality<select id="imgQuality"><option value="">Default</option><option value="standard">standard</option><option value="hd">hd</option><option value="high">high</option><option value="medium">medium</option><option value="low">low</option></select></label>\n' +
+    '<label>Style<select id="imgStyle"><option value="">Default</option><option value="natural">natural</option><option value="vivid">vivid</option></select></label>\n' +
     '<label class="row"><input id="imgSaveToggle" type="checkbox" style="width:auto;min-width:24px;min-height:24px"> Save rendered asset to Drive</label>\n' +
     '<label>Drive relative path<input id="imgDrivePath" type="text"></label>\n' +
+    '<label>Filename prefix<input id="imgFilenamePrefix" type="text" value="v1-grok-image" maxlength="80"></label>\n' +
+    '</section>\n' +
+    '<section class="card hidden" id="videoCard">\n' +
+    '<h2>Grok video and sub-agent</h2>\n' +
+    '<p class="muted">Video jobs stay on claw-vm. Save the sub-agent defaults, then generate and poll from this phone.</p>\n' +
+    '<label>Video model<select id="vidModel"></select></label>\n' +
+    '<label>Custom video model<input id="vidModelCustom" type="text" maxlength="120" autocomplete="off" spellcheck="false"></label>\n' +
+    '<label>Duration seconds (1 to 15)<input id="vidDuration" type="number" min="1" max="15" inputmode="numeric" value="8"></label>\n' +
+    '<label>Aspect ratio<select id="vidAspect"><option value="16:9">16:9</option><option value="9:16">9:16</option><option value="1:1">1:1</option><option value="4:3">4:3</option><option value="3:4">3:4</option><option value="3:2">3:2</option><option value="2:3">2:3</option></select></label>\n' +
+    '<label>Resolution<select id="vidResolution"><option value="480p">480p</option><option value="720p">720p</option></select></label>\n' +
+    '<label>Optional reference image URL<input id="vidImageUrl" type="url" placeholder="https://"></label>\n' +
+    '<label>Sub-agent role<input id="vidRole" type="text" maxlength="160"></label>\n' +
+    '<label>Bot system prompt<textarea id="vidBotPrompt" maxlength="2000"></textarea></label>\n' +
+    '<label>Motion guidance<textarea id="vidMotion" maxlength="800"></textarea></label>\n' +
+    '<label class="row"><input id="vidApplyProfile" type="checkbox" checked style="width:auto;min-width:24px;min-height:24px"> Apply saved sub-agent profile</label>\n' +
+    '<label class="row"><input id="vidSaveToggle" type="checkbox" style="width:auto;min-width:24px;min-height:24px"> Auto-save finished clips to Drive</label>\n' +
+    '<label>Filename prefix<input id="vidFilenamePrefix" type="text" value="v1-grok-video" maxlength="80"></label>\n' +
+    '<label>Last request id<input id="vidRequestId" type="text" maxlength="128" autocomplete="off" spellcheck="false"></label>\n' +
+    '<div class="row">\n' +
+    '<button type="button" class="primary" id="btnSaveVideoConfig">Save Config</button>\n' +
+    '<button type="button" class="primary" id="btnGenerateVideo">Generate Video</button>\n' +
+    '<button type="button" id="btnPollVideo">Poll Status</button>\n' +
+    '</div>\n' +
+    '<p class="status" id="videoStatus"></p>\n' +
     '</section>\n' +
     '<section class="card hidden" id="driveCard">\n' +
     '<h2>Direct Drive upload</h2>\n' +
@@ -233,7 +280,12 @@ function buildConsoleHtml(opts) {
     '</section>\n' +
     '<section class="card" id="composerCard">\n' +
     '<h2>Composer</h2>\n' +
-    '<label>Request<textarea id="composer" maxlength="8000"></textarea></label>\n' +
+    '<div class="composerRow">\n' +
+    '<label class="grow">Request<textarea id="composer" maxlength="8000"></textarea></label>\n' +
+    '<button type="button" class="tap" id="btnVoice">Mic / Voice</button>\n' +
+    '</div>\n' +
+    '<p class="listenPill hidden" id="listenPill" role="status">Listening...</p>\n' +
+    '<p class="caption hidden" id="voiceUnsupported">This browser cannot run SpeechRecognition, so voice-to-text is unavailable. Type the request instead.</p>\n' +
     '<div class="row" id="shaperBar">\n' +
     '<label class="row grow"><input id="autoShape" type="checkbox" style="width:auto;min-width:24px;min-height:24px"> Auto-shape</label>\n' +
     '<button type="button" id="btnShapePreview">Shape Preview</button>\n' +
@@ -284,7 +336,13 @@ function buildConsoleHtml(opts) {
     '    previewOpen: false,\n' +
     '    qwenCircuitOpen: false,\n' +
     '    passkeyStatus: null,\n' +
-    '    webSearch: false\n' +
+    '    webSearch: false,\n' +
+    '    models: { gemini: "", grok: "", qwen: "" },\n' +
+    '    modelDefaults: { gemini: "gemini-3.8-flash", grok: "grok-4.3", qwen: "qwen4-35b-a3b", grokImage: "grok-imagine-image", grokVideo: "grok-imagine-video" },\n' +
+    '    modelPresets: { gemini: [], grok: [], qwen: [], grokImage: [], grokVideo: [] },\n' +
+    '    listening: false,\n' +
+    '    recognition: null,\n' +
+    '    voiceBase: ""\n' +
     '  };\n' +
     '  var MODES = ["CHAT", "DEV", "DOCS", "RESEARCH", "IMAGE / VIDEO"];\n' +
     '  var ROUTES = [\n' +
@@ -292,6 +350,7 @@ function buildConsoleHtml(opts) {
     '    { id: "fanout", label: "Fan-out /fanout" },\n' +
     '    { id: "cr", label: "CR workflow" },\n' +
     '    { id: "images", label: "Grok image" },\n' +
+    '    { id: "video", label: "Grok video" },\n' +
     '    { id: "drive", label: "Drive upload" }\n' +
     '  ];\n' +
     '  var LEGS = ["qwen", "gemini", "grok", "browser"];\n' +
@@ -318,7 +377,7 @@ function buildConsoleHtml(opts) {
     '    return String(raw || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean);\n' +
     '  }\n' +
     '  function shouldBypassShaper() {\n' +
-    '    return state.mode === "IMAGE / VIDEO" || state.route === "images";\n' +
+    '    return state.mode === "IMAGE / VIDEO" || state.route === "images" || state.route === "video";\n' +
     '  }\n' +
     '  function defaultShaperOn() {\n' +
     '    if (shouldBypassShaper()) return false;\n' +
@@ -596,6 +655,235 @@ function buildConsoleHtml(opts) {
     '    if (!res.ok) throw new Error("health_" + res.status);\n' +
     '    return res.json();\n' +
     '  }\n' +
+    '  var MODEL_STORE_KEY = "abby.arc01.models.v1";\n' +
+    '  function fillModelSelect(selectId, presets, selected) {\n' +
+    '    var sel = $(selectId);\n' +
+    '    if (!sel) return;\n' +
+    '    var current = selected || sel.value;\n' +
+    '    sel.innerHTML = "";\n' +
+    '    (presets || []).forEach(function (id) {\n' +
+    '      var opt = document.createElement("option");\n' +
+    '      opt.value = id;\n' +
+    '      opt.textContent = id;\n' +
+    '      sel.appendChild(opt);\n' +
+    '    });\n' +
+    '    var custom = document.createElement("option");\n' +
+    '    custom.value = "__custom__";\n' +
+    '    custom.textContent = "Custom";\n' +
+    '    sel.appendChild(custom);\n' +
+    '    if (current && (presets || []).indexOf(current) !== -1) sel.value = current;\n' +
+    '    else if (current) sel.value = "__custom__";\n' +
+    '  }\n' +
+    '  function persistModels() {\n' +
+    '    try {\n' +
+    '      localStorage.setItem(MODEL_STORE_KEY, JSON.stringify({\n' +
+    '        gemini: selectedLegModel("gemini"),\n' +
+    '        grok: selectedLegModel("grok"),\n' +
+    '        qwen: selectedLegModel("qwen")\n' +
+    '      }));\n' +
+    '    } catch (e) {}\n' +
+    '  }\n' +
+    '  function selectedLegModel(leg) {\n' +
+    '    var cap = leg.charAt(0).toUpperCase() + leg.slice(1);\n' +
+    '    var sel = $("model" + cap);\n' +
+    '    var custom = $("model" + cap + "Custom");\n' +
+    '    if (custom && custom.value.trim()) return custom.value.trim();\n' +
+    '    if (sel && sel.value && sel.value !== "__custom__") return sel.value;\n' +
+    '    return state.modelDefaults[leg] || "";\n' +
+    '  }\n' +
+    '  function selectedMediaModel(selectId, customId, fallback) {\n' +
+    '    var custom = $(customId);\n' +
+    '    if (custom && custom.value.trim()) return custom.value.trim();\n' +
+    '    var sel = $(selectId);\n' +
+    '    if (sel && sel.value && sel.value !== "__custom__") return sel.value;\n' +
+    '    return fallback || "";\n' +
+    '  }\n' +
+    '  function collectSelectedModels() {\n' +
+    '    return {\n' +
+    '      gemini: selectedLegModel("gemini"),\n' +
+    '      grok: selectedLegModel("grok"),\n' +
+    '      qwen: selectedLegModel("qwen")\n' +
+    '    };\n' +
+    '  }\n' +
+    '  function restoreStoredModels() {\n' +
+    '    var stored = null;\n' +
+    '    try { stored = JSON.parse(localStorage.getItem(MODEL_STORE_KEY) || "null"); } catch (e) { stored = null; }\n' +
+    '    ["gemini", "grok", "qwen"].forEach(function (leg) {\n' +
+    '      var cap = leg.charAt(0).toUpperCase() + leg.slice(1);\n' +
+    '      var value = stored && stored[leg] ? String(stored[leg]) : (state.modelDefaults[leg] || "");\n' +
+    '      fillModelSelect("model" + cap, state.modelPresets[leg] || [], value);\n' +
+    '      var sel = $("model" + cap);\n' +
+    '      var custom = $("model" + cap + "Custom");\n' +
+    '      if (sel && custom) {\n' +
+    '        if ((state.modelPresets[leg] || []).indexOf(value) === -1 && value) {\n' +
+    '          sel.value = "__custom__";\n' +
+    '          custom.value = value;\n' +
+    '        } else {\n' +
+    '          custom.value = "";\n' +
+    '        }\n' +
+    '      }\n' +
+    '    });\n' +
+    '    fillModelSelect("imgModel", state.modelPresets.grokImage || [], state.modelDefaults.grokImage);\n' +
+    '    fillModelSelect("vidModel", state.modelPresets.grokVideo || [], state.modelDefaults.grokVideo);\n' +
+    '  }\n' +
+    '  function applyHealthModels(models) {\n' +
+    '    state.modelDefaults = Object.assign({}, state.modelDefaults, (models && models.defaults) || {});\n' +
+    '    state.modelPresets = Object.assign({}, state.modelPresets, (models && models.presets) || {});\n' +
+    '    restoreStoredModels();\n' +
+    '  }\n' +
+    '  function resetModelsToDefaults() {\n' +
+    '    try { localStorage.removeItem(MODEL_STORE_KEY); } catch (e) {}\n' +
+    '    ["Gemini", "Grok", "Qwen"].forEach(function (cap) {\n' +
+    '      if ($("model" + cap + "Custom")) $("model" + cap + "Custom").value = "";\n' +
+    '    });\n' +
+    '    restoreStoredModels();\n' +
+    '  }\n' +
+    '  function speechEngine() {\n' +
+    '    return window.SpeechRecognition || window.webkitSpeechRecognition || null;\n' +
+    '  }\n' +
+    '  function setListening(on) {\n' +
+    '    state.listening = Boolean(on);\n' +
+    '    if ($("listenPill")) $("listenPill").classList.toggle("hidden", !state.listening);\n' +
+    '    if ($("btnVoice")) $("btnVoice").textContent = state.listening ? "Stop Voice" : "Mic / Voice";\n' +
+    '  }\n' +
+    '  function stopVoice() {\n' +
+    '    if (state.recognition) {\n' +
+    '      try { state.recognition.stop(); } catch (e) {}\n' +
+    '    }\n' +
+    '    setListening(false);\n' +
+    '  }\n' +
+    '  function startVoice() {\n' +
+    '    var Ctor = speechEngine();\n' +
+    '    if (!Ctor) {\n' +
+    '      if ($("voiceUnsupported")) $("voiceUnsupported").classList.remove("hidden");\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    if (!state.recognition) {\n' +
+    '      state.recognition = new Ctor();\n' +
+    '      state.recognition.lang = "en-GB";\n' +
+    '      state.recognition.interimResults = true;\n' +
+    '      state.recognition.continuous = true;\n' +
+    '      state.recognition.onresult = function (ev) {\n' +
+    '        var spoken = "";\n' +
+    '        for (var i = 0; i < ev.results.length; i += 1) {\n' +
+    '          spoken += ev.results[i][0].transcript;\n' +
+    '        }\n' +
+    '        var base = String(state.voiceBase || "");\n' +
+    '        var glue = base && spoken && !/\\s$/.test(base) ? " " : "";\n' +
+    '        $("composer").value = (base + glue + spoken).trim();\n' +
+    '        scheduleShape();\n' +
+    '      };\n' +
+    '      state.recognition.onerror = function (ev) {\n' +
+    '        setListening(false);\n' +
+    '        var reason = ev && ev.error ? String(ev.error) : "";\n' +
+    '        if ($("voiceUnsupported") && (reason === "not-allowed" || reason === "service-not-allowed")) {\n' +
+    '          $("voiceUnsupported").textContent = "Microphone permission was declined, so voice-to-text stopped. Type the request, or allow the microphone and tap Mic / Voice again.";\n' +
+    '          $("voiceUnsupported").classList.remove("hidden");\n' +
+    '        }\n' +
+    '      };\n' +
+    '      state.recognition.onend = function () {\n' +
+    '        if (state.listening) {\n' +
+    '          try { state.recognition.start(); } catch (e) { setListening(false); }\n' +
+    '        }\n' +
+    '      };\n' +
+    '    }\n' +
+    '    state.voiceBase = $("composer").value;\n' +
+    '    try {\n' +
+    '      state.recognition.start();\n' +
+    '      setListening(true);\n' +
+    '    } catch (e) {\n' +
+    '      setListening(false);\n' +
+    '    }\n' +
+    '  }\n' +
+    '  function toggleVoice() {\n' +
+    '    if (!speechEngine()) {\n' +
+    '      if ($("voiceUnsupported")) $("voiceUnsupported").classList.remove("hidden");\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    if (state.listening) stopVoice();\n' +
+    '    else startVoice();\n' +
+    '  }\n' +
+    '  async function loadVideoConfig() {\n' +
+    '    var res = await getJson("/v1/grok/video/config");\n' +
+    '    var cfg = res.json && res.json.config;\n' +
+    '    if (!cfg) return;\n' +
+    '    if ($("vidDuration")) $("vidDuration").value = String(cfg.defaultDurationSec || 8);\n' +
+    '    if ($("vidAspect") && cfg.defaultAspectRatio) $("vidAspect").value = cfg.defaultAspectRatio;\n' +
+    '    if ($("vidResolution") && cfg.defaultResolution) $("vidResolution").value = cfg.defaultResolution;\n' +
+    '    if ($("vidRole")) $("vidRole").value = cfg.subAgentRole || "";\n' +
+    '    if ($("vidBotPrompt")) $("vidBotPrompt").value = cfg.botSystemPrompt || "";\n' +
+    '    if ($("vidMotion")) $("vidMotion").value = cfg.motionGuidance || "";\n' +
+    '    if ($("vidSaveToggle")) $("vidSaveToggle").checked = cfg.autoSaveToDrive === true;\n' +
+    '    if ($("vidFilenamePrefix")) $("vidFilenamePrefix").value = cfg.filenamePrefix || "v1-grok-video";\n' +
+    '    if (cfg.model) {\n' +
+    '      fillModelSelect("vidModel", state.modelPresets.grokVideo || [], cfg.model);\n' +
+    '      if ((state.modelPresets.grokVideo || []).indexOf(cfg.model) === -1 && $("vidModelCustom")) {\n' +
+    '        $("vidModel").value = "__custom__";\n' +
+    '        $("vidModelCustom").value = cfg.model;\n' +
+    '      }\n' +
+    '    }\n' +
+    '  }\n' +
+    '  function videoConfigPayload() {\n' +
+    '    return {\n' +
+    '      model: selectedMediaModel("vidModel", "vidModelCustom", state.modelDefaults.grokVideo),\n' +
+    '      defaultDurationSec: Number($("vidDuration").value || 8),\n' +
+    '      defaultAspectRatio: $("vidAspect").value,\n' +
+    '      defaultResolution: $("vidResolution").value,\n' +
+    '      subAgentRole: $("vidRole").value.trim(),\n' +
+    '      botSystemPrompt: $("vidBotPrompt").value.trim(),\n' +
+    '      motionGuidance: $("vidMotion").value.trim(),\n' +
+    '      autoSaveToDrive: $("vidSaveToggle").checked,\n' +
+    '      filenamePrefix: $("vidFilenamePrefix").value.trim()\n' +
+    '    };\n' +
+    '  }\n' +
+    '  async function saveVideoConfig() {\n' +
+    '    $("videoStatus").textContent = "Saving video config.";\n' +
+    '    var r = await postJson("/v1/grok/video/config", videoConfigPayload(), true);\n' +
+    '    $("videoStatus").textContent = r.ok ? "Video config saved." : ((r.json && r.json.error) || "Could not save video config.");\n' +
+    '  }\n' +
+    '  async function generateVideo() {\n' +
+    '    var prompt = $("composer").value.trim();\n' +
+    '    if (!prompt) {\n' +
+    '      $("videoStatus").textContent = "Write a video prompt first.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("videoStatus").textContent = "Submitting video job.";\n' +
+    '    var body = {\n' +
+    '      prompt: prompt,\n' +
+    '      model: selectedMediaModel("vidModel", "vidModelCustom", state.modelDefaults.grokVideo),\n' +
+    '      duration: Number($("vidDuration").value || 8),\n' +
+    '      aspect_ratio: $("vidAspect").value,\n' +
+    '      resolution: $("vidResolution").value,\n' +
+    '      subAgentProfile: $("vidApplyProfile").checked\n' +
+    '    };\n' +
+    '    if ($("vidImageUrl").value.trim()) body.image_url = $("vidImageUrl").value.trim();\n' +
+    '    var r = await postJson("/v1/grok/video/generate", body, true);\n' +
+    '    if (r.json && r.json.requestId && $("vidRequestId")) $("vidRequestId").value = r.json.requestId;\n' +
+    '    $("videoStatus").textContent = r.ok\n' +
+    '      ? ("Video submitted: " + (r.json.requestId || "") + " · " + (r.json.status || ""))\n' +
+    '      : ((r.json && r.json.error) || "Video generate failed.");\n' +
+    '    addTurn("Grok video", (r.json && (r.json.requestId || r.json.error)) || JSON.stringify(r.json), {\n' +
+    '      correlationId: r.headers["X-Correlation-Id"],\n' +
+    '      historyId: r.json && r.json.reef && r.json.reef.historyId,\n' +
+    '      response: r.json\n' +
+    '    });\n' +
+    '  }\n' +
+    '  async function pollVideo() {\n' +
+    '    var requestId = $("vidRequestId").value.trim();\n' +
+    '    if (!requestId) {\n' +
+    '      $("videoStatus").textContent = "Generate a video first, or paste a request id.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("videoStatus").textContent = "Polling video status.";\n' +
+    '    var r = await getJson("/v1/grok/video/status/" + encodeURIComponent(requestId));\n' +
+    '    $("videoStatus").textContent = r.ok\n' +
+    '      ? ("Status " + (r.json.status || "") + (r.json.videoUrl ? " · ready" : ""))\n' +
+    '      : ((r.json && r.json.error) || "Poll failed.");\n' +
+    '    addTurn("Grok video status", (r.json && (r.json.videoUrl || r.json.status || r.json.error)) || JSON.stringify(r.json), {\n' +
+    '      videoUrl: r.json && r.json.videoUrl,\n' +
+    '      response: r.json\n' +
+    '    });\n' +
+    '  }\n' +
     '  function renderHealth(h) {\n' +
     '    state.lastHealthAt = Date.now();\n' +
     '    $("connCaption").textContent = "Connection: Connected";\n' +
@@ -604,6 +892,7 @@ function buildConsoleHtml(opts) {
     '    $("poolCaption").textContent = "In flight: " + String(pools.inFlight == null ? "?" : pools.inFlight);\n' +
     '    var jira = (h && h.jira) || {};\n' +
     '    state.jiraConfigured = Boolean(jira.configured);\n' +
+    '    if (h && h.models) applyHealthModels(h.models);\n' +
     '    if ($("jiraHealthCaption")) {\n' +
     '      $("jiraHealthCaption").textContent = state.jiraConfigured\n' +
     '        ? ("Jira status: configured for " + ((jira.allowedProjects || ["GW"]).join(", ")))\n' +
@@ -763,6 +1052,7 @@ function buildConsoleHtml(opts) {
     '      $("fanoutCard").classList.add("hidden");\n' +
     '      $("crCard").classList.add("hidden");\n' +
     '      $("imageCard").classList.add("hidden");\n' +
+    '      if ($("videoCard")) $("videoCard").classList.add("hidden");\n' +
     '      $("driveCard").classList.add("hidden");\n' +
     '      $("composerCard").classList.add("hidden");\n' +
     '    }\n' +
@@ -891,7 +1181,7 @@ function buildConsoleHtml(opts) {
     '    ROUTES.forEach(function (r) {\n' +
     '      routeHost.appendChild(pill(r.label, state.route === r.id, function () {\n' +
     '        state.route = r.id;\n' +
-    '        if (r.id === "images") state.mode = "IMAGE / VIDEO";\n' +
+    '        if (r.id === "images" || r.id === "video") state.mode = "IMAGE / VIDEO";\n' +
     '        $("autoShape").checked = defaultShaperOn();\n' +
     '        $("autoShape").disabled = shouldBypassShaper();\n' +
     '        $("btnShapePreview").disabled = shouldBypassShaper();\n' +
@@ -900,7 +1190,10 @@ function buildConsoleHtml(opts) {
     '    });\n' +
     '    $("fanoutCard").classList.toggle("hidden", state.route !== "fanout");\n' +
     '    $("crCard").classList.toggle("hidden", state.route !== "cr");\n' +
-    '    $("imageCard").classList.toggle("hidden", state.route !== "images");\n' +
+    '    var showImage = state.route === "images" || (state.mode === "IMAGE / VIDEO" && state.route !== "video");\n' +
+    '    var showVideo = state.route === "video" || state.mode === "IMAGE / VIDEO";\n' +
+    '    $("imageCard").classList.toggle("hidden", !showImage);\n' +
+    '    if ($("videoCard")) $("videoCard").classList.toggle("hidden", !showVideo);\n' +
     '    $("driveCard").classList.toggle("hidden", state.route !== "drive");\n' +
     '    $("composerCard").classList.toggle("hidden", state.surface === "jira" || state.route === "drive" || state.route === "cr");\n' +
     '    var legHost = $("legPills");\n' +
@@ -1001,9 +1294,13 @@ function buildConsoleHtml(opts) {
     '      legCard.className = "legCard";\n' +
     '      var h = document.createElement("h3");\n' +
     '      h.textContent = String(b.leg || "leg") + " · " + String(b.status || "");\n' +
+    '      var modelBadge = document.createElement("span");\n' +
+    '      modelBadge.className = "badge";\n' +
+    '      modelBadge.textContent = "Model " + String(b.model || "default");\n' +
     '      var pre = document.createElement("pre");\n' +
     '      pre.textContent = b.ok ? String(b.reply || "") : String(b.error || "");\n' +
     '      legCard.appendChild(h);\n' +
+    '      legCard.appendChild(modelBadge);\n' +
     '      legCard.appendChild(pre);\n' +
     '      if (b.leg === "browser" && b.status === "skipped" && response.researchAugmentation && response.researchAugmentation.ran === true) {\n' +
     '        var note = document.createElement("p");\n' +
@@ -1067,6 +1364,13 @@ function buildConsoleHtml(opts) {
     '      img.alt = "Rendered image preview";\n' +
     '      img.src = meta.imageUrl;\n' +
     '      card.appendChild(img);\n' +
+    '    }\n' +
+    '    if (meta && meta.videoUrl) {\n' +
+    '      var vid = document.createElement("video");\n' +
+    '      vid.className = "preview";\n' +
+    '      vid.controls = true;\n' +
+    '      vid.src = meta.videoUrl;\n' +
+    '      card.appendChild(vid);\n' +
     '    }\n' +
     '    if (meta && meta.driveUri) {\n' +
     '      var a = document.createElement("a");\n' +
@@ -1174,7 +1478,8 @@ function buildConsoleHtml(opts) {
     '          mode: state.mode,\n' +
     '          rawBypass: rawBypass,\n' +
     '          maxTokens: maxTokens,\n' +
-    '          webSearch: state.webSearch === true\n' +
+    '          webSearch: state.webSearch === true,\n' +
+    '          models: collectSelectedModels()\n' +
     '        };\n' +
     '        if ($("saveDriveToggle").checked) body.saveToDrive = saveDriveSpec("drivePath", "driveMime", "driveLeg");\n' +
     '        var f = await postJson("/fanout", body, true);\n' +
@@ -1191,17 +1496,32 @@ function buildConsoleHtml(opts) {
     '          response: f.json\n' +
     '        });\n' +
     '      } else if (state.route === "images") {\n' +
-    '        var imgBody = { prompt: raw, aspectRatio: $("imgAspect").value, subjects: parseSubjects($("subjects").value) };\n' +
-    '        if ($("imgSaveToggle").checked && $("imgDrivePath").value.trim()) {\n' +
-    '          imgBody.saveToDrive = { relativePath: $("imgDrivePath").value.trim(), mimeType: "image/jpeg" };\n' +
+    '        var imgBody = {\n' +
+    '          prompt: raw,\n' +
+    '          model: selectedMediaModel("imgModel", "imgModelCustom", state.modelDefaults.grokImage),\n' +
+    '          n: Number($("imgCount").value || 1),\n' +
+    '          aspectRatio: $("imgAspect").value,\n' +
+    '          resolution: $("imgResolution").value,\n' +
+    '          response_format: $("imgFormat").value,\n' +
+    '          subjects: parseSubjects($("subjects").value),\n' +
+    '          filenamePrefix: $("imgFilenamePrefix").value.trim()\n' +
+    '        };\n' +
+    '        if ($("imgQuality").value) imgBody.quality = $("imgQuality").value;\n' +
+    '        if ($("imgStyle").value) imgBody.style = $("imgStyle").value;\n' +
+    '        if ($("imgSaveToggle").checked) {\n' +
+    '          imgBody.saveToDrive = $("imgDrivePath").value.trim()\n' +
+    '            ? { relativePath: $("imgDrivePath").value.trim(), mimeType: "image/jpeg" }\n' +
+    '            : true;\n' +
     '        }\n' +
     '        var im = await postJson("/v1/images/grok", imgBody, true);\n' +
-    '        addTurn("Grok image", (im.json && (im.json.url || im.json.error)) || JSON.stringify(im.json), {\n' +
+    '        var previewUrl = im.json && im.json.url;\n' +
+    '        if (!previewUrl && im.json && im.json.b64_json) previewUrl = "data:" + (im.json.mimeType || "image/jpeg") + ";base64," + im.json.b64_json;\n' +
+    '        addTurn("Grok image", (im.json && (im.json.url || im.json.model || im.json.error)) || JSON.stringify(im.json), {\n' +
     '          correlationId: im.headers["X-Correlation-Id"],\n' +
     '          clientRequestId: im.headers["X-Client-Request-Id"],\n' +
     '          historyId: im.json && im.json.reef && im.json.reef.historyId,\n' +
     '          latencyMs: Date.now() - t0,\n' +
-    '          imageUrl: im.json && im.json.url,\n' +
+    '          imageUrl: previewUrl,\n' +
     '          driveUri: im.json && im.json.driveAsset && im.json.driveAsset.driveUri,\n' +
     '          response: im.json\n' +
     '        });\n' +
@@ -1294,6 +1614,9 @@ function buildConsoleHtml(opts) {
     '      var h = await probeHealth();\n' +
     '      if (!h) { showUnlock("Session expired. Paste the edge token again."); return; }\n' +
     '      renderHealth(h);\n' +
+    '      restoreStoredModels();\n' +
+    '      loadVideoConfig().catch(function () {});\n' +
+    '      if (!speechEngine() && $("voiceUnsupported")) $("voiceUnsupported").classList.remove("hidden");\n' +
     '      connectSse();\n' +
     '      setStatus("Console unlocked.");\n' +
     '    } catch (e) {\n' +
@@ -1345,6 +1668,16 @@ function buildConsoleHtml(opts) {
     '  $("btnDrawer").addEventListener("click", function () {\n' +
     '    $("optionsDrawer").classList.toggle("hidden");\n' +
     '  });\n' +
+    '  if ($("btnResetModels")) $("btnResetModels").addEventListener("click", function () { resetModelsToDefaults(); });\n' +
+    '  ["modelGemini", "modelGrok", "modelQwen", "modelGeminiCustom", "modelGrokCustom", "modelQwenCustom"].forEach(function (id) {\n' +
+    '    if ($(id)) $(id).addEventListener("change", persistModels);\n' +
+    '    if ($(id) && id.indexOf("Custom") !== -1) $(id).addEventListener("input", persistModels);\n' +
+    '  });\n' +
+    '  if ($("btnVoice")) $("btnVoice").addEventListener("click", function () { toggleVoice(); });\n' +
+    '  if ($("btnSaveVideoConfig")) $("btnSaveVideoConfig").addEventListener("click", function () { saveVideoConfig(); });\n' +
+    '  if ($("btnGenerateVideo")) $("btnGenerateVideo").addEventListener("click", function () { generateVideo(); });\n' +
+    '  if ($("btnPollVideo")) $("btnPollVideo").addEventListener("click", function () { pollVideo(); });\n' +
+    '  restoreStoredModels();\n' +
     '  $("perLegToggle").addEventListener("change", renderChrome);\n' +
     '  $("saveDriveToggle").addEventListener("change", function () {\n' +
     '    $("saveDriveFields").classList.toggle("hidden", !$("saveDriveToggle").checked);\n' +
