@@ -244,7 +244,7 @@ async function runTests() {
     const health = await fetch(baseUrl + '/health', { headers: { Authorization: 'Bearer ' + TOKEN } });
     assert.strictEqual(health.status, 200);
     const healthJson = await health.json();
-    assert.strictEqual(healthJson.version, 'd068');
+    assert.strictEqual(healthJson.version, 'd069');
     assert.strictEqual(healthJson.jira.configured, true);
     assert.deepStrictEqual(healthJson.jira.allowedProjects, ['GW']);
     assert.ok(JSON.stringify(healthJson).indexOf(JIRA_TOKEN) === -1);
