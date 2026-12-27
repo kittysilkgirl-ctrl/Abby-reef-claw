@@ -239,7 +239,7 @@ async function runTests() {
     assert.ok(html.indexOf('mibile') !== -1);
 
     const health = await (await fetch(baseUrl + '/health', { headers: { Authorization: 'Bearer ' + TOKEN } })).json();
-    assert.strictEqual(health.version, 'd067');
+    assert.strictEqual(health.version, 'd068');
     assert.ok(health.qwenCircuit);
     assert.strictEqual(health.limits.cloudDefaultMaxTokens, 4096);
 
@@ -261,10 +261,22 @@ async function runTests() {
     assert.strictEqual(fanChat.status, 200);
     const fanChatBody = await fanChat.json();
     assert.ok(fanChatBody.qwenCircuit);
-    assert.ok(llmPayloads.gemini[0].systemInstruction.parts[0].text.indexOf('Abby Reef') !== -1);
-    assert.strictEqual(llmPayloads.grok[0].messages[0].role, 'system');
-    assert.ok(llmPayloads.grok[0].messages[0].content.indexOf('TRAUMA-INFORMED') !== -1);
-    assert.strictEqual(llmPayloads.qwen[0].messages[0].role, 'system');
+    const gemChat = llmPayloads.gemini.find(function (p) {
+      const text = ((((p.contents || [])[0] || {}).parts || [])[0] || {}).text || '';
+      return String(text).indexOf('How did the insulin timing go last night?') !== -1 &&
+        String(text).indexOf('Extract a strict JSON object') === -1;
+    });
+    assert.ok(gemChat && gemChat.systemInstruction.parts[0].text.indexOf('Abby Reef') !== -1);
+    const grokChat = llmPayloads.grok.find(function (p) {
+      return p.messages && p.messages[0] && p.messages[0].role === 'system' && String(p.messages[0].content).indexOf('TRAUMA-INFORMED') !== -1;
+    });
+    assert.ok(grokChat);
+    const qwenChat = llmPayloads.qwen.find(function (p) {
+      const user = ((p.messages || []).filter(function (m) { return m.role === 'user'; })[0] || {}).content || '';
+      return String(user).indexOf('How did the insulin timing go last night?') !== -1;
+    });
+    assert.ok(qwenChat);
+    assert.strictEqual(qwenChat.messages[0].role, 'system');
 
     llmPayloads.gemini.length = 0;
     llmPayloads.grok.length = 0;
@@ -281,9 +293,27 @@ async function runTests() {
       })
     });
     assert.strictEqual(fanRaw.status, 200);
-    assert.strictEqual(llmPayloads.gemini[0].systemInstruction, undefined);
-    assert.strictEqual(llmPayloads.grok[0].messages[0].role, 'user');
-    assert.strictEqual(llmPayloads.qwen[0].messages[0].role, 'user');
+    const gemRaw = llmPayloads.gemini.find(function (p) {
+      const text = ((((p.contents || [])[0] || {}).parts || [])[0] || {}).text || '';
+      return String(text).indexOf('Send this raw without the chat contract.') !== -1 &&
+        String(text).indexOf('Extract a strict JSON object') === -1;
+    });
+    assert.ok(gemRaw);
+    assert.strictEqual(gemRaw.systemInstruction, undefined);
+    const grokRaw = llmPayloads.grok.find(function (p) {
+      const user = ((p.messages || []).filter(function (m) { return m.role === 'user'; })[0] || {}).content || '';
+      return String(user).indexOf('Send this raw without the chat contract.') !== -1 &&
+        String(user).indexOf('Extract a strict JSON object') === -1;
+    });
+    assert.ok(grokRaw);
+    assert.strictEqual(grokRaw.messages[0].role, 'user');
+    const qwenRaw = llmPayloads.qwen.find(function (p) {
+      const user = ((p.messages || []).filter(function (m) { return m.role === 'user'; })[0] || {}).content || '';
+      return String(user).indexOf('Send this raw without the chat contract.') !== -1 &&
+        String(user).indexOf('Extract a strict JSON object') === -1;
+    });
+    assert.ok(qwenRaw);
+    assert.strictEqual(qwenRaw.messages[0].role, 'user');
 
     const mint = await fetch(baseUrl + '/v1/console/session', {
       method: 'POST',
@@ -379,8 +409,12 @@ async function runTests() {
     });
     failGemini = false;
     assert.strictEqual(fanMix.status, 200);
-    const histMix = rpcCalls[0].body.params[1].doc;
-    const cacheMix = rpcCalls[1].body.params[1].doc0;
+    const commitRpcs = rpcCalls.filter(function (c) {
+      const sql = String((c.body && c.body.params && c.body.params[0]) || '');
+      return sql.indexOf('CREATE adhesive_token CONTENT') !== -1;
+    });
+    const histMix = commitRpcs[0].body.params[1].doc;
+    const cacheMix = commitRpcs[1].body.params[1].doc0;
     assert.strictEqual(histMix.facet, 'history');
     assert.strictEqual(histMix.portRole, 8812);
     assert.ok(Array.isArray(histMix.branches) && histMix.branches.length === 2);
@@ -389,7 +423,7 @@ async function runTests() {
     assert.ok(cacheMix.replyPreview.indexOf('[grok]') !== -1);
     assert.ok(cacheMix.replyPreview.indexOf('gemini_http_') === -1);
     assert.ok(cacheMix.replyPreview.indexOf('[gemini:error') === -1);
-    const factDoc = rpcCalls[1].body.params[1].doc1;
+    const factDoc = commitRpcs[1].body.params[1].doc1;
     if (factDoc) {
       assert.notStrictEqual(String(factDoc.subject).toLowerCase(), 'indulin');
     }
@@ -496,7 +530,10 @@ async function runTests() {
     }
     const fanDnsBody = await fanDns.json();
     const qwenDns = fanDnsBody.branches.find(function (b) { return b.leg === 'qwen'; });
-    assert.strictEqual(qwenDns.error, 'qwen_health_EAI_AGAIN');
+    assert.ok(
+      qwenDns.error === 'qwen_health_EAI_AGAIN' || String(qwenDns.error || '').indexOf('qwen_circuit_open') === 0,
+      'Qwen DNS failure must fail fast or hit the circuit opened by prequery'
+    );
     assert.strictEqual(fanDnsBody.qwenCircuit.open, true);
     assert.strictEqual(fanDnsBody.qwenCircuit.lastError, 'qwen_health_EAI_AGAIN');
     const healthDns = await (await origFetch(baseUrl + '/health', { headers: { Authorization: 'Bearer ' + TOKEN } })).json();
@@ -561,7 +598,11 @@ async function runTests() {
     assert.strictEqual(browserSafety.status, 'safety_blocked');
     assert.strictEqual(browserSafety.error, 'browser_safety_confirmation_required');
     assert.strictEqual(fanSafety.status, 200);
-    const safetyCache = rpcCalls[1] && rpcCalls[1].body.params[1].doc0;
+    const safetyCommits = rpcCalls.filter(function (c) {
+      const sql = String((c.body && c.body.params && c.body.params[0]) || '');
+      return sql.indexOf('CREATE adhesive_token CONTENT') !== -1;
+    });
+    const safetyCache = safetyCommits[1] && safetyCommits[1].body.params[1].doc0;
     assert.ok(safetyCache && safetyCache.replyPreview.indexOf('Blocked by safety policy') === -1);
     assert.ok(safetyCache.replyPreview.indexOf('[gemini]') !== -1);
 
@@ -581,8 +622,12 @@ async function runTests() {
     const fanSafetyOnlyBody = await fanSafetyOnly.json();
     assert.strictEqual(fanSafetyOnlyBody.branches[0].status, 'safety_blocked');
     assert.strictEqual(fanSafetyOnlyBody.reef.cacheCommitted, false);
-    assert.strictEqual(rpcCalls.length, 1, 'all-blocked fanout writes history only');
-    assert.strictEqual(rpcCalls[0].body.params[1].doc.degraded, true);
+    const blockedCommits = rpcCalls.filter(function (c) {
+      const sql = String((c.body && c.body.params && c.body.params[0]) || '');
+      return sql.indexOf('CREATE adhesive_token CONTENT') !== -1;
+    });
+    assert.strictEqual(blockedCommits.length, 1, 'all-blocked fanout writes history only');
+    assert.strictEqual(blockedCommits[0].body.params[1].doc.degraded, true);
 
     failAllLegs = true;
     rpcCalls.length = 0;
@@ -601,9 +646,13 @@ async function runTests() {
     assert.strictEqual(fanDeadBody.reef.historyCommitted, true);
     assert.strictEqual(fanDeadBody.reef.cacheCommitted, false);
     assert.strictEqual(fanDeadBody.reef.subjectCount, 0);
-    assert.strictEqual(rpcCalls.length, 1, 'all-failed fanout writes history only');
-    assert.strictEqual(rpcCalls[0].body.params[1].doc.facet, 'history');
-    assert.strictEqual(rpcCalls[0].body.params[1].doc.degraded, true);
+    const deadCommits = rpcCalls.filter(function (c) {
+      const sql = String((c.body && c.body.params && c.body.params[0]) || '');
+      return sql.indexOf('CREATE adhesive_token CONTENT') !== -1;
+    });
+    assert.strictEqual(deadCommits.length, 1, 'all-failed fanout writes history only');
+    assert.strictEqual(deadCommits[0].body.params[1].doc.facet, 'history');
+    assert.strictEqual(deadCommits[0].body.params[1].doc.degraded, true);
 
     console.log('PASS: All D-064 fan-out perimeter, browser guard, Reef hygiene, Qwen circuit, and /ARC01 scenarios passed.');
   } finally {

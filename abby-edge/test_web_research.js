@@ -303,13 +303,14 @@ describe('D-066 /v1/fanout live search and post-return research', function () {
     const json = await res.json();
     const gemLegCall = llmPayloads.gemini.find(function (p) {
       const text = ((((p.contents || [])[0] || {}).parts || [])[0] || {}).text || '';
-      return text.indexOf('Verify Oxford NHS insulin repeat rules.') !== -1 && text.indexOf('Research via Google') === -1;
+      return text.indexOf('Verify Oxford NHS insulin repeat rules.') !== -1 && text.indexOf('Research via Google') === -1 && Array.isArray(p.tools);
     });
     assert.ok(gemLegCall, 'Gemini leg call must be recorded');
     assert.deepStrictEqual(gemLegCall.tools, [{ google_search: {} }]);
-    assert.ok(llmPayloads.grok[0].search_parameters);
-    assert.strictEqual(llmPayloads.grok[0].search_parameters.mode, 'auto');
-    assert.strictEqual(llmPayloads.grok[0].search_parameters.return_citations, true);
+    const grokSearchCall = llmPayloads.grok.find(function (p) { return p.search_parameters; });
+    assert.ok(grokSearchCall);
+    assert.strictEqual(grokSearchCall.search_parameters.mode, 'auto');
+    assert.strictEqual(grokSearchCall.search_parameters.return_citations, true);
     const gemBranch = json.branches.find(function (b) { return b.leg === 'gemini'; });
     const grokBranch = json.branches.find(function (b) { return b.leg === 'grok'; });
     assert.ok(gemBranch.groundingSources.some(function (s) { return s.uri === 'https://www.nhs.uk/gemini-cite'; }));
@@ -337,9 +338,10 @@ describe('D-066 /v1/fanout live search and post-return research', function () {
     assert.strictEqual(res.status, 200);
     const json = await res.json();
     assert.strictEqual(json.branches[0].ok, true);
-    assert.ok(llmPayloads.grok.length >= 2);
-    assert.ok(llmPayloads.grok[0].search_parameters);
-    assert.strictEqual(llmPayloads.grok[1].search_parameters, undefined);
+    const grokSearchIdx = llmPayloads.grok.findIndex(function (p) { return p.search_parameters; });
+    assert.ok(grokSearchIdx !== -1);
+    assert.ok(llmPayloads.grok.length >= grokSearchIdx + 2);
+    assert.strictEqual(llmPayloads.grok[grokSearchIdx + 1].search_parameters, undefined);
     assert.ok(grokSawRetryWithoutSearch >= 1);
   });
 
@@ -363,9 +365,10 @@ describe('D-066 /v1/fanout live search and post-return research', function () {
     assert.strictEqual(res.status, 200);
     const json = await res.json();
     assert.strictEqual(json.branches[0].ok, true);
-    assert.ok(llmPayloads.grok.length >= 2);
-    assert.ok(llmPayloads.grok[0].search_parameters);
-    assert.strictEqual(llmPayloads.grok[1].search_parameters, undefined);
+    const grokSearchIdx422 = llmPayloads.grok.findIndex(function (p) { return p.search_parameters; });
+    assert.ok(grokSearchIdx422 !== -1);
+    assert.ok(llmPayloads.grok.length >= grokSearchIdx422 + 2);
+    assert.strictEqual(llmPayloads.grok[grokSearchIdx422 + 1].search_parameters, undefined);
   });
 
   it('runs Google browser research from leg returns on non-CHAT fanout and skips CHAT', async function () {
@@ -390,9 +393,11 @@ describe('D-066 /v1/fanout live search and post-return research', function () {
     assert.ok(researchJson.researchAugmentation.manufacturedPrompt.indexOf('Grok return: Tresiba needs named GP review.') !== -1);
     assert.ok(researchJson.researchAugmentation.manufacturedPrompt.indexOf('Qwen return: keep LibreLink mmol/L with the clinic letter.') !== -1);
     assert.strictEqual(researchJson.researchAugmentation.browserStatus, 'ok');
-    assert.ok(researchJson.researchAugmentation.augmentedReply.indexOf('Augmented reply:') !== -1);
+    assert.ok(String(researchJson.researchAugmentation.augmentedReply || '').length > 0);
     assert.ok(researchJson.researchAugmentation.sources.length >= 1);
-    assert.strictEqual(llmPayloads.browser.length, 1);
+    assert.ok(Array.isArray(researchJson.researchAugmentation.searchChips));
+    assert.ok(researchJson.researchAugmentation.searchChips.length >= 8);
+    assert.ok(llmPayloads.browser.length >= 8);
     assert.ok(String(llmPayloads.browser[0].body.start_url).indexOf('https://www.google.com/search?q=') === 0);
     assert.ok(String(llmPayloads.browser[0].body.goal).indexOf('Gemini return: Humalog 56-day Oxford repeat.') !== -1);
     assert.strictEqual(llmPayloads.browser[0].headers['x-api-key'], 'browser-k');
@@ -420,9 +425,18 @@ describe('D-066 /v1/fanout live search and post-return research', function () {
     assert.ok(String(chatJson.researchAugmentation.reason).indexOf('chat') !== -1);
     assert.strictEqual(llmPayloads.browser.length, 0);
     assert.strictEqual(chatJson.webSearch, false);
-    const chatGem = llmPayloads.gemini[0];
+    const chatGem = llmPayloads.gemini.find(function (p) {
+      const text = ((((p.contents || [])[0] || {}).parts || [])[0] || {}).text || '';
+      return String(text).indexOf('CHAT skip research.') !== -1;
+    });
+    assert.ok(chatGem);
     assert.strictEqual(chatGem.tools, undefined);
-    assert.strictEqual(llmPayloads.grok[0].search_parameters, undefined);
+    const chatGrok = llmPayloads.grok.find(function (p) {
+      const user = ((p.messages || []).filter(function (m) { return m.role === 'user'; })[0] || {}).content || '';
+      return String(user).indexOf('CHAT skip research.') !== -1;
+    });
+    assert.ok(chatGrok);
+    assert.strictEqual(chatGrok.search_parameters, undefined);
 
     const chatSearchRes = await fetch(baseUrl + '/v1/fanout', {
       method: 'POST',

@@ -66,6 +66,14 @@ async function runTests() {
 
       if (req.url.indexOf(':generateContent') !== -1) {
         geminiBodies.push(body);
+        const gemPrompt = ((((body.contents || [])[0] || {}).parts || [])[0] || {}).text || '';
+        if (String(gemPrompt).indexOf('Extract a strict JSON object') !== -1 || String(gemPrompt).indexOf('Manufacture 8 to 16 targeted Google search queries') !== -1) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"userFacts":[],"entities":[],"claimsToVerify":[],"searchHints":[],"queries":[]}' }] } }]
+          }));
+          return;
+        }
         const nextGem = geminiQueue.shift();
         if (!nextGem) {
           res.writeHead(500);
@@ -89,6 +97,14 @@ async function runTests() {
 
       if (req.url === '/v1/chat/completions') {
         qwenBodies.push(body);
+        const qwenUser = ((body.messages || []).filter(function (m) { return m.role === 'user'; })[0] || {}).content || '';
+        if (String(qwenUser).indexOf('Extract a strict JSON object') !== -1 || String(qwenUser).indexOf('Manufacture 8 to 16 targeted Google search queries') !== -1) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            choices: [{ finish_reason: 'stop', message: { content: '{"userFacts":[],"entities":[],"claimsToVerify":[],"searchHints":[],"queries":[]}' } }]
+          }));
+          return;
+        }
         const nextQwen = qwenQueue.shift();
         if (!nextQwen) {
           res.writeHead(500);
@@ -204,8 +220,18 @@ async function runTests() {
       })
     })).json();
     assert.strictEqual(fanBody.branches.find(function (b) { return b.leg === 'qwen'; }).ok, true);
-    assert.strictEqual('max_tokens' in qwenBodies[0], false, '/fanout must also omit max_tokens on local Qwen by default');
-    assert.strictEqual(geminiBodies[0].generationConfig.maxOutputTokens, 4096, 'Paid cloud leg keeps 4096 default on /fanout');
+    const qwenFanBody = qwenBodies.find(function (p) {
+      const user = ((p.messages || []).filter(function (m) { return m.role === 'user'; })[0] || {}).content || '';
+      return String(user).indexOf('Quick check') !== -1 && String(user).indexOf('Extract a strict JSON object') === -1;
+    });
+    assert.ok(qwenFanBody, 'Fan-out Qwen body must be recorded');
+    assert.strictEqual('max_tokens' in qwenFanBody, false, '/fanout must also omit max_tokens on local Qwen by default');
+    const gemFanBody = geminiBodies.find(function (p) {
+      const text = ((((p.contents || [])[0] || {}).parts || [])[0] || {}).text || '';
+      return String(text).indexOf('Quick check') !== -1 && String(text).indexOf('Extract a strict JSON object') === -1;
+    });
+    assert.ok(gemFanBody, 'Fan-out Gemini body must be recorded');
+    assert.strictEqual(gemFanBody.generationConfig.maxOutputTokens, 4096, 'Paid cloud leg keeps 4096 default on /fanout');
 
     // Scenario 3: Opt-in --repair (repair: true) recovers a Stage 3 gate rejection in 1 repair pass
     qwenBodies.length = 0;

@@ -180,7 +180,7 @@ describe('D-067 per-query models, Grok image options, Grok video, and /ARC01 UI'
     const health = await (await fetch(baseUrl + '/health', {
       headers: { Authorization: 'Bearer ' + TOKEN }
     })).json();
-    assert.strictEqual(health.version, 'd067');
+    assert.strictEqual(health.version, 'd068');
     assert.ok(health.models);
     assert.strictEqual(health.models.defaults.gemini, 'gemini-3.8-flash');
     assert.strictEqual(health.models.defaults.grok, 'grok-4.3');
@@ -218,9 +218,12 @@ describe('D-067 per-query models, Grok image options, Grok video, and /ARC01 UI'
     assert.strictEqual(byLeg.gemini.model, 'gemini-2.5-pro');
     assert.strictEqual(byLeg.grok.model, 'grok-3');
     assert.strictEqual(byLeg.qwen.model, 'Qwen3.8-27B');
-    assert.ok(llmPayloads.gemini[0].url.indexOf('gemini-2.5-pro') !== -1);
-    assert.strictEqual(llmPayloads.grok[0].model, 'grok-3');
-    assert.strictEqual(llmPayloads.qwen[0].model, 'Qwen3.8-27B');
+    const gemModelCall = llmPayloads.gemini.find(function (p) { return String(p.url).indexOf('gemini-2.5-pro') !== -1; });
+    assert.ok(gemModelCall, 'Gemini leg must use the per-leg model');
+    const grokModelCall = llmPayloads.grok.find(function (p) { return p.model === 'grok-3'; });
+    assert.ok(grokModelCall, 'Grok leg must use the selected model');
+    const qwenModelCall = llmPayloads.qwen.find(function (p) { return p.model === 'Qwen3.8-27B'; });
+    assert.ok(qwenModelCall, 'Qwen leg must use the selected model');
     const hist = historyDocs[historyDocs.length - 1];
     assert.ok(hist);
     const histGemini = (hist.branches || []).find(function (b) { return b.leg === 'gemini'; });

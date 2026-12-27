@@ -13,6 +13,17 @@ const MANUFACTURED_PROMPT_MAX = 6000;
 const LEG_RETURN_SLICE = 900;
 const BROWSER_FINDINGS_MAX = 4000;
 const AUGMENTED_REPLY_MAX = 8000;
+const PASS1_QUERY_MIN = 8;
+const PASS1_QUERY_MAX = 16;
+const PASS2_QUERY_MAX = 8;
+const SITE_CHECKS = [
+  'site:facebook.com',
+  'site:reddit.com',
+  'site:tiktok.com',
+  'site:youtube.com',
+  'site:ebay.co.uk',
+  'site:company-information.service.gov.uk'
+];
 
 const SECRET_PATTERNS = [
   /AIza[0-9A-Za-z_-]{20,}/g,
@@ -272,6 +283,85 @@ function sourceLegsFromReturns(legReturns) {
     .map(function (b) { return b.leg; });
 }
 
+function googleSearchUrl(query) {
+  return 'https://www.google.com/search?q=' + encodeURIComponent(String(query || '').trim());
+}
+
+function spellingVariants(phrase) {
+  const raw = stripControlAndSecrets(phrase);
+  const out = [];
+  const seen = {};
+  uniquePush(out, seen, raw);
+  const compact = raw.replace(/\s+/g, '');
+  if (compact && compact.toLowerCase() !== raw.toLowerCase()) uniquePush(out, seen, compact);
+  const spaced = raw.replace(/([a-z])([A-Z])/g, '$1 $2');
+  uniquePush(out, seen, spaced);
+  if (/\s/.test(raw)) uniquePush(out, seen, raw.replace(/\s+/g, ''));
+  return out;
+}
+
+function extractJsonObject(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return null;
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : raw;
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start === -1 || end <= start) return null;
+  try {
+    return JSON.parse(candidate.slice(start, end + 1));
+  } catch (e) {
+    return null;
+  }
+}
+
+function deterministicPass1Queries(input) {
+  const src = input || {};
+  const userPrompt = stripControlAndSecrets(src.userPrompt || '');
+  const focused = focusUserPrompt(userPrompt) || 'verified sources';
+  const condensed = condenseLegReturns(src.legReturns);
+  const facts = Array.isArray(src.shapedFactList) ? src.shapedFactList : [];
+  const phrases = extractKeyPhrases([userPrompt, condensed, facts.join(' ')].join(' '), 8);
+  const queries = [];
+  const seen = {};
+  function add(q) {
+    uniquePush(queries, seen, clip(stripControlAndSecrets(q), GOOGLE_QUERY_MAX));
+  }
+  add(focused);
+  spellingVariants(focused).forEach(add);
+  if (phrases.length >= 2) add(phrases.slice(0, 2).join(' OR '));
+  phrases.slice(0, 3).forEach(function (p) {
+    spellingVariants(p).forEach(add);
+  });
+  const seed = phrases[0] || focused;
+  SITE_CHECKS.forEach(function (site) {
+    add(site + ' ' + seed);
+  });
+  facts.slice(0, 2).forEach(function (f) { add(clip(f, 80)); });
+  while (queries.length < PASS1_QUERY_MIN) {
+    add(focused + ' verified ' + String(queries.length + 1));
+  }
+  return queries.slice(0, PASS1_QUERY_MAX);
+}
+
+function extractLeadsFromFindings(text, existingQueries) {
+  const cleaned = stripControlAndSecrets(text);
+  const leads = [];
+  const seen = {};
+  extractKeyPhrases(cleaned, 12).forEach(function (p) {
+    uniquePush(leads, seen, p);
+  });
+  const handles = cleaned.match(/@[A-Za-z0-9._]{3,32}/g) || [];
+  handles.forEach(function (h) { uniquePush(leads, seen, h); });
+  const existing = {};
+  (Array.isArray(existingQueries) ? existingQueries : []).forEach(function (q) {
+    existing[String(q || '').toLowerCase()] = true;
+  });
+  return leads.filter(function (lead) {
+    return !existing[String(lead).toLowerCase()];
+  }).slice(0, PASS2_QUERY_MAX);
+}
+
 function compactResearchProvenance(research) {
   const r = research || {};
   if (r.ran !== true) {
@@ -285,6 +375,8 @@ function compactResearchProvenance(research) {
     browserStatus: String(r.browserStatus || ''),
     durationMs: Number(r.durationMs || 0),
     sourceCount: Array.isArray(r.sources) ? r.sources.length : 0,
+    searchChipCount: Array.isArray(r.searchChips) ? r.searchChips.length : 0,
+    plannerProvider: String(r.plannerProvider || ''),
     augmentedPreview: String(r.augmentedReply || '').slice(0, 400)
   };
 }
@@ -295,6 +387,9 @@ function createWebResearchAugmenter(deps) {
   const nowFn = typeof d.nowFn === 'function' ? d.nowFn : Date.now;
   const emitSseEvent = typeof d.emitSseEvent === 'function' ? d.emitSseEvent : function () {};
   const invokeGeminiCall = d.invokeGeminiCall;
+  const invokeQwenRaw = d.invokeQwenRaw;
+  const invokeGrokCall = d.invokeGrokCall;
+  const isQwenCircuitOpen = typeof d.isQwenCircuitOpen === 'function' ? d.isQwenCircuitOpen : function () { return false; };
   const fetchImpl = d.fetchImpl || fetch;
 
   async function callBrowserResearch(googleUrl, manufacturedPrompt, correlationId) {
@@ -326,6 +421,166 @@ function createWebResearchAugmenter(deps) {
     }
   }
 
+  async function callPlannerProvider(provider, prompt, correlationId, timeoutMs) {
+    if (provider === 'qwen') {
+      if (typeof invokeQwenRaw !== 'function' || isQwenCircuitOpen()) {
+        return { ok: false, error: 'qwen_unavailable' };
+      }
+      const res = await invokeQwenRaw(prompt, 1024, timeoutMs, correlationId, 0.2, 0.9, {
+        systemInstruction: 'Return strict JSON only. Plan Google search queries. Never invent facts.',
+        model: cfg.qwenModel
+      });
+      if (!res || !res.ok) return { ok: false, error: (res && res.error) || 'qwen_failed' };
+      return { ok: true, text: res.reply || '', model: res.model || cfg.qwenModel };
+    }
+    if (provider === 'grok') {
+      if (typeof invokeGrokCall !== 'function') return { ok: false, error: 'grok_unwired' };
+      const res = await invokeGrokCall({
+        prompt: prompt,
+        maxTokens: 1024,
+        timeoutMs: timeoutMs,
+        correlationId: correlationId,
+        model: cfg.prequeryGrokModel || cfg.grokModel,
+        systemInstruction: 'Return strict JSON only. Plan Google search queries. Never invent facts.',
+        webSearch: false
+      });
+      if (!res || !res.ok) return { ok: false, error: (res && res.error) || 'grok_failed' };
+      return { ok: true, text: res.text || res.reply || '', model: res.model || cfg.grokModel };
+    }
+    if (provider === 'gemini') {
+      if (typeof invokeGeminiCall !== 'function') return { ok: false, error: 'gemini_unwired' };
+      const res = await invokeGeminiCall({
+        prompt: prompt,
+        maxTokens: 1024,
+        timeoutMs: timeoutMs,
+        correlationId: correlationId,
+        temperature: 0.1,
+        responseMimeType: 'application/json',
+        model: cfg.prequeryModel || cfg.geminiModel,
+        systemInstruction: 'Return strict JSON only. Plan Google search queries. Never invent facts.',
+        webSearch: false,
+        geminiApiMode: 'generateContent'
+      });
+      if (!res || !res.ok) return { ok: false, error: (res && res.error) || 'gemini_failed' };
+      return { ok: true, text: res.text || '', model: res.model || cfg.geminiModel };
+    }
+    return { ok: false, error: 'unknown_provider' };
+  }
+
+  async function planPass1Queries(input, correlationId) {
+    const fallback = deterministicPass1Queries(input);
+    const plannerPrompt = [
+      'Manufacture 8 to 16 targeted Google search queries as JSON: { "queries": string[] }.',
+      'Cover spelling variants, OR operators, and site: checks for facebook.com, reddit.com, tiktok.com, youtube.com, ebay.co.uk, and company-information.service.gov.uk.',
+      'Use the user prompt, leg returns, and shapedFactList. Never invent facts.',
+      'Obey D-051: JSON only.',
+      '',
+      'User prompt:',
+      stripControlAndSecrets(input.userPrompt || ''),
+      '',
+      'Leg returns:',
+      condenseLegReturns(input.legReturns) || '(none)',
+      '',
+      'shapedFactList:',
+      (Array.isArray(input.shapedFactList) ? input.shapedFactList : []).join('\n') || '(none)'
+    ].join('\n');
+    const chain = ['qwen', 'grok', 'gemini'];
+    const timeoutMs = Number(cfg.prequeryTimeoutMs || 5000);
+    for (let i = 0; i < chain.length; i += 1) {
+      try {
+        const res = await callPlannerProvider(chain[i], plannerPrompt, correlationId, timeoutMs);
+        if (!res || !res.ok) continue;
+        const parsed = extractJsonObject(res.text);
+        const queries = [];
+        const seen = {};
+        const raw = parsed && Array.isArray(parsed.queries) ? parsed.queries : [];
+        raw.forEach(function (q) { uniquePush(queries, seen, clip(stripControlAndSecrets(q), GOOGLE_QUERY_MAX)); });
+        fallback.forEach(function (q) { uniquePush(queries, seen, q); });
+        if (queries.length >= PASS1_QUERY_MIN) {
+          return { queries: queries.slice(0, PASS1_QUERY_MAX), plannerProvider: chain[i] };
+        }
+      } catch (e) {}
+    }
+    return { queries: fallback, plannerProvider: 'deterministic' };
+  }
+
+  async function synthesiseAugmentedReply(args) {
+    const a = args || {};
+    const timeoutMs = a.timeoutMs || cfg.llmTimeoutMs || 30000;
+    const maxTokens = a.maxTokens || cfg.defaultMaxTokens || 4096;
+    const chain = ['qwen', 'grok', 'gemini'];
+    for (let i = 0; i < chain.length; i += 1) {
+      try {
+        if (chain[i] === 'qwen' && typeof invokeQwenRaw === 'function' && !isQwenCircuitOpen()) {
+          const q = await invokeQwenRaw(a.prompt, maxTokens, timeoutMs, a.correlationId, 0.3, 0.9, {
+            systemInstruction: a.systemInstruction || '',
+            model: cfg.qwenModel
+          });
+          if (q && q.ok && q.reply) return { text: q.reply, provider: 'qwen', sources: [] };
+        } else if (chain[i] === 'grok' && typeof invokeGrokCall === 'function') {
+          const g = await invokeGrokCall({
+            prompt: a.prompt,
+            maxTokens: maxTokens,
+            timeoutMs: timeoutMs,
+            correlationId: a.correlationId,
+            systemInstruction: a.systemInstruction || '',
+            webSearch: true
+          });
+          if (g && g.ok && (g.text || g.reply)) {
+            return { text: g.text || g.reply, provider: 'grok', sources: g.groundingSources || [] };
+          }
+        } else if (chain[i] === 'gemini' && typeof invokeGeminiCall === 'function') {
+          const gem = await invokeGeminiCall({
+            prompt: a.prompt,
+            maxTokens: maxTokens,
+            timeoutMs: timeoutMs,
+            correlationId: a.correlationId,
+            webSearch: true,
+            systemInstruction: a.systemInstruction || '',
+            geminiApiMode: 'generateContent'
+          });
+          if (gem && gem.ok) {
+            return { text: gem.text || '', provider: 'gemini', sources: gem.groundingSources || [] };
+          }
+        }
+      } catch (e) {}
+    }
+    return { text: '', provider: '', sources: [] };
+  }
+
+  async function runQueryBatch(queries, pass, manufacturedPrompt, correlationId) {
+    const chips = [];
+    const findings = [];
+    let browserStatus = (!cfg.browserUrl || !cfg.browserToken) ? 'unavailable' : 'ok';
+    const list = (Array.isArray(queries) ? queries : []).map(function (q) { return String(q || '').trim(); }).filter(Boolean);
+    const concurrency = 4;
+    let cursor = 0;
+    async function worker() {
+      while (cursor < list.length) {
+        const idx = cursor;
+        cursor += 1;
+        const query = list[idx];
+        const url = googleSearchUrl(query);
+        chips[idx] = { query: query, url: url, pass: pass };
+        const goal = clip(manufacturedPrompt + '\n\nGoogle query: ' + query + '\nGoogle URL: ' + url, MANUFACTURED_PROMPT_MAX);
+        const browser = await callBrowserResearch(url, goal, correlationId);
+        if (browser.browserStatus === 'unavailable') browserStatus = 'unavailable';
+        else if (browser.browserStatus === 'error' && browserStatus !== 'unavailable') browserStatus = 'error';
+        if (browser.browserFindings) findings[idx] = 'Pass ' + pass + ' [' + query + ']: ' + browser.browserFindings;
+      }
+    }
+    const workers = [];
+    const n = Math.min(concurrency, Math.max(1, list.length));
+    for (let w = 0; w < n; w += 1) workers.push(worker());
+    if (list.length) await Promise.all(workers);
+    if (!list.length && browserStatus === 'ok') browserStatus = 'unavailable';
+    return {
+      chips: chips.filter(Boolean),
+      findings: findings.filter(Boolean).join('\n'),
+      browserStatus: browserStatus
+    };
+  }
+
   async function runBrowserResearchAugmentation(args) {
     const a = args || {};
     const mode = a.mode;
@@ -349,63 +604,101 @@ function createWebResearchAugmenter(deps) {
       legReturns: a.legReturns
     });
     const sourceLegs = sourceLegsFromReturns(a.legReturns);
+    const planned = await planPass1Queries({
+      userPrompt: a.userPrompt,
+      legReturns: a.legReturns,
+      shapedFactList: a.shapedFactList
+    }, correlationId);
 
     emitSseEvent('fanout.research.started', {
       correlationId: correlationId,
-      googleQuery: built.googleQuery,
-      googleUrl: built.googleUrl,
-      sourceLegs: sourceLegs
+      googleQuery: planned.queries[0] || built.googleQuery,
+      googleUrl: googleSearchUrl(planned.queries[0] || built.googleQuery),
+      sourceLegs: sourceLegs,
+      plannerProvider: planned.plannerProvider,
+      queryCount: planned.queries.length
     });
 
-    const browser = await callBrowserResearch(built.googleUrl, built.manufacturedPrompt, correlationId);
+    const pass1 = await runQueryBatch(planned.queries, 1, built.manufacturedPrompt, correlationId);
+    const leads = extractLeadsFromFindings(
+      [pass1.findings, condenseLegReturns(a.legReturns)].join('\n'),
+      planned.queries
+    );
+    const pass2Queries = leads.map(function (lead) {
+      return clip(lead + ' ' + focusUserPrompt(a.userPrompt || ''), GOOGLE_QUERY_MAX);
+    }).filter(Boolean).slice(0, PASS2_QUERY_MAX);
+    const pass2 = pass2Queries.length
+      ? await runQueryBatch(pass2Queries, 2, built.manufacturedPrompt, correlationId)
+      : { chips: [], findings: '', browserStatus: pass1.browserStatus };
 
-    let augmentedReply = '';
-    let sources = [];
-    if (typeof invokeGeminiCall === 'function') {
-      const augPrompt = [
-        built.manufacturedPrompt,
-        '',
-        'Browser research status: ' + browser.browserStatus,
-        'Browser findings:',
-        browser.browserFindings || '(none)',
-        '',
-        'Write an augmented answer that verifies claims, fills gaps, and lists source URLs in bullets.',
-        'Obey D-051: plain prose or bullets only.'
-      ].join('\n');
-      try {
-        const gem = await invokeGeminiCall({
-          prompt: augPrompt,
-          maxTokens: a.maxTokens || cfg.defaultMaxTokens || 4096,
-          timeoutMs: a.timeoutMs || cfg.llmTimeoutMs || 30000,
-          correlationId: correlationId,
-          webSearch: true,
-          systemInstruction: a.systemInstruction || ''
-        });
-        if (gem && gem.ok) {
-          augmentedReply = clip(String(gem.text || ''), AUGMENTED_REPLY_MAX);
-          sources = dedupeSources([].concat(gem.groundingSources || [], sourcesFromText(augmentedReply)));
-        } else {
-          augmentedReply = '';
-        }
-      } catch (e) {
-        augmentedReply = '';
-      }
+    const searchChips = pass1.chips.concat(pass2.chips);
+    const browserFindings = clip([pass1.findings, pass2.findings].filter(Boolean).join('\n'), BROWSER_FINDINGS_MAX);
+    const browserStatus = pass1.browserStatus === 'ok' || pass2.browserStatus === 'ok'
+      ? 'ok'
+      : (pass1.browserStatus || pass2.browserStatus || 'unavailable');
+
+    const factBlock = Array.isArray(a.shapedFactList) && a.shapedFactList.length
+      ? ('shapedFactList (verified ground truth):\n- ' + a.shapedFactList.join('\n- '))
+      : 'shapedFactList: none loaded.';
+    const augPrompt = [
+      built.manufacturedPrompt,
+      '',
+      factBlock,
+      '',
+      'Search chips executed:',
+      searchChips.map(function (c) { return '- Pass ' + c.pass + ': ' + c.query + ' ' + c.url; }).join('\n') || '(none)',
+      '',
+      'Browser research status: ' + browserStatus,
+      'Browser findings:',
+      browserFindings || '(none)',
+      '',
+      'Write an augmented answer that verifies claims, fills gaps, and lists source URLs in bullets.',
+      'If a claim is not in shapedFactList or backed by a live verified source, mark it unverified.',
+      'List any unverified claims on their own bullets starting with UNVERIFIED:.',
+      'Obey D-051: plain prose or bullets only. Never use Markdown pipe tables, HTML tables, CSS grids, or ASCII box art.'
+    ].join('\n');
+
+    const synth = await synthesiseAugmentedReply({
+      prompt: augPrompt,
+      maxTokens: a.maxTokens || cfg.defaultMaxTokens || 4096,
+      timeoutMs: a.timeoutMs || cfg.llmTimeoutMs || 30000,
+      correlationId: correlationId,
+      systemInstruction: a.systemInstruction || ''
+    });
+
+    let augmentedReply = clip(String(synth.text || ''), AUGMENTED_REPLY_MAX);
+    let sources = dedupeSources([].concat(synth.sources || [], sourcesFromText(augmentedReply), sourcesFromText(browserFindings)));
+    const unverifiedClaims = [];
+    const unverifiedSeen = {};
+    String(augmentedReply || '').split(/\n+/).forEach(function (line) {
+      const m = String(line || '').match(/UNVERIFIED:\s*(.+)$/i);
+      if (m) uniquePush(unverifiedClaims, unverifiedSeen, m[1]);
+    });
+    (Array.isArray(a.claimsToVerify) ? a.claimsToVerify : []).forEach(function (claim) {
+      const c = String(claim || '').trim();
+      if (!c) return;
+      const hay = (augmentedReply + '\n' + (a.shapedFactList || []).join('\n')).toLowerCase();
+      if (hay.indexOf(c.toLowerCase()) === -1) uniquePush(unverifiedClaims, unverifiedSeen, c);
+    });
+
+    if (!augmentedReply && browserFindings) {
+      augmentedReply = clip(browserFindings, AUGMENTED_REPLY_MAX);
     }
 
-    if (!sources.length && browser.browserFindings) {
-      sources = dedupeSources(sourcesFromText(browser.browserFindings));
-    }
-
+    const primaryQuery = (searchChips[0] && searchChips[0].query) || built.googleQuery;
     const researchAugmentation = {
       ran: true,
       mode: String(mode || ''),
-      googleQuery: built.googleQuery,
-      googleUrl: built.googleUrl,
+      googleQuery: primaryQuery,
+      googleUrl: googleSearchUrl(primaryQuery),
       manufacturedPrompt: built.manufacturedPrompt,
-      browserStatus: browser.browserStatus,
-      browserFindings: browser.browserFindings,
+      browserStatus: browserStatus,
+      browserFindings: browserFindings,
       augmentedReply: augmentedReply,
       sources: sources,
+      searchChips: searchChips,
+      plannerProvider: planned.plannerProvider,
+      unverifiedClaims: unverifiedClaims,
       durationMs: nowFn() - t0,
       sourceLegs: sourceLegs
     };
@@ -421,7 +714,8 @@ function createWebResearchAugmenter(deps) {
   return {
     shouldRunBrowserAugmentation: shouldRunBrowserAugmentation,
     buildResearchPromptFromReturns: buildResearchPromptFromReturns,
-    runBrowserResearchAugmentation: runBrowserResearchAugmentation
+    runBrowserResearchAugmentation: runBrowserResearchAugmentation,
+    planPass1Queries: planPass1Queries
   };
 }
 
@@ -442,5 +736,10 @@ module.exports = {
   extractGrokCitations: extractGrokCitations,
   dedupeSources: dedupeSources,
   compactResearchProvenance: compactResearchProvenance,
-  createWebResearchAugmenter: createWebResearchAugmenter
+  createWebResearchAugmenter: createWebResearchAugmenter,
+  deterministicPass1Queries: deterministicPass1Queries,
+  extractLeadsFromFindings: extractLeadsFromFindings,
+  googleSearchUrl: googleSearchUrl,
+  spellingVariants: spellingVariants,
+  SITE_CHECKS: SITE_CHECKS
 };
