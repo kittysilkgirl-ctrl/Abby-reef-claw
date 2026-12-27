@@ -85,6 +85,8 @@ function buildConsoleHtml(opts) {
     '.issueCard{width:100%;text-align:left;display:flex;flex-direction:column;gap:8px;background:#182131;margin-top:8px}\n' +
     '#jiraIssueList{display:flex;flex-direction:column;gap:8px}\n' +
     '.issueMeta{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n' +
+    '#passkeyList{display:flex;flex-direction:column;gap:8px}\n' +
+    '.passkeyRow{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n' +
     'pre{white-space:pre-wrap;word-break:break-word;margin:0;font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;color:#D5DEE8}\n' +
     'img.preview{max-width:100%;border-radius:12px;border:1px solid var(--line)}\n' +
     'a{color:var(--cyan)}\n' +
@@ -94,7 +96,8 @@ function buildConsoleHtml(opts) {
     '<body>\n' +
     '<div class="wrap">\n' +
     '<header class="card" id="hdr">\n' +
-    '<div class="row"><h1 class="grow">Abby Reef Console</h1><button type="button" id="btnLogout" class="tap">Sign out</button></div>\n' +
+    '<h1>Abby Reef Console</h1>\n' +
+    '<div class="row hidden" id="hdrActions"><button type="button" id="btnPasskey" class="tap">Passkey</button><button type="button" id="btnLogout" class="tap">Sign out</button></div>\n' +
     '<p class="caption" id="connCaption">Connection: checking</p>\n' +
     '<p class="caption" id="circuitCaption">Qwen circuit: unknown</p>\n' +
     '<p class="caption" id="poolCaption">In flight: unknown</p>\n' +
@@ -102,12 +105,21 @@ function buildConsoleHtml(opts) {
     '</header>\n' +
     '<section class="card hidden" id="unlockSheet">\n' +
     '<h2>Unlock this phone</h2>\n' +
-    '<p class="muted">Paste the edge token once. It is exchanged for a 30-day HttpOnly cookie and is never stored in the page.</p>\n' +
+    '<p class="muted">Use this phone\'s fingerprint or passkey when one is registered. The edge token remains the bootstrap and recovery path, exchanged for a sliding 30-day HttpOnly cookie and never stored in the page.</p>\n' +
+    '<button type="button" class="primary hidden" id="btnPasskeyLogin">Sign in with Fingerprint / Passkey</button>\n' +
     '<label>Edge token<input id="tokenField" type="password" autocomplete="off" spellcheck="false"></label>\n' +
     '<button type="button" class="primary" id="btnUnlock">Unlock console</button>\n' +
     '<p class="status" id="unlockStatus"></p>\n' +
     '</section>\n' +
     '<main class="hidden" id="consoleMain">\n' +
+    '<section class="card hidden" id="passkeyPanel">\n' +
+    '<h2>Passkey</h2>\n' +
+    '<p class="muted" id="passkeyCountCaption">Registered passkeys: 0</p>\n' +
+    '<button type="button" class="primary" id="btnPasskeyRegister">Register this device\'s fingerprint / passkey</button>\n' +
+    '<div id="passkeyList"></div>\n' +
+    '<p class="status" id="passkeyStatus"></p>\n' +
+    '<button type="button" id="btnPasskeyClose">Close</button>\n' +
+    '</section>\n' +
     '<section class="card">\n' +
     '<h2>Surface</h2>\n' +
     '<div class="row" id="surfacePills"></div>\n' +
@@ -263,7 +275,8 @@ function buildConsoleHtml(opts) {
     '    jiraGemPreview: null,\n' +
     '    jiraConfigured: false,\n' +
     '    previewOpen: false,\n' +
-    '    qwenCircuitOpen: false\n' +
+    '    qwenCircuitOpen: false,\n' +
+    '    passkeyStatus: null\n' +
     '  };\n' +
     '  var MODES = ["CHAT", "DEV", "DOCS", "RESEARCH", "IMAGE / VIDEO"];\n' +
     '  var ROUTES = [\n' +
@@ -308,10 +321,224 @@ function buildConsoleHtml(opts) {
     '    $("unlockSheet").classList.remove("hidden");\n' +
     '    $("consoleMain").classList.add("hidden");\n' +
     '    $("unlockStatus").textContent = msg || "";\n' +
+    '    if ($("hdrActions")) $("hdrActions").classList.add("hidden");\n' +
+    '    if ($("passkeyPanel")) $("passkeyPanel").classList.add("hidden");\n' +
+    '    refreshPasskeyLoginButton();\n' +
     '  }\n' +
     '  function showConsole() {\n' +
     '    $("unlockSheet").classList.add("hidden");\n' +
     '    $("consoleMain").classList.remove("hidden");\n' +
+    '    if ($("hdrActions")) $("hdrActions").classList.remove("hidden");\n' +
+    '  }\n' +
+    '  function b64urlToBuf(value) {\n' +
+    '    var s = String(value || "").replace(/-/g, "+").replace(/_/g, "/");\n' +
+    '    var pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));\n' +
+    '    var raw = atob(s + pad);\n' +
+    '    var out = new Uint8Array(raw.length);\n' +
+    '    for (var i = 0; i < raw.length; i += 1) out[i] = raw.charCodeAt(i);\n' +
+    '    return out.buffer;\n' +
+    '  }\n' +
+    '  function bufToB64url(buf) {\n' +
+    '    var bytes = new Uint8Array(buf || []);\n' +
+    '    var str = "";\n' +
+    '    for (var i = 0; i < bytes.length; i += 1) str += String.fromCharCode(bytes[i]);\n' +
+    '    return btoa(str).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/g, "");\n' +
+    '  }\n' +
+    '  function passkeysSupported() {\n' +
+    '    return Boolean(window.PublicKeyCredential && navigator.credentials && navigator.credentials.create && navigator.credentials.get);\n' +
+    '  }\n' +
+    '  async function fetchPasskeyStatus() {\n' +
+    '    var res = await fetch(api("/v1/auth/passkey/status"), { credentials: "same-origin" });\n' +
+    '    if (!res.ok) return { enabled: false, hasPasskeys: false, count: 0, passkeys: [] };\n' +
+    '    return res.json();\n' +
+    '  }\n' +
+    '  async function refreshPasskeyLoginButton() {\n' +
+    '    var btn = $("btnPasskeyLogin");\n' +
+    '    if (!btn) return;\n' +
+    '    try {\n' +
+    '      var status = await fetchPasskeyStatus();\n' +
+    '      state.passkeyStatus = status;\n' +
+    '      var show = Boolean(status && status.hasPasskeys && passkeysSupported());\n' +
+    '      btn.classList.toggle("hidden", !show);\n' +
+    '    } catch (e) {\n' +
+    '      btn.classList.add("hidden");\n' +
+    '    }\n' +
+    '  }\n' +
+    '  function publicKeyFromOptions(options, creating) {\n' +
+    '    var copy = JSON.parse(JSON.stringify(options || {}));\n' +
+    '    copy.challenge = b64urlToBuf(copy.challenge);\n' +
+    '    if (creating && copy.user && copy.user.id) copy.user.id = b64urlToBuf(copy.user.id);\n' +
+    '    ["excludeCredentials", "allowCredentials"].forEach(function (key) {\n' +
+    '      if (!Array.isArray(copy[key])) return;\n' +
+    '      copy[key] = copy[key].map(function (cred) {\n' +
+    '        return Object.assign({}, cred, { id: b64urlToBuf(cred.id) });\n' +
+    '      });\n' +
+    '    });\n' +
+    '    return copy;\n' +
+    '  }\n' +
+    '  function attestationPayload(cred, label) {\n' +
+    '    var transports = [];\n' +
+    '    try {\n' +
+    '      if (cred.response && typeof cred.response.getTransports === "function") transports = cred.response.getTransports() || [];\n' +
+    '    } catch (e) {}\n' +
+    '    return {\n' +
+    '      id: cred.id,\n' +
+    '      rawId: bufToB64url(cred.rawId),\n' +
+    '      type: cred.type,\n' +
+    '      label: label || "Pixel fingerprint",\n' +
+    '      response: {\n' +
+    '        clientDataJSON: bufToB64url(cred.response.clientDataJSON),\n' +
+    '        attestationObject: bufToB64url(cred.response.attestationObject),\n' +
+    '        transports: transports\n' +
+    '      }\n' +
+    '    };\n' +
+    '  }\n' +
+    '  function assertionPayload(cred) {\n' +
+    '    return {\n' +
+    '      id: cred.id,\n' +
+    '      rawId: bufToB64url(cred.rawId),\n' +
+    '      type: cred.type,\n' +
+    '      response: {\n' +
+    '        clientDataJSON: bufToB64url(cred.response.clientDataJSON),\n' +
+    '        authenticatorData: bufToB64url(cred.response.authenticatorData),\n' +
+    '        signature: bufToB64url(cred.response.signature),\n' +
+    '        userHandle: cred.response.userHandle ? bufToB64url(cred.response.userHandle) : null\n' +
+    '      }\n' +
+    '    };\n' +
+    '  }\n' +
+    '  function renderPasskeyPanel(status) {\n' +
+    '    var list = $("passkeyList");\n' +
+    '    var caption = $("passkeyCountCaption");\n' +
+    '    if (!list || !caption) return;\n' +
+    '    var passkeys = (status && status.passkeys) || [];\n' +
+    '    caption.textContent = "Registered passkeys: " + String((status && status.count) || passkeys.length || 0);\n' +
+    '    list.innerHTML = "";\n' +
+    '    passkeys.forEach(function (pk) {\n' +
+    '      var row = document.createElement("div");\n' +
+    '      row.className = "passkeyRow";\n' +
+    '      var label = document.createElement("p");\n' +
+    '      label.className = "grow";\n' +
+    '      label.textContent = (pk.label || "Passkey") + (pk.lastUsedAt ? (" · last used " + String(pk.lastUsedAt).replace("T", " ").replace(".000Z", " UTC")) : "");\n' +
+    '      var remove = document.createElement("button");\n' +
+    '      remove.type = "button";\n' +
+    '      remove.className = "danger";\n' +
+    '      remove.textContent = "Remove";\n' +
+    '      remove.addEventListener("click", function () { removePasskey(pk.id); });\n' +
+    '      row.appendChild(label);\n' +
+    '      row.appendChild(remove);\n' +
+    '      list.appendChild(row);\n' +
+    '    });\n' +
+    '  }\n' +
+    '  async function openPasskeyPanel() {\n' +
+    '    $("passkeyPanel").classList.remove("hidden");\n' +
+    '    $("passkeyStatus").textContent = "";\n' +
+    '    try {\n' +
+    '      var status = await fetchPasskeyStatus();\n' +
+    '      state.passkeyStatus = status;\n' +
+    '      renderPasskeyPanel(status);\n' +
+    '    } catch (e) {\n' +
+    '      $("passkeyStatus").textContent = "Could not load passkeys.";\n' +
+    '    }\n' +
+    '  }\n' +
+    '  async function registerPasskey() {\n' +
+    '    if (!passkeysSupported()) {\n' +
+    '      $("passkeyStatus").textContent = "This browser cannot use fingerprint or passkey sign-in.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("passkeyStatus").textContent = "Waiting for fingerprint / passkey.";\n' +
+    '    try {\n' +
+    '      var optRes = await fetch(api("/v1/auth/passkey/register/options"), {\n' +
+    '        method: "POST",\n' +
+    '        credentials: "same-origin",\n' +
+    '        headers: { "Content-Type": "application/json", "X-Abby-Csrf": "1" },\n' +
+    '        body: "{}"\n' +
+    '      });\n' +
+    '      var options = await optRes.json();\n' +
+    '      if (!optRes.ok) {\n' +
+    '        $("passkeyStatus").textContent = (options && options.error) || "Could not start passkey registration.";\n' +
+    '        return;\n' +
+    '      }\n' +
+    '      var cred = await navigator.credentials.create({ publicKey: publicKeyFromOptions(options, true) });\n' +
+    '      if (!cred) {\n' +
+    '        $("passkeyStatus").textContent = "Passkey registration was cancelled.";\n' +
+    '        return;\n' +
+    '      }\n' +
+    '      var verRes = await fetch(api("/v1/auth/passkey/register/verify"), {\n' +
+    '        method: "POST",\n' +
+    '        credentials: "same-origin",\n' +
+    '        headers: { "Content-Type": "application/json", "X-Abby-Csrf": "1" },\n' +
+    '        body: JSON.stringify(attestationPayload(cred, "Pixel fingerprint"))\n' +
+    '      });\n' +
+    '      var saved = await verRes.json();\n' +
+    '      if (!verRes.ok) {\n' +
+    '        $("passkeyStatus").textContent = (saved && saved.error) || "Passkey registration failed.";\n' +
+    '        return;\n' +
+    '      }\n' +
+    '      $("passkeyStatus").textContent = "Passkey saved. This phone can sign in with fingerprint next time.";\n' +
+    '      await openPasskeyPanel();\n' +
+    '      $("passkeyStatus").textContent = "Passkey saved. This phone can sign in with fingerprint next time.";\n' +
+    '    } catch (e) {\n' +
+    '      $("passkeyStatus").textContent = "Passkey registration was cancelled or failed.";\n' +
+    '    }\n' +
+    '  }\n' +
+    '  async function removePasskey(id) {\n' +
+    '    $("passkeyStatus").textContent = "Removing passkey.";\n' +
+    '    try {\n' +
+    '      var res = await fetch(api("/v1/auth/passkey/" + encodeURIComponent(id)), {\n' +
+    '        method: "DELETE",\n' +
+    '        credentials: "same-origin",\n' +
+    '        headers: { "X-Abby-Csrf": "1" }\n' +
+    '      });\n' +
+    '      var json = await res.json();\n' +
+    '      if (!res.ok) {\n' +
+    '        $("passkeyStatus").textContent = (json && json.error) || "Could not remove that passkey.";\n' +
+    '        return;\n' +
+    '      }\n' +
+    '      $("passkeyStatus").textContent = "Passkey removed.";\n' +
+    '      await openPasskeyPanel();\n' +
+    '      $("passkeyStatus").textContent = "Passkey removed.";\n' +
+    '    } catch (e) {\n' +
+    '      $("passkeyStatus").textContent = "Could not remove that passkey.";\n' +
+    '    }\n' +
+    '  }\n' +
+    '  async function loginWithPasskey() {\n' +
+    '    if (!passkeysSupported()) {\n' +
+    '      $("unlockStatus").textContent = "This browser cannot use fingerprint or passkey sign-in.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("unlockStatus").textContent = "Waiting for fingerprint / passkey.";\n' +
+    '    try {\n' +
+    '      var optRes = await fetch(api("/v1/auth/passkey/login/options"), {\n' +
+    '        method: "POST",\n' +
+    '        credentials: "same-origin",\n' +
+    '        headers: { "Content-Type": "application/json" },\n' +
+    '        body: "{}"\n' +
+    '      });\n' +
+    '      var options = await optRes.json();\n' +
+    '      if (!optRes.ok) {\n' +
+    '        $("unlockStatus").textContent = (options && options.error) || "Passkey sign-in is not available.";\n' +
+    '        return;\n' +
+    '      }\n' +
+    '      var cred = await navigator.credentials.get({ publicKey: publicKeyFromOptions(options, false) });\n' +
+    '      if (!cred) {\n' +
+    '        $("unlockStatus").textContent = "Passkey sign-in was cancelled.";\n' +
+    '        return;\n' +
+    '      }\n' +
+    '      var verRes = await fetch(api("/v1/auth/passkey/login/verify"), {\n' +
+    '        method: "POST",\n' +
+    '        credentials: "same-origin",\n' +
+    '        headers: { "Content-Type": "application/json" },\n' +
+    '        body: JSON.stringify(assertionPayload(cred))\n' +
+    '      });\n' +
+    '      var json = await verRes.json();\n' +
+    '      if (!verRes.ok) {\n' +
+    '        $("unlockStatus").textContent = (json && json.error) || "Passkey sign-in failed.";\n' +
+    '        return;\n' +
+    '      }\n' +
+    '      await bootUnlocked();\n' +
+    '    } catch (e) {\n' +
+    '      $("unlockStatus").textContent = "Passkey sign-in was cancelled or failed.";\n' +
+    '    }\n' +
     '  }\n' +
     '  function mintHeaders(extra) {\n' +
     '    var ids = state.stickyIds || { correlationId: uuid(), clientRequestId: uuid() };\n' +
@@ -981,6 +1208,10 @@ function buildConsoleHtml(opts) {
     '    } catch (e) {}\n' +
     '    showUnlock("");\n' +
     '  }\n' +
+    '  $("btnPasskeyLogin").addEventListener("click", function () { loginWithPasskey(); });\n' +
+    '  $("btnPasskey").addEventListener("click", function () { openPasskeyPanel(); });\n' +
+    '  $("btnPasskeyRegister").addEventListener("click", function () { registerPasskey(); });\n' +
+    '  $("btnPasskeyClose").addEventListener("click", function () { $("passkeyPanel").classList.add("hidden"); });\n' +
     '  $("btnUnlock").addEventListener("click", async function () {\n' +
     '    var token = $("tokenField").value;\n' +
     '    $("tokenField").value = "";\n' +

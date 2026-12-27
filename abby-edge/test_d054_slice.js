@@ -179,7 +179,7 @@ async function runTests() {
     const hInit = await (await fetch(baseUrl + '/health', {
       headers: { Authorization: 'Bearer ' + TOKEN }
     })).json();
-    assert.ok(['d054', 'd059', 'd060', 'd061', 'd064'].includes(hInit.version));
+    assert.ok(['d054', 'd059', 'd060', 'd061', 'd064', 'd065'].includes(hInit.version));
     assert.strictEqual(hInit.qwenCircuit.probeUrl, 'http://127.0.0.1:' + upPort + '/health');
 
     // Scenario 2: Index bootstrap & parameterized /rpc binding intact

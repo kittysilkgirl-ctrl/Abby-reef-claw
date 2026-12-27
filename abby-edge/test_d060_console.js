@@ -240,7 +240,7 @@ async function runTests() {
     const setCookie = parseSetCookie(mint.headers.get('set-cookie'));
     assert.ok(setCookie.indexOf('abby_session=') === 0);
     assert.ok(setCookie.indexOf('HttpOnly') !== -1);
-    assert.ok(setCookie.indexOf('SameSite=Strict') !== -1);
+    assert.ok(setCookie.indexOf('SameSite=Lax') !== -1);
     assert.ok(setCookie.indexOf('Path=/') !== -1);
     assert.ok(setCookie.indexOf('Max-Age=2592000') !== -1);
     assert.ok(setCookie.indexOf('Secure') === -1, 'Loopback HTTP tests may omit Secure');
@@ -257,7 +257,7 @@ async function runTests() {
     const healthCookie = await fetch(baseUrl + '/health', { headers: { Cookie: sessionCookie } });
     assert.strictEqual(healthCookie.status, 200);
     const healthJson = await healthCookie.json();
-    assert.ok(['d060', 'd061', 'd064'].includes(healthJson.version));
+    assert.ok(['d060', 'd061', 'd064', 'd065'].includes(healthJson.version));
 
     const healthBearer = await fetch(baseUrl + '/health', {
       headers: { Authorization: 'Bearer ' + TOKEN }
