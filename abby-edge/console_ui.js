@@ -74,6 +74,7 @@ function buildConsoleHtml(opts) {
     '.pill[aria-pressed="true"],.leg[aria-pressed="true"]{border-color:var(--cyan);color:var(--cyan)}\n' +
     '.primary{background:#1C3340;border-color:#2E5A66;color:var(--cyan)}\n' +
     '.danger{border-color:#6A3A3A;color:var(--bad)}\n' +
+    '.warnBanner{border:1px solid #8A6A2A;background:#2A2416;color:var(--warn);border-radius:14px;padding:10px 12px;display:flex;flex-direction:column;gap:8px}\n' +
     'label{display:flex;flex-direction:column;gap:6px;font-size:14px;color:var(--muted)}\n' +
     'input,select,textarea{width:100%;min-height:var(--tap);background:#0F1520;border:1px solid var(--line);border-radius:12px;padding:10px 12px}\n' +
     'textarea{min-height:120px;resize:vertical}\n' +
@@ -157,15 +158,21 @@ function buildConsoleHtml(opts) {
     '<h2>Fan-out legs</h2>\n' +
     '<div class="row" id="legPills"></div>\n' +
     '<div class="row" id="presetPills"></div>\n' +
-    '<button type="button" id="btnDrawer">Routing options</button>\n' +
-    '<div class="hidden" id="optionsDrawer">\n' +
-    '<label>Cloud max tokens (64 to 8192, blank leaves the server default)<input id="maxTokens" type="number" min="64" max="8192" inputmode="numeric"></label>\n' +
-    '<label class="row"><input id="qwenUnconstrained" type="checkbox" checked style="width:auto;min-width:24px;min-height:24px"> Leave local Colab Qwen unconstrained</label>\n' +
-    '<label>Reef subjects (comma separated)<input id="subjects" type="text" autocomplete="off"></label>\n' +
     '<div id="browserFields" class="hidden">\n' +
-    '<label>Browser start URL<input id="startUrl" type="url" value="https://example.com"></label>\n' +
+    '<label>Browser Target URL (https://...)<input id="startUrl" type="url" placeholder="https://"></label>\n' +
     '<label>Browser goal (optional)<input id="browserGoal" type="text"></label>\n' +
     '</div>\n' +
+    '<div class="warnBanner hidden" id="healthyLegGuard">\n' +
+    '<p class="caption" id="healthyLegNotice">No healthy text leg is selected. Enable Gem and Grok before sending this fan-out.</p>\n' +
+    '<button type="button" class="primary" id="btnEnableGemGrokSend">Enable Gem + Grok &amp; Send</button>\n' +
+    '</div>\n' +
+    '<button type="button" id="btnDrawer">Routing options</button>\n' +
+    '<div class="hidden" id="optionsDrawer">\n' +
+    '<p class="caption">Cloud maxTokens</p>\n' +
+    '<div class="row" id="tokenPills"></div>\n' +
+    '<label>Cloud max tokens (64 to 8192)<input id="maxTokens" type="number" min="64" max="8192" inputmode="numeric" value="8192"></label>\n' +
+    '<label class="row"><input id="qwenUnconstrained" type="checkbox" checked style="width:auto;min-width:24px;min-height:24px"> Leave local Colab Qwen unconstrained</label>\n' +
+    '<label>Reef subjects (comma separated)<input id="subjects" type="text" autocomplete="off"></label>\n' +
     '<label class="row"><input id="perLegToggle" type="checkbox" style="width:auto;min-width:24px;min-height:24px"> Override prompts per leg</label>\n' +
     '<div id="perLegFields" class="hidden"></div>\n' +
     '<label class="row"><input id="saveDriveToggle" type="checkbox" style="width:auto;min-width:24px;min-height:24px"> Save to jailed Drive (Abby Reef — Assets)</label>\n' +
@@ -214,7 +221,7 @@ function buildConsoleHtml(opts) {
     '</div>\n' +
     '<p class="caption" id="shaperCaption">Shaper idle.</p>\n' +
     '<div class="card hidden" id="shapePreview">\n' +
-    '<h3>Shaped request preview</h3>\n' +
+    '<div class="row"><h3 class="grow">Shaped request preview</h3><button type="button" class="pill tap" id="btnClosePreview">Close Preview</button></div>\n' +
     '<pre id="shapeText"></pre>\n' +
     '<div class="row">\n' +
     '<button type="button" class="primary" id="btnSendWrapped">Send Wrapped</button>\n' +
@@ -222,7 +229,7 @@ function buildConsoleHtml(opts) {
     '<button type="button" id="btnSendRaw">Send Raw</button>\n' +
     '</div>\n' +
     '</div>\n' +
-    '<div class="row">\n' +
+    '<div class="row" id="sendRow">\n' +
     '<button type="button" class="primary grow" id="btnSend">Send</button>\n' +
     '<button type="button" id="btnSendRawAlways">Send Raw</button>\n' +
     '</div>\n' +
@@ -242,6 +249,8 @@ function buildConsoleHtml(opts) {
     '    mode: "CHAT",\n' +
     '    route: "query",\n' +
     '    legs: ["qwen", "gemini", "grok"],\n' +
+    '    maxTokens: 8192,\n' +
+    '    timeoutMs: 60000,\n' +
     '    shaped: "",\n' +
     '    shapeTimer: null,\n' +
     '    sse: null,\n' +
@@ -252,7 +261,9 @@ function buildConsoleHtml(opts) {
     '    jiraIssueKey: "",\n' +
     '    jiraIssue: null,\n' +
     '    jiraGemPreview: null,\n' +
-    '    jiraConfigured: false\n' +
+    '    jiraConfigured: false,\n' +
+    '    previewOpen: false,\n' +
+    '    qwenCircuitOpen: false\n' +
     '  };\n' +
     '  var MODES = ["CHAT", "DEV", "DOCS", "RESEARCH", "IMAGE / VIDEO"];\n' +
     '  var ROUTES = [\n' +
@@ -264,7 +275,8 @@ function buildConsoleHtml(opts) {
     '  ];\n' +
     '  var LEGS = ["qwen", "gemini", "grok", "browser"];\n' +
     '  var PRESETS = [\n' +
-    '    { label: "All 4 Legs", legs: ["qwen", "gemini", "grok", "browser"] },\n' +
+    '    { label: "Text 3 (Qwen + Gem + Grok)", legs: ["qwen", "gemini", "grok"] },\n' +
+    '    { label: "All 4 (+ Browser)", legs: ["qwen", "gemini", "grok", "browser"] },\n' +
     '    { label: "Qwen Only", legs: ["qwen"] },\n' +
     '    { label: "Gem Only", legs: ["gemini"] },\n' +
     '    { label: "Grok Only", legs: ["grok"] },\n' +
@@ -352,8 +364,7 @@ function buildConsoleHtml(opts) {
     '  function renderHealth(h) {\n' +
     '    state.lastHealthAt = Date.now();\n' +
     '    $("connCaption").textContent = "Connection: Connected";\n' +
-    '    var open = h && h.qwenCircuit && h.qwenCircuit.open;\n' +
-    '    $("circuitCaption").textContent = "Qwen circuit: " + (open ? "open" : "closed");\n' +
+    '    renderQwenCircuit(h && h.qwenCircuit);\n' +
     '    var pools = (h && h.pools) || {};\n' +
     '    $("poolCaption").textContent = "In flight: " + String(pools.inFlight == null ? "?" : pools.inFlight);\n' +
     '    var jira = (h && h.jira) || {};\n' +
@@ -363,6 +374,47 @@ function buildConsoleHtml(opts) {
     '        ? ("Jira status: configured for " + ((jira.allowedProjects || ["GW"]).join(", ")))\n' +
     '        : "Jira status: not configured on claw-vm";\n' +
     '    }\n' +
+    '  }\n' +
+    '  function renderQwenCircuit(circuit) {\n' +
+    '    var snap = circuit || {};\n' +
+    '    var stateName = snap.state || (snap.open ? "open" : "closed");\n' +
+    '    var extra = snap.lastError ? (" · " + snap.lastError) : "";\n' +
+    '    state.qwenCircuitOpen = Boolean(snap.open);\n' +
+    '    $("circuitCaption").textContent = "Qwen circuit: " + stateName + extra;\n' +
+    '  }\n' +
+    '  function normalizeMobileTypos(text) {\n' +
+    '    var out = String(text || "");\n' +
+    '    var pairs = [\n' +
+    '      [/\\bmibile\\b/gi, "mobile"], [/\\brealidtic\\b/gi, "realistic"], [/\\bindulin\\b/gi, "insulin"],\n' +
+    '      [/\\bladt\\b/gi, "last"], [/\\baccidently\\b/gi, "accidentally"], [/\\bwgen\\b/gi, "when"],\n' +
+    '      [/\\bimdpect\\b/gi, "inspect"], [/\\bwebt\\b/gi, "went"], [/\\bthd\\b/gi, "the"]\n' +
+    '    ];\n' +
+    '    pairs.forEach(function (pair) { out = out.replace(pair[0], pair[1]); });\n' +
+    '    return out;\n' +
+    '  }\n' +
+    '  function conciseShapedPrompt(raw, shaped) {\n' +
+    '    var clean = normalizeMobileTypos(raw);\n' +
+    '    var text = normalizeMobileTypos(shaped || "");\n' +
+    '    if (!text) {\n' +
+    '      return "TL;DR:\\n" + clean + "\\n\\nFACTS:\\n- The request was cleaned of mobile typos.\\n\\nDIRECTIVES:\\n- Carry out the normalised request.";\n' +
+    '    }\n' +
+    '    var rawNeedle = String(raw || "").trim();\n' +
+    '    if (rawNeedle && text.split(rawNeedle).length > 2) {\n' +
+    '      text = text.split(rawNeedle).join(clean);\n' +
+    '    }\n' +
+    '    return text;\n' +
+    '  }\n' +
+    '  function setPreviewOpen(open) {\n' +
+    '    state.previewOpen = Boolean(open);\n' +
+    '    $("shapePreview").classList.toggle("hidden", !state.previewOpen);\n' +
+    '    $("sendRow").classList.toggle("hidden", state.previewOpen);\n' +
+    '  }\n' +
+    '  function healthyTextLegBlocked() {\n' +
+    '    if (state.route !== "fanout") return false;\n' +
+    '    if (state.mode !== "CHAT" && state.mode !== "DEV" && state.mode !== "DOCS") return false;\n' +
+    '    var hasCloud = state.legs.indexOf("gemini") !== -1 || state.legs.indexOf("grok") !== -1;\n' +
+    '    if (hasCloud) return false;\n' +
+    '    return state.legs.indexOf("qwen") === -1 || state.qwenCircuitOpen === true;\n' +
     '  }\n' +
     '  function markStale() {\n' +
     '    if (!state.lastHealthAt) {\n' +
@@ -381,6 +433,11 @@ function buildConsoleHtml(opts) {
     '    }\n' +
     '    state.sse.addEventListener("connected", function () {\n' +
     '      $("connCaption").textContent = "Connection: Connected";\n' +
+    '    });\n' +
+    '    state.sse.addEventListener("qwen.circuit.updated", function (ev) {\n' +
+    '      var data = {};\n' +
+    '      try { data = JSON.parse(ev.data); } catch (e) {}\n' +
+    '      renderQwenCircuit(data);\n' +
     '    });\n' +
     '    state.sse.addEventListener("reef.turn.committed", function (ev) {\n' +
     '      var data = {};\n' +
@@ -409,9 +466,16 @@ function buildConsoleHtml(opts) {
     '    if (state.mode === "DOCS") state.route = "fanout";\n' +
     '    if (state.mode === "RESEARCH") state.route = "fanout";\n' +
     '    if (state.mode === "IMAGE / VIDEO") state.route = "images";\n' +
+    '    if (state.mode === "CHAT") {\n' +
+    '      state.legs = ["qwen", "gemini", "grok"];\n' +
+    '      if ($("startUrl") && !$("startUrl").value.trim()) {\n' +
+    '        state.legs = state.legs.filter(function (leg) { return leg !== "browser"; });\n' +
+    '      }\n' +
+    '    }\n' +
     '    if (state.mode === "DEV") state.legs = ["qwen"];\n' +
     '    if (state.mode === "DOCS") state.legs = ["gemini"];\n' +
     '    if (state.mode === "RESEARCH") state.legs = ["grok", "browser"];\n' +
+    '    if ($("maxTokens") && !$("maxTokens").value) $("maxTokens").value = "8192";\n' +
     '    $("autoShape").checked = defaultShaperOn();\n' +
     '    $("autoShape").disabled = shouldBypassShaper();\n' +
     '    $("btnShapePreview").disabled = shouldBypassShaper();\n' +
@@ -616,9 +680,26 @@ function buildConsoleHtml(opts) {
     '    var presetHost = $("presetPills");\n' +
     '    presetHost.innerHTML = "";\n' +
     '    PRESETS.forEach(function (p) {\n' +
-    '      presetHost.appendChild(pill(p.label, false, function () { state.legs = p.legs.slice(); renderChrome(); }));\n' +
+    '      var same = p.legs.length === state.legs.length && p.legs.every(function (leg) { return state.legs.indexOf(leg) !== -1; });\n' +
+    '      presetHost.appendChild(pill(p.label, same, function () { state.legs = p.legs.slice(); renderChrome(); }));\n' +
     '    });\n' +
+    '    var tokenHost = $("tokenPills");\n' +
+    '    if (tokenHost) {\n' +
+    '      tokenHost.innerHTML = "";\n' +
+    '      [2048, 4096, 8192].forEach(function (n) {\n' +
+    '        tokenHost.appendChild(pill(String(n), Number($("maxTokens").value || state.maxTokens) === n, function () {\n' +
+    '          $("maxTokens").value = String(n);\n' +
+    '          state.maxTokens = n;\n' +
+    '          state.timeoutMs = n >= 8192 ? 60000 : 30000;\n' +
+    '          renderChrome();\n' +
+    '        }));\n' +
+    '      });\n' +
+    '    }\n' +
     '    $("browserFields").classList.toggle("hidden", state.legs.indexOf("browser") === -1);\n' +
+    '    if ($("healthyLegGuard")) $("healthyLegGuard").classList.toggle("hidden", !healthyTextLegBlocked());\n' +
+    '    if (!healthyTextLegBlocked() && $("sendStatus") && $("sendStatus").textContent === "No healthy text leg is selected.") {\n' +
+    '      $("sendStatus").textContent = "";\n' +
+    '    }\n' +
     '    applySurface();\n' +
     '    var perHost = $("perLegFields");\n' +
     '    perHost.innerHTML = "";\n' +
@@ -671,15 +752,19 @@ function buildConsoleHtml(opts) {
     '  }\n' +
     '  async function requestShape(raw) {\n' +
     '    if (shouldBypassShaper()) return raw;\n' +
+    '    var clean = normalizeMobileTypos(raw);\n' +
     '    $("shaperCaption").textContent = "Shaping request.";\n' +
-    '    var result = await postJson("/v1/shape", { rawInput: raw }, false);\n' +
+    '    var result = await postJson("/v1/shape", { rawInput: clean }, false);\n' +
     '    if (!result.ok) {\n' +
-    '      $("shaperCaption").textContent = "Shaper unavailable. Raw text is unchanged.";\n' +
-    '      return raw;\n' +
+    '      $("shaperCaption").textContent = "Shaper unavailable. Using a cleaned structured prompt.";\n' +
+    '      state.shaped = conciseShapedPrompt(raw, "");\n' +
+    '      $("shapeText").textContent = state.shaped;\n' +
+    '      setPreviewOpen(true);\n' +
+    '      return state.shaped;\n' +
     '    }\n' +
-    '    state.shaped = String((result.json && result.json.shaped) || raw);\n' +
+    '    state.shaped = conciseShapedPrompt(raw, String((result.json && result.json.shaped) || clean));\n' +
     '    $("shapeText").textContent = state.shaped;\n' +
-    '    $("shapePreview").classList.remove("hidden");\n' +
+    '    setPreviewOpen(true);\n' +
     '    $("shaperCaption").textContent = "Shaped preview ready.";\n' +
     '    return state.shaped;\n' +
     '  }\n' +
@@ -707,8 +792,18 @@ function buildConsoleHtml(opts) {
     '    $("sendStatus").textContent = "Sending.";\n' +
     '    var t0 = Date.now();\n' +
     '    try {\n' +
+    '      var rawBypass = kind === "raw";\n' +
+    '      var maxTokens = Number($("maxTokens").value || state.maxTokens || 8192);\n' +
     '      if (state.route === "query") {\n' +
-    '        var q = await postJson("/query", { query: text, subjects: parseSubjects($("subjects").value) }, true);\n' +
+    '        var q = await postJson("/query", {\n' +
+    '          query: text,\n' +
+    '          subjects: parseSubjects($("subjects").value),\n' +
+    '          mode: state.mode,\n' +
+    '          rawBypass: rawBypass,\n' +
+    '          maxTokens: maxTokens,\n' +
+    '          allowGeminiFallback: true\n' +
+    '        }, true);\n' +
+    '        if (q.json && q.json.qwenCircuit) renderQwenCircuit(q.json.qwenCircuit);\n' +
     '        addTurn("Abby reply", (q.json && q.json.reply) || JSON.stringify(q.json), {\n' +
     '          correlationId: q.headers["X-Correlation-Id"],\n' +
     '          clientRequestId: q.headers["X-Client-Request-Id"],\n' +
@@ -719,13 +814,18 @@ function buildConsoleHtml(opts) {
     '          response: q.json\n' +
     '        });\n' +
     '      } else if (state.route === "fanout") {\n' +
+    '        if (healthyTextLegBlocked()) {\n' +
+    '          $("healthyLegGuard").classList.remove("hidden");\n' +
+    '          $("sendStatus").textContent = "No healthy text leg is selected.";\n' +
+    '          return;\n' +
+    '        }\n' +
     '        var branches = {};\n' +
     '        state.legs.forEach(function (leg) {\n' +
     '          var spec = { prompt: text };\n' +
     '          var ov = $("legPrompt_" + leg);\n' +
     '          if ($("perLegToggle").checked && ov && ov.value.trim()) spec.prompt = ov.value.trim();\n' +
     '          if (leg === "browser") {\n' +
-    '            spec.start_url = $("startUrl").value.trim() || "https://example.com";\n' +
+    '            if ($("startUrl").value.trim()) spec.start_url = $("startUrl").value.trim();\n' +
     '            if ($("browserGoal").value.trim()) spec.goal = $("browserGoal").value.trim();\n' +
     '          }\n' +
     '          if (leg === "qwen" && $("qwenUnconstrained").checked) spec.maxTokens = null;\n' +
@@ -735,14 +835,17 @@ function buildConsoleHtml(opts) {
     '          query: text,\n' +
     '          legs: state.legs.slice(),\n' +
     '          branches: branches,\n' +
-    '          subjects: parseSubjects($("subjects").value)\n' +
+    '          subjects: parseSubjects($("subjects").value),\n' +
+    '          mode: state.mode,\n' +
+    '          rawBypass: rawBypass,\n' +
+    '          maxTokens: maxTokens\n' +
     '        };\n' +
-    '        if ($("maxTokens").value) body.maxTokens = Number($("maxTokens").value);\n' +
     '        if ($("saveDriveToggle").checked) body.saveToDrive = saveDriveSpec("drivePath", "driveMime", "driveLeg");\n' +
     '        var f = await postJson("/fanout", body, true);\n' +
     '        var lines = ((f.json && f.json.branches) || []).map(function (b) {\n' +
     '          return b.leg + " · " + b.status + " · " + b.durationMs + " ms\\n" + (b.ok ? b.reply : b.error);\n' +
     '        }).join("\\n\\n");\n' +
+    '        if (f.json && f.json.qwenCircuit) renderQwenCircuit(f.json.qwenCircuit);\n' +
     '        addTurn("Fan-out branches", lines || JSON.stringify(f.json), {\n' +
     '          correlationId: f.headers["X-Correlation-Id"],\n' +
     '          clientRequestId: f.headers["X-Client-Request-Id"],\n' +
@@ -917,6 +1020,13 @@ function buildConsoleHtml(opts) {
     '  });\n' +
     '  $("btnSendRaw").addEventListener("click", function () { sendCurrent("raw"); });\n' +
     '  $("btnSendRawAlways").addEventListener("click", function () { sendCurrent("raw"); });\n' +
+    '  $("btnClosePreview").addEventListener("click", function () { setPreviewOpen(false); });\n' +
+    '  $("btnEnableGemGrokSend").addEventListener("click", function () {\n' +
+    '    if (state.legs.indexOf("gemini") === -1) state.legs = state.legs.concat(["gemini"]);\n' +
+    '    if (state.legs.indexOf("grok") === -1) state.legs = state.legs.concat(["grok"]);\n' +
+    '    renderChrome();\n' +
+    '    sendCurrent("auto");\n' +
+    '  });\n' +
     '  $("btnSend").addEventListener("click", function () {\n' +
     '    if (state.route === "cr") { sendCr(); return; }\n' +
     '    if (state.route === "drive") { sendDrive(); return; }\n' +
