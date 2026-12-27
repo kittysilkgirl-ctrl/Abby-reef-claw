@@ -101,7 +101,10 @@ function buildConsoleHtml(opts) {
     '.factCard{display:flex;flex-direction:column;gap:8px;border:1px solid var(--line);border-radius:14px;padding:10px;background:#101722}\n' +
     '.composerRow{display:flex;flex-wrap:nowrap;gap:8px;align-items:stretch}\n' +
     '.composerRow label{flex:1 1 auto;min-width:0}\n' +
-    '#btnVoice{flex:0 0 auto;align-self:stretch}\n' +
+    '#btnVoice,#btnPbVoice{flex:0 0 auto;align-self:stretch}\n' +
+    '#promptBuilderCard{border-color:#2E5A66}\n' +
+    '#btnSendGrokBot{background:#1C3340;border-color:#2E5A66;color:var(--cyan)}\n' +
+    '.pbOut{display:flex;flex-direction:column;gap:8px;border:1px solid var(--line);border-radius:14px;padding:10px;background:#101722}\n' +
     'video.preview{max-width:100%;border-radius:12px;border:1px solid var(--line);background:#0F1520}\n' +
     '@media (prefers-reduced-motion:reduce){*{animation:none !important;transition:none !important}}\n' +
     '</style>\n' +
@@ -110,7 +113,7 @@ function buildConsoleHtml(opts) {
     '<div class="wrap">\n' +
     '<header class="card" id="hdr">\n' +
     '<h1>Abby Reef Console</h1>\n' +
-    '<div class="row hidden" id="hdrActions"><button type="button" id="btnPasskey" class="tap">Passkey</button><button type="button" id="btnLogout" class="tap">Sign out</button></div>\n' +
+    '<div class="row hidden" id="hdrActions"><button type="button" id="btnPromptBuilder" class="tap">Prompt Builder</button><button type="button" id="btnPasskey" class="tap">Passkey</button><button type="button" id="btnLogout" class="tap">Sign out</button></div>\n' +
     '<p class="caption" id="connCaption">Connection: checking</p>\n' +
     '<p class="caption" id="circuitCaption">Qwen circuit: unknown</p>\n' +
     '<p class="caption" id="poolCaption">In flight: unknown</p>\n' +
@@ -136,6 +139,39 @@ function buildConsoleHtml(opts) {
     '<section class="card">\n' +
     '<h2>Surface</h2>\n' +
     '<div class="row" id="surfacePills"></div>\n' +
+    '<section class="card hidden" id="promptBuilderCard">\n' +
+    '<div class="row"><h2 class="grow">Prompt Builder</h2><button type="button" id="btnPromptBuilderClose">Close</button></div>\n' +
+    '<p class="muted">Build or refine an image or film prompt at any time. Chat and research stay where you left them.</p>\n' +
+    '<div class="row" id="pbModePills"></div>\n' +
+    '<div class="row" id="pbTargetPills"></div>\n' +
+    '<div class="row" id="pbModelPills"></div>\n' +
+    '<div class="composerRow">\n' +
+    '<label class="grow">Idea / brief<textarea id="pbBrief" maxlength="8000" placeholder="Rough notes, photo references, or a scene to expand"></textarea></label>\n' +
+    '<button type="button" class="tap" id="btnPbVoice">Mic / Voice</button>\n' +
+    '</div>\n' +
+    '<label>Style (optional)<input id="pbStyle" type="text" maxlength="240" autocomplete="off"></label>\n' +
+    '<label>Mood (optional)<input id="pbMood" type="text" maxlength="240" autocomplete="off"></label>\n' +
+    '<label>Aspect ratio (optional)<input id="pbAspect" type="text" maxlength="32" placeholder="16:9 or 9:16" autocomplete="off"></label>\n' +
+    '<label id="pbDurationWrap">Duration seconds (optional)<input id="pbDuration" type="number" min="1" max="30" inputmode="numeric"></label>\n' +
+    '<label class="row" id="pbTraumaWrap"><input id="pbTrauma" type="checkbox" style="width:auto;min-width:24px;min-height:24px"> Trauma-informed gentle mode</label>\n' +
+    '<button type="button" class="primary" id="btnPbBuild">Build Prompt</button>\n' +
+    '<label>Refine this prompt<textarea id="pbRefine" maxlength="8000" placeholder="Make the lighting warmer, keep my photo likeness, slow the camera"></textarea></label>\n' +
+    '<button type="button" id="btnPbRefine">Refine</button>\n' +
+    '<div class="pbOut hidden" id="pbOutput">\n' +
+    '<div class="row"><span class="badge" id="pbModelBadge">Model</span><span class="caption" id="pbTitleCaption"></span></div>\n' +
+    '<pre id="pbPromptOut"></pre>\n' +
+    '<p class="caption">Negative prompt</p>\n' +
+    '<pre id="pbNegativeOut"></pre>\n' +
+    '<p class="caption">Technical notes</p>\n' +
+    '<pre id="pbNotesOut"></pre>\n' +
+    '</div>\n' +
+    '<button type="button" class="primary" id="btnSendGrokBot">Send to Grok Bot</button>\n' +
+    '<div class="row">\n' +
+    '<button type="button" id="btnUseGrokImage">Use in Grok Image</button>\n' +
+    '<button type="button" id="btnUseGrokVideo">Use in Grok Video</button>\n' +
+    '</div>\n' +
+    '<p class="status" id="pbStatus"></p>\n' +
+    '</section>\n' +
     '</section>\n' +
     '<section class="card hidden" id="jiraBoardCard">\n' +
     '<h2>JIRA (GW)</h2>\n' +
@@ -349,7 +385,13 @@ function buildConsoleHtml(opts) {
     '    modelPresets: { gemini: [], grok: [], qwen: [], grokImage: [], grokVideo: [] },\n' +
     '    listening: false,\n' +
     '    recognition: null,\n' +
-    '    voiceBase: ""\n' +
+    '    voiceBase: "",\n' +
+    '    voiceTarget: "composer",\n' +
+    '    promptBuilderOpen: false,\n' +
+    '    pbMode: "image",\n' +
+    '    pbTarget: "grok-image",\n' +
+    '    pbProvider: "qwen",\n' +
+    '    pbResult: null\n' +
     '  };\n' +
     '  var MODES = ["CHAT", "DEV", "DOCS", "RESEARCH", "IMAGE / VIDEO"];\n' +
     '  var ROUTES = [\n' +
@@ -751,7 +793,8 @@ function buildConsoleHtml(opts) {
     '  function setListening(on) {\n' +
     '    state.listening = Boolean(on);\n' +
     '    if ($("listenPill")) $("listenPill").classList.toggle("hidden", !state.listening);\n' +
-    '    if ($("btnVoice")) $("btnVoice").textContent = state.listening ? "Stop Voice" : "Mic / Voice";\n' +
+    '    if ($("btnVoice")) $("btnVoice").textContent = state.listening && state.voiceTarget === "composer" ? "Stop Voice" : "Mic / Voice";\n' +
+    '    if ($("btnPbVoice")) $("btnPbVoice").textContent = state.listening && state.voiceTarget === "pbBrief" ? "Stop Voice" : "Mic / Voice";\n' +
     '  }\n' +
     '  function stopVoice() {\n' +
     '    if (state.recognition) {\n' +
@@ -777,8 +820,9 @@ function buildConsoleHtml(opts) {
     '        }\n' +
     '        var base = String(state.voiceBase || "");\n' +
     '        var glue = base && spoken && !/\\s$/.test(base) ? " " : "";\n' +
-    '        $("composer").value = (base + glue + spoken).trim();\n' +
-    '        scheduleShape();\n' +
+    '        var field = state.voiceTarget === "pbBrief" ? $("pbBrief") : $("composer");\n' +
+    '        if (field) field.value = (base + glue + spoken).trim();\n' +
+    '        if (state.voiceTarget !== "pbBrief") scheduleShape();\n' +
     '      };\n' +
     '      state.recognition.onerror = function (ev) {\n' +
     '        setListening(false);\n' +
@@ -794,7 +838,8 @@ function buildConsoleHtml(opts) {
     '        }\n' +
     '      };\n' +
     '    }\n' +
-    '    state.voiceBase = $("composer").value;\n' +
+    '    var voiceField = state.voiceTarget === "pbBrief" ? $("pbBrief") : $("composer");\n' +
+    '    state.voiceBase = voiceField ? voiceField.value : "";\n' +
     '    try {\n' +
     '      state.recognition.start();\n' +
     '      setListening(true);\n' +
@@ -802,13 +847,18 @@ function buildConsoleHtml(opts) {
     '      setListening(false);\n' +
     '    }\n' +
     '  }\n' +
-    '  function toggleVoice() {\n' +
+    '  function toggleVoice(target) {\n' +
     '    if (!speechEngine()) {\n' +
     '      if ($("voiceUnsupported")) $("voiceUnsupported").classList.remove("hidden");\n' +
+    '      if ($("pbStatus") && target === "pbBrief") $("pbStatus").textContent = "This browser cannot run SpeechRecognition, so voice-to-text is unavailable. Type the brief instead.";\n' +
     '      return;\n' +
     '    }\n' +
-    '    if (state.listening) stopVoice();\n' +
-    '    else startVoice();\n' +
+    '    if (state.listening) {\n' +
+    '      stopVoice();\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    state.voiceTarget = target === "pbBrief" ? "pbBrief" : "composer";\n' +
+    '    startVoice();\n' +
     '  }\n' +
     '  async function loadVideoConfig() {\n' +
     '    var res = await getJson("/v1/grok/video/config");\n' +
@@ -1051,17 +1101,22 @@ function buildConsoleHtml(opts) {
     '    return { ok: res.ok, status: res.status, json: json };\n' +
     '  }\n' +
     '  function applySurface() {\n' +
-    '    var jiraOn = state.surface === "jira";\n' +
+    '    var pbOn = state.promptBuilderOpen === true;\n' +
+    '    if ($("promptBuilderCard")) $("promptBuilderCard").classList.toggle("hidden", !pbOn);\n' +
+    '    var jiraOn = state.surface === "jira" && !pbOn;\n' +
     '    $("jiraBoardCard").classList.toggle("hidden", !jiraOn || Boolean(state.jiraIssueKey));\n' +
     '    $("jiraTicketCard").classList.toggle("hidden", !jiraOn || !state.jiraIssueKey);\n' +
-    '    $("modeCard").classList.toggle("hidden", jiraOn);\n' +
-    '    if (jiraOn) {\n' +
+    '    $("modeCard").classList.toggle("hidden", jiraOn || pbOn);\n' +
+    '    if (jiraOn || pbOn) {\n' +
     '      $("fanoutCard").classList.add("hidden");\n' +
     '      $("crCard").classList.add("hidden");\n' +
     '      $("imageCard").classList.add("hidden");\n' +
     '      if ($("videoCard")) $("videoCard").classList.add("hidden");\n' +
     '      $("driveCard").classList.add("hidden");\n' +
     '      $("composerCard").classList.add("hidden");\n' +
+    '      if ($("ledgerCard")) $("ledgerCard").classList.toggle("hidden", pbOn);\n' +
+    '    } else if ($("ledgerCard")) {\n' +
+    '      $("ledgerCard").classList.remove("hidden");\n' +
     '    }\n' +
     '  }\n' +
     '  async function refreshJiraBoard() {\n' +
@@ -1158,16 +1213,21 @@ function buildConsoleHtml(opts) {
     '  function renderChrome() {\n' +
     '    var surfaceHost = $("surfacePills");\n' +
     '    surfaceHost.innerHTML = "";\n' +
-    '    surfaceHost.appendChild(pill("Console", state.surface === "console", function () {\n' +
+    '    surfaceHost.appendChild(pill("Console", state.surface === "console" && !state.promptBuilderOpen, function () {\n' +
     '      state.surface = "console";\n' +
+    '      state.promptBuilderOpen = false;\n' +
     '      state.jiraIssueKey = "";\n' +
     '      renderChrome();\n' +
     '    }));\n' +
-    '    surfaceHost.appendChild(pill("JIRA (GW)", state.surface === "jira", function () {\n' +
+    '    surfaceHost.appendChild(pill("JIRA (GW)", state.surface === "jira" && !state.promptBuilderOpen, function () {\n' +
     '      state.surface = "jira";\n' +
+    '      state.promptBuilderOpen = false;\n' +
     '      state.jiraIssueKey = "";\n' +
     '      renderChrome();\n' +
     '      refreshJiraBoard();\n' +
+    '    }));\n' +
+    '    surfaceHost.appendChild(pill("Prompt Builder", state.promptBuilderOpen === true, function () {\n' +
+    '      openPromptBuilder();\n' +
     '    }));\n' +
     '    var filterHost = $("jiraFilterPills");\n' +
     '    filterHost.innerHTML = "";\n' +
@@ -1759,7 +1819,204 @@ function buildConsoleHtml(opts) {
     '    if ($(id)) $(id).addEventListener("change", persistModels);\n' +
     '    if ($(id) && id.indexOf("Custom") !== -1) $(id).addEventListener("input", persistModels);\n' +
     '  });\n' +
-    '  if ($("btnVoice")) $("btnVoice").addEventListener("click", function () { toggleVoice(); });\n' +
+    '  function pbTargetsForMode(mode) {\n' +
+    '    if (mode === "film") return [{ id: "grok-video", label: "Grok Video" }, { id: "seedance", label: "Seedance" }];\n' +
+    '    return [{ id: "grok-image", label: "Grok Image" }];\n' +
+    '  }\n' +
+    '  function renderPromptBuilderChrome() {\n' +
+    '    var modeHost = $("pbModePills");\n' +
+    '    if (modeHost) {\n' +
+    '      modeHost.innerHTML = "";\n' +
+    '      modeHost.appendChild(pill("Image", state.pbMode === "image", function () {\n' +
+    '        state.pbMode = "image";\n' +
+    '        state.pbTarget = "grok-image";\n' +
+    '        renderPromptBuilderChrome();\n' +
+    '      }));\n' +
+    '      modeHost.appendChild(pill("Film / Video", state.pbMode === "film", function () {\n' +
+    '        state.pbMode = "film";\n' +
+    '        if (state.pbTarget === "grok-image") state.pbTarget = "grok-video";\n' +
+    '        renderPromptBuilderChrome();\n' +
+    '      }));\n' +
+    '    }\n' +
+    '    var targetHost = $("pbTargetPills");\n' +
+    '    if (targetHost) {\n' +
+    '      targetHost.innerHTML = "";\n' +
+    '      pbTargetsForMode(state.pbMode).forEach(function (t) {\n' +
+    '        targetHost.appendChild(pill(t.label, state.pbTarget === t.id, function () {\n' +
+    '          state.pbTarget = t.id;\n' +
+    '          renderPromptBuilderChrome();\n' +
+    '        }));\n' +
+    '      });\n' +
+    '    }\n' +
+    '    var modelHost = $("pbModelPills");\n' +
+    '    if (modelHost) {\n' +
+    '      modelHost.innerHTML = "";\n' +
+    '      modelHost.appendChild(pill("Qwen (default, auto-failover)", state.pbProvider === "qwen", function () {\n' +
+    '        state.pbProvider = "qwen";\n' +
+    '        renderPromptBuilderChrome();\n' +
+    '      }));\n' +
+    '      modelHost.appendChild(pill("Grok", state.pbProvider === "grok", function () {\n' +
+    '        state.pbProvider = "grok";\n' +
+    '        renderPromptBuilderChrome();\n' +
+    '      }));\n' +
+    '      modelHost.appendChild(pill("Gemini", state.pbProvider === "gemini", function () {\n' +
+    '        state.pbProvider = "gemini";\n' +
+    '        renderPromptBuilderChrome();\n' +
+    '      }));\n' +
+    '    }\n' +
+    '    if ($("pbDurationWrap")) $("pbDurationWrap").classList.toggle("hidden", state.pbMode !== "film");\n' +
+    '    if ($("pbTraumaWrap")) $("pbTraumaWrap").classList.toggle("hidden", state.pbMode !== "film");\n' +
+    '  }\n' +
+    '  function openPromptBuilder() {\n' +
+    '    state.promptBuilderOpen = true;\n' +
+    '    renderPromptBuilderChrome();\n' +
+    '    renderChrome();\n' +
+    '    if ($("pbBrief")) $("pbBrief").focus();\n' +
+    '  }\n' +
+    '  function closePromptBuilder() {\n' +
+    '    state.promptBuilderOpen = false;\n' +
+    '    if (state.listening && state.voiceTarget === "pbBrief") stopVoice();\n' +
+    '    renderChrome();\n' +
+    '  }\n' +
+    '  function pbBadgeText(result) {\n' +
+    '    if (!result) return "Model";\n' +
+    '    var provider = String(result.provider || "");\n' +
+    '    var pretty = provider === "qwen" ? "Qwen" : (provider === "grok" ? "Grok" : (provider === "gemini" ? "Gemini" : (provider === "local" ? "Local fallback" : provider)));\n' +
+    '    if (result.usedFailover) return "Failover: " + pretty;\n' +
+    '    return pretty;\n' +
+    '  }\n' +
+    '  function showPromptBuilderResult(result) {\n' +
+    '    state.pbResult = result || null;\n' +
+    '    if (!$("pbOutput")) return;\n' +
+    '    if (!result || !result.prompt) {\n' +
+    '      $("pbOutput").classList.add("hidden");\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("pbOutput").classList.remove("hidden");\n' +
+    '    $("pbModelBadge").textContent = pbBadgeText(result);\n' +
+    '    $("pbTitleCaption").textContent = (result.title || "") + (result.model ? (" · " + result.model) : "");\n' +
+    '    $("pbPromptOut").textContent = result.prompt || "";\n' +
+    '    $("pbNegativeOut").textContent = result.negativePrompt || "(none)";\n' +
+    '    $("pbNotesOut").textContent = result.technicalNotes || "(none)";\n' +
+    '  }\n' +
+    '  function promptBuilderPayload(refine) {\n' +
+    '    var body = {\n' +
+    '      mode: state.pbMode,\n' +
+    '      target: state.pbTarget,\n' +
+    '      provider: state.pbProvider,\n' +
+    '      brief: $("pbBrief").value.trim(),\n' +
+    '      style: $("pbStyle").value.trim(),\n' +
+    '      mood: $("pbMood").value.trim(),\n' +
+    '      aspectRatio: $("pbAspect").value.trim(),\n' +
+    '      traumaInformed: Boolean($("pbTrauma") && $("pbTrauma").checked && state.pbMode === "film")\n' +
+    '    };\n' +
+    '    if (state.pbMode === "film" && $("pbDuration").value) body.durationSec = Number($("pbDuration").value);\n' +
+    '    if (refine && state.pbResult && state.pbResult.prompt) {\n' +
+    '      body.previousPrompt = state.pbResult.prompt;\n' +
+    '      body.refinementInstruction = $("pbRefine").value.trim();\n' +
+    '    }\n' +
+    '    return body;\n' +
+    '  }\n' +
+    '  async function buildPromptBuilder(refine) {\n' +
+    '    var brief = $("pbBrief").value.trim();\n' +
+    '    var refineText = $("pbRefine") ? $("pbRefine").value.trim() : "";\n' +
+    '    if (!refine && !brief) {\n' +
+    '      $("pbStatus").textContent = "Write a rough idea or brief first.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    if (refine && !refineText) {\n' +
+    '      $("pbStatus").textContent = "Write a refinement instruction first.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    if (refine && !(state.pbResult && state.pbResult.prompt)) {\n' +
+    '      $("pbStatus").textContent = "Build a prompt before refining it.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("pbStatus").textContent = refine ? "Refining prompt." : "Building prompt.";\n' +
+    '    var r = await postJson("/v1/prompt-builder", promptBuilderPayload(refine), true);\n' +
+    '    if (!r.ok) {\n' +
+    '      $("pbStatus").textContent = (r.json && r.json.error) || "Prompt builder failed.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    showPromptBuilderResult(r.json);\n' +
+    '    $("pbStatus").textContent = r.json.usedFailover\n' +
+    '      ? ("Built with failover: " + pbBadgeText(r.json) + (r.json.failoverReason ? (" · " + r.json.failoverReason) : ""))\n' +
+    '      : ("Built with " + pbBadgeText(r.json) + ".");\n' +
+    '  }\n' +
+    '  async function copyText(text) {\n' +
+    '    var value = String(text || "");\n' +
+    '    if (navigator.clipboard && navigator.clipboard.writeText) {\n' +
+    '      await navigator.clipboard.writeText(value);\n' +
+    '      return true;\n' +
+    '    }\n' +
+    '    var area = document.createElement("textarea");\n' +
+    '    area.value = value;\n' +
+    '    document.body.appendChild(area);\n' +
+    '    area.select();\n' +
+    '    var ok = false;\n' +
+    '    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }\n' +
+    '    document.body.removeChild(area);\n' +
+    '    return ok;\n' +
+    '  }\n' +
+    '  async function sendPromptToGrokBot() {\n' +
+    '    if (!(state.pbResult && state.pbResult.prompt)) {\n' +
+    '      $("pbStatus").textContent = "Build a prompt before sending it to Grok Bot.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("pbStatus").textContent = "Preparing Grok Bot handoff.";\n' +
+    '    var r = await postJson("/v1/prompt-builder/send-to-grokbot", {\n' +
+    '      title: state.pbResult.title,\n' +
+    '      mode: state.pbResult.mode || state.pbMode,\n' +
+    '      target: state.pbResult.target || state.pbTarget,\n' +
+    '      prompt: state.pbResult.prompt,\n' +
+    '      negativePrompt: state.pbResult.negativePrompt,\n' +
+    '      technicalNotes: state.pbResult.technicalNotes\n' +
+    '    }, true);\n' +
+    '    if (!r.ok && !(r.json && r.json.formattedBrief)) {\n' +
+    '      $("pbStatus").textContent = (r.json && (r.json.reason || r.json.error)) || "Could not prepare the Grok Bot handoff.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    var brief = (r.json && r.json.formattedBrief) || "";\n' +
+    '    if (r.json && r.json.relayed === true) {\n' +
+    '      $("pbStatus").textContent = "Sent to Grok Bot.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    var copied = false;\n' +
+    '    try { copied = await copyText(brief); } catch (e) { copied = false; }\n' +
+    '    $("pbStatus").textContent = copied\n' +
+    '      ? "No Grok Bot webhook is configured. The brief is copied. Paste it into Grok Bot."\n' +
+    '      : "No Grok Bot webhook is configured. Copy the brief below and paste it into Grok Bot.";\n' +
+    '    if (!copied && brief) {\n' +
+    '      $("pbNotesOut").textContent = brief;\n' +
+    '    }\n' +
+    '  }\n' +
+    '  function useBuiltPrompt(route) {\n' +
+    '    if (!(state.pbResult && state.pbResult.prompt)) {\n' +
+    '      $("pbStatus").textContent = "Build a prompt first.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("composer").value = state.pbResult.prompt;\n' +
+    '    state.surface = "console";\n' +
+    '    state.mode = "IMAGE / VIDEO";\n' +
+    '    state.route = route;\n' +
+    '    state.promptBuilderOpen = false;\n' +
+    '    applyModeDefaults();\n' +
+    '    state.route = route;\n' +
+    '    renderChrome();\n' +
+    '    $("sendStatus").textContent = route === "video"\n' +
+    '      ? "Prompt copied into Grok Video. Tap Send or Generate Video when you are ready."\n' +
+    '      : "Prompt copied into Grok Image. Tap Send when you are ready.";\n' +
+    '  }\n' +
+    '  if ($("btnVoice")) $("btnVoice").addEventListener("click", function () { toggleVoice("composer"); });\n' +
+    '  if ($("btnPbVoice")) $("btnPbVoice").addEventListener("click", function () { toggleVoice("pbBrief"); });\n' +
+    '  if ($("btnPromptBuilder")) $("btnPromptBuilder").addEventListener("click", function () { openPromptBuilder(); });\n' +
+    '  if ($("btnPromptBuilderClose")) $("btnPromptBuilderClose").addEventListener("click", function () { closePromptBuilder(); });\n' +
+    '  if ($("btnPbBuild")) $("btnPbBuild").addEventListener("click", function () { buildPromptBuilder(false); });\n' +
+    '  if ($("btnPbRefine")) $("btnPbRefine").addEventListener("click", function () { buildPromptBuilder(true); });\n' +
+    '  if ($("btnSendGrokBot")) $("btnSendGrokBot").addEventListener("click", function () { sendPromptToGrokBot(); });\n' +
+    '  if ($("btnUseGrokImage")) $("btnUseGrokImage").addEventListener("click", function () { useBuiltPrompt("images"); });\n' +
+    '  if ($("btnUseGrokVideo")) $("btnUseGrokVideo").addEventListener("click", function () { useBuiltPrompt("video"); });\n' +
+    '  renderPromptBuilderChrome();\n' +
     '  if ($("btnSaveVideoConfig")) $("btnSaveVideoConfig").addEventListener("click", function () { saveVideoConfig(); });\n' +
     '  if ($("btnGenerateVideo")) $("btnGenerateVideo").addEventListener("click", function () { generateVideo(); });\n' +
     '  if ($("btnPollVideo")) $("btnPollVideo").addEventListener("click", function () { pollVideo(); });\n' +

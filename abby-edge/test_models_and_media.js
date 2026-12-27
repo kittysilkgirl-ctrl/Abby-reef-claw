@@ -180,7 +180,7 @@ describe('D-067 per-query models, Grok image options, Grok video, and /ARC01 UI'
     const health = await (await fetch(baseUrl + '/health', {
       headers: { Authorization: 'Bearer ' + TOKEN }
     })).json();
-    assert.strictEqual(health.version, 'd068');
+    assert.strictEqual(health.version, 'd069');
     assert.ok(health.models);
     assert.strictEqual(health.models.defaults.gemini, 'gemini-3.8-flash');
     assert.strictEqual(health.models.defaults.grok, 'grok-4.3');

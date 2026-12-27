@@ -53,6 +53,9 @@ const {
   compactResearchProvenance,
   createWebResearchAugmenter
 } = require('./web_research_augmenter.js');
+const {
+  createPromptBuilder
+} = require('./prompt_builder.js');
 
 const STOP_WORDS = new Set([
   'about', 'after', 'again', 'against', 'also', 'because', 'been', 'before', 'being', 'between', 'both',
@@ -583,6 +586,14 @@ function buildConfig(env, overrides) {
     prequeryModel: o.prequeryModel || e.ABBY_PREQUERY_MODEL || 'gemini-2.5-flash-lite',
     prequeryGrokModel: o.prequeryGrokModel || e.ABBY_PREQUERY_GROK_MODEL || 'grok-3-mini',
     prequeryTimeoutMs: o.prequeryTimeoutMs || Number(e.ABBY_PREQUERY_TIMEOUT_MS || 5000),
+    promptBuilderGrokModel: o.promptBuilderGrokModel || e.ABBY_PROMPT_BUILDER_GROK_MODEL || 'grok-3-mini',
+    promptBuilderGeminiModel: o.promptBuilderGeminiModel || e.ABBY_PROMPT_BUILDER_GEMINI_MODEL || 'gemini-2.5-flash-lite',
+    promptBuilderGeminiFallbackModel: o.promptBuilderGeminiFallbackModel || e.ABBY_PROMPT_BUILDER_GEMINI_FALLBACK_MODEL || 'gemini-2.5-flash',
+    promptBuilderTimeoutMs: o.promptBuilderTimeoutMs || Number(e.ABBY_PROMPT_BUILDER_TIMEOUT_MS || 30000),
+    promptBuilderWebhookTimeoutMs: o.promptBuilderWebhookTimeoutMs || Number(e.ABBY_GROKBOT_WEBHOOK_TIMEOUT_MS || 8000),
+    grokBotWebhookUrl: o.grokBotWebhookUrl !== undefined ? o.grokBotWebhookUrl : (e.ABBY_GROKBOT_WEBHOOK_URL || ''),
+    grokBotWebhookToken: o.grokBotWebhookToken !== undefined ? o.grokBotWebhookToken : (e.ABBY_GROKBOT_WEBHOOK_TOKEN || ''),
+    grokBotFetch: o.grokBotFetch || null,
     grokUrl: o.grokUrl || 'https://api.x.ai/v1/chat/completions',
     grokImageUrl: o.grokImageUrl || e.ABBY_GROK_IMAGE_URL || 'https://api.x.ai/v1/images/generations',
     qwenModel: o.qwenModel || e.ABBY_QWEN_MODEL || 'qwen4-35b-a3b',
@@ -1965,6 +1976,16 @@ function createEdgeApp(overrides) {
     isQwenCircuitOpen: function () { return cfg.nowFn() < qwenCircuit.openUntil; }
   });
 
+  const promptBuilder = createPromptBuilder({
+    cfg: cfg,
+    nowFn: cfg.nowFn,
+    invokeQwenRaw: invokeQwenRaw,
+    invokeGrokCall: invokeGrokCall,
+    invokeGeminiCall: invokeGeminiCall,
+    isQwenCircuitOpen: function () { return cfg.nowFn() < qwenCircuit.openUntil; },
+    fetchFn: cfg.grokBotFetch || fetch
+  });
+
   function handleSseEvents(req, res, url, startedAt) {
     if (sseInFlight >= cfg.maxSseClients) {
       sendJson(res, 429, { error: 'too_many_sse_streams', maxSseClients: cfg.maxSseClients }, '', startedAt);
@@ -2071,9 +2092,10 @@ function createEdgeApp(overrides) {
     const now = cfg.nowFn();
     sendJson(res, 200, {
       status: 'ok',
-      version: 'd068',
+      version: 'd069',
       workflows: ['cr'],
       models: buildHealthModels(cfg),
+      promptBuilder: promptBuilder.healthSnapshot(),
       jira: {
         configured: Boolean(jiraBridge.isConfigured()),
         allowedProjects: cfg.jiraAllowedProjects.slice()
@@ -3038,6 +3060,86 @@ function createEdgeApp(overrides) {
       return;
     }
 
+    if (req.method === 'POST' && (cleanPath === '/v1/prompt-builder' || cleanPath === '/v1/prompt-builder/send-to-grokbot')) {
+      const gate = authoriseRequest(req, true);
+      if (!gate.ok) {
+        sendJson(res, gate.status, { error: gate.error }, '', startedAt);
+        return;
+      }
+      if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
+        sendJson(res, 415, { error: 'json_only' }, '', startedAt);
+        return;
+      }
+      if (inFlight >= cfg.maxInflight) {
+        sendJson(res, 429, { error: 'too_many_requests' }, '', startedAt);
+        return;
+      }
+      const isSend = cleanPath === '/v1/prompt-builder/send-to-grokbot';
+      readJsonBody(req, cfg.maxWorkflowBody).then(async function (bodyRes) {
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
+          return;
+        }
+        const parsed = bodyRes.parsed || {};
+        const hdrCid = req.headers['x-correlation-id'];
+        const correlationId = (typeof hdrCid === 'string' && hdrCid.trim())
+          ? hdrCid.trim()
+          : ((typeof parsed.correlationId === 'string' && parsed.correlationId) ? parsed.correlationId : ('pb-' + cfg.nowFn()));
+        if (typeof correlationId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(correlationId)) {
+          sendJson(res, 400, { error: 'correlationId_invalid' }, '', startedAt);
+          return;
+        }
+        inFlight += 1;
+        try {
+          if (isSend) {
+            const sent = await promptBuilder.sendToGrokBot(parsed);
+            const status = sent.ok ? 200 : (sent.error === 'prompt_required' ? 400 : 502);
+            sendJson(res, status, Object.assign({ correlationId: correlationId }, sent), correlationId, startedAt, {
+              route: 'prompt_builder_send',
+              relayed: Boolean(sent.relayed)
+            });
+            return;
+          }
+          const built = await promptBuilder.buildPrompt(parsed, correlationId);
+          if (!built.ok) {
+            sendJson(res, 400, { ok: false, error: built.error, correlationId: correlationId }, correlationId, startedAt, {
+              route: 'prompt_builder',
+              error: built.error
+            });
+            return;
+          }
+          sendJson(res, 200, {
+            ok: true,
+            correlationId: correlationId,
+            title: built.title,
+            mode: built.mode,
+            target: built.target,
+            prompt: built.prompt,
+            negativePrompt: built.negativePrompt,
+            technicalNotes: built.technicalNotes,
+            traumaInformed: built.traumaInformed,
+            iterative: built.iterative,
+            provider: built.provider,
+            model: built.model,
+            usedFailover: built.usedFailover,
+            failoverReason: built.failoverReason
+          }, correlationId, startedAt, {
+            route: 'prompt_builder',
+            provider: built.provider,
+            usedFailover: built.usedFailover
+          });
+        } catch (err) {
+          sendJson(res, 502, { ok: false, error: 'prompt_builder_failed', correlationId: correlationId }, correlationId, startedAt, {
+            route: isSend ? 'prompt_builder_send' : 'prompt_builder',
+            error: 'prompt_builder_failed'
+          });
+        } finally {
+          inFlight = Math.max(0, inFlight - 1);
+        }
+      });
+      return;
+    }
+
     if (req.method === 'POST' && cleanPath === '/v1/facts/seed') {
       const gate = authoriseRequest(req, true);
       if (!gate.ok) {
@@ -3759,7 +3861,7 @@ if (require.main === module) {
   app.server.listen(app.cfg.port, app.cfg.host, function () {
     console.log(JSON.stringify({
       ts: new Date().toISOString(),
-      msg: 'abby-edge listening (d068)',
+      msg: 'abby-edge listening (d069)',
       host: app.cfg.host,
       port: app.cfg.port,
       workflows: ['cr'],
