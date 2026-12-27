@@ -159,11 +159,12 @@ function buildConsoleHtml(opts) {
     '<div class="row" id="presetPills"></div>\n' +
     '<button type="button" id="btnDrawer">Routing options</button>\n' +
     '<div class="hidden" id="optionsDrawer">\n' +
-    '<label>Cloud max tokens (64 to 8192, blank leaves the server default)<input id="maxTokens" type="number" min="64" max="8192" inputmode="numeric"></label>\n' +
+    '<div class="row" id="tokenPills"></div>\n' +
+    '<label>Cloud max tokens (64 to 8192)<input id="maxTokens" type="number" min="64" max="8192" inputmode="numeric" value="8192"></label>\n' +
     '<label class="row"><input id="qwenUnconstrained" type="checkbox" checked style="width:auto;min-width:24px;min-height:24px"> Leave local Colab Qwen unconstrained</label>\n' +
     '<label>Reef subjects (comma separated)<input id="subjects" type="text" autocomplete="off"></label>\n' +
     '<div id="browserFields" class="hidden">\n' +
-    '<label>Browser start URL<input id="startUrl" type="url" value="https://example.com"></label>\n' +
+    '<label>Browser start URL<input id="startUrl" type="url" placeholder="https://"></label>\n' +
     '<label>Browser goal (optional)<input id="browserGoal" type="text"></label>\n' +
     '</div>\n' +
     '<label class="row"><input id="perLegToggle" type="checkbox" style="width:auto;min-width:24px;min-height:24px"> Override prompts per leg</label>\n' +
@@ -242,6 +243,8 @@ function buildConsoleHtml(opts) {
     '    mode: "CHAT",\n' +
     '    route: "query",\n' +
     '    legs: ["qwen", "gemini", "grok"],\n' +
+    '    maxTokens: 8192,\n' +
+    '    timeoutMs: 60000,\n' +
     '    shaped: "",\n' +
     '    shapeTimer: null,\n' +
     '    sse: null,\n' +
@@ -352,8 +355,7 @@ function buildConsoleHtml(opts) {
     '  function renderHealth(h) {\n' +
     '    state.lastHealthAt = Date.now();\n' +
     '    $("connCaption").textContent = "Connection: Connected";\n' +
-    '    var open = h && h.qwenCircuit && h.qwenCircuit.open;\n' +
-    '    $("circuitCaption").textContent = "Qwen circuit: " + (open ? "open" : "closed");\n' +
+    '    renderQwenCircuit(h && h.qwenCircuit);\n' +
     '    var pools = (h && h.pools) || {};\n' +
     '    $("poolCaption").textContent = "In flight: " + String(pools.inFlight == null ? "?" : pools.inFlight);\n' +
     '    var jira = (h && h.jira) || {};\n' +
@@ -363,6 +365,12 @@ function buildConsoleHtml(opts) {
     '        ? ("Jira status: configured for " + ((jira.allowedProjects || ["GW"]).join(", ")))\n' +
     '        : "Jira status: not configured on claw-vm";\n' +
     '    }\n' +
+    '  }\n' +
+    '  function renderQwenCircuit(circuit) {\n' +
+    '    var snap = circuit || {};\n' +
+    '    var stateName = snap.state || (snap.open ? "open" : "closed");\n' +
+    '    var extra = snap.lastError ? (" · " + snap.lastError) : "";\n' +
+    '    $("circuitCaption").textContent = "Qwen circuit: " + stateName + extra;\n' +
     '  }\n' +
     '  function markStale() {\n' +
     '    if (!state.lastHealthAt) {\n' +
@@ -381,6 +389,11 @@ function buildConsoleHtml(opts) {
     '    }\n' +
     '    state.sse.addEventListener("connected", function () {\n' +
     '      $("connCaption").textContent = "Connection: Connected";\n' +
+    '    });\n' +
+    '    state.sse.addEventListener("qwen.circuit.updated", function (ev) {\n' +
+    '      var data = {};\n' +
+    '      try { data = JSON.parse(ev.data); } catch (e) {}\n' +
+    '      renderQwenCircuit(data);\n' +
     '    });\n' +
     '    state.sse.addEventListener("reef.turn.committed", function (ev) {\n' +
     '      var data = {};\n' +
@@ -409,9 +422,11 @@ function buildConsoleHtml(opts) {
     '    if (state.mode === "DOCS") state.route = "fanout";\n' +
     '    if (state.mode === "RESEARCH") state.route = "fanout";\n' +
     '    if (state.mode === "IMAGE / VIDEO") state.route = "images";\n' +
+    '    if (state.mode === "CHAT") state.legs = ["qwen", "gemini", "grok"];\n' +
     '    if (state.mode === "DEV") state.legs = ["qwen"];\n' +
     '    if (state.mode === "DOCS") state.legs = ["gemini"];\n' +
     '    if (state.mode === "RESEARCH") state.legs = ["grok", "browser"];\n' +
+    '    if ($("maxTokens") && !$("maxTokens").value) $("maxTokens").value = "8192";\n' +
     '    $("autoShape").checked = defaultShaperOn();\n' +
     '    $("autoShape").disabled = shouldBypassShaper();\n' +
     '    $("btnShapePreview").disabled = shouldBypassShaper();\n' +
@@ -618,6 +633,18 @@ function buildConsoleHtml(opts) {
     '    PRESETS.forEach(function (p) {\n' +
     '      presetHost.appendChild(pill(p.label, false, function () { state.legs = p.legs.slice(); renderChrome(); }));\n' +
     '    });\n' +
+    '    var tokenHost = $("tokenPills");\n' +
+    '    if (tokenHost) {\n' +
+    '      tokenHost.innerHTML = "";\n' +
+    '      [1024, 4096, 8192].forEach(function (n) {\n' +
+    '        tokenHost.appendChild(pill(String(n), Number($("maxTokens").value || state.maxTokens) === n, function () {\n' +
+    '          $("maxTokens").value = String(n);\n' +
+    '          state.maxTokens = n;\n' +
+    '          state.timeoutMs = n >= 8192 ? 60000 : 30000;\n' +
+    '          renderChrome();\n' +
+    '        }));\n' +
+    '      });\n' +
+    '    }\n' +
     '    $("browserFields").classList.toggle("hidden", state.legs.indexOf("browser") === -1);\n' +
     '    applySurface();\n' +
     '    var perHost = $("perLegFields");\n' +
@@ -707,8 +734,18 @@ function buildConsoleHtml(opts) {
     '    $("sendStatus").textContent = "Sending.";\n' +
     '    var t0 = Date.now();\n' +
     '    try {\n' +
+    '      var rawBypass = kind === "raw";\n' +
+    '      var maxTokens = Number($("maxTokens").value || state.maxTokens || 8192);\n' +
     '      if (state.route === "query") {\n' +
-    '        var q = await postJson("/query", { query: text, subjects: parseSubjects($("subjects").value) }, true);\n' +
+    '        var q = await postJson("/query", {\n' +
+    '          query: text,\n' +
+    '          subjects: parseSubjects($("subjects").value),\n' +
+    '          mode: state.mode,\n' +
+    '          rawBypass: rawBypass,\n' +
+    '          maxTokens: maxTokens,\n' +
+    '          allowGeminiFallback: true\n' +
+    '        }, true);\n' +
+    '        if (q.json && q.json.qwenCircuit) renderQwenCircuit(q.json.qwenCircuit);\n' +
     '        addTurn("Abby reply", (q.json && q.json.reply) || JSON.stringify(q.json), {\n' +
     '          correlationId: q.headers["X-Correlation-Id"],\n' +
     '          clientRequestId: q.headers["X-Client-Request-Id"],\n' +
@@ -725,7 +762,7 @@ function buildConsoleHtml(opts) {
     '          var ov = $("legPrompt_" + leg);\n' +
     '          if ($("perLegToggle").checked && ov && ov.value.trim()) spec.prompt = ov.value.trim();\n' +
     '          if (leg === "browser") {\n' +
-    '            spec.start_url = $("startUrl").value.trim() || "https://example.com";\n' +
+    '            if ($("startUrl").value.trim()) spec.start_url = $("startUrl").value.trim();\n' +
     '            if ($("browserGoal").value.trim()) spec.goal = $("browserGoal").value.trim();\n' +
     '          }\n' +
     '          if (leg === "qwen" && $("qwenUnconstrained").checked) spec.maxTokens = null;\n' +
@@ -735,14 +772,17 @@ function buildConsoleHtml(opts) {
     '          query: text,\n' +
     '          legs: state.legs.slice(),\n' +
     '          branches: branches,\n' +
-    '          subjects: parseSubjects($("subjects").value)\n' +
+    '          subjects: parseSubjects($("subjects").value),\n' +
+    '          mode: state.mode,\n' +
+    '          rawBypass: rawBypass,\n' +
+    '          maxTokens: maxTokens\n' +
     '        };\n' +
-    '        if ($("maxTokens").value) body.maxTokens = Number($("maxTokens").value);\n' +
     '        if ($("saveDriveToggle").checked) body.saveToDrive = saveDriveSpec("drivePath", "driveMime", "driveLeg");\n' +
     '        var f = await postJson("/fanout", body, true);\n' +
     '        var lines = ((f.json && f.json.branches) || []).map(function (b) {\n' +
     '          return b.leg + " · " + b.status + " · " + b.durationMs + " ms\\n" + (b.ok ? b.reply : b.error);\n' +
     '        }).join("\\n\\n");\n' +
+    '        if (f.json && f.json.qwenCircuit) renderQwenCircuit(f.json.qwenCircuit);\n' +
     '        addTurn("Fan-out branches", lines || JSON.stringify(f.json), {\n' +
     '          correlationId: f.headers["X-Correlation-Id"],\n' +
     '          clientRequestId: f.headers["X-Client-Request-Id"],\n' +

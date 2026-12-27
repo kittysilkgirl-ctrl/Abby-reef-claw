@@ -196,35 +196,27 @@ async function runTests() {
     assert.strictEqual(batchRpc.params[1].doc1.facet, 'subject_fact');
     assert.strictEqual(batchRpc.params[1].doc1.sequence, 3);
 
-    // Scenario 4: Qwen circuit breaker trips after 2 fast-probe failures and opens immediately on call 3
+    // Scenario 4: D-064 fast-trips Qwen on ECONNREFUSED; the next call hits the open circuit
     const qwenB1 = fan1Body.branches.find(function (b) { return b.leg === 'qwen'; });
     assert.strictEqual(qwenB1.status, 'unreachable', 'First dead Qwen probe should return unreachable');
+    assert.strictEqual(fan1Body.qwenCircuit.open, true, 'DNS/socket refusal must open qwenCircuit on failure #1');
 
+    const tOpenStart = Date.now();
     const fan2 = await fetch(baseUrl + '/fanout', {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ correlationId: 'test-corr-2', query: 'Second probe trips breaker', legs: ['qwen', 'gemini'] })
-    });
-    const fan2Body = await fan2.json();
-    const qwenB2 = fan2Body.branches.find(function (b) { return b.leg === 'qwen'; });
-    assert.strictEqual(qwenB2.status, 'unreachable', 'Second dead Qwen probe trips breaker');
-
-    const tOpenStart = Date.now();
-    const fan3 = await fetch(baseUrl + '/fanout', {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        correlationId: 'test-corr-3',
-        query: 'Third call hits open circuit with custom maxTokens',
+        correlationId: 'test-corr-2',
+        query: 'Second call hits open circuit with custom maxTokens',
         maxTokens: 99999,
         legs: ['qwen', 'grok']
       })
     });
-    const fan3Body = await fan3.json();
-    const qwenB3 = fan3Body.branches.find(function (b) { return b.leg === 'qwen'; });
-    assert.strictEqual(qwenB3.status, 'circuit_open', 'Third call within 60s must short-circuit as circuit_open');
+    const fan2Body = await fan2.json();
+    const qwenB2 = fan2Body.branches.find(function (b) { return b.leg === 'qwen'; });
+    assert.strictEqual(qwenB2.status, 'circuit_open', 'Second call within 60s must short-circuit as circuit_open');
     assert.ok((Date.now() - tOpenStart) < 200, 'Open circuit must return without waiting on TCP probe');
-    assert.strictEqual(fan3Body.maxTokens, 8192, 'maxTokens=99999 must clamp to ceiling 8192');
+    assert.strictEqual(fan2Body.maxTokens, 8192, 'maxTokens=99999 must clamp to ceiling 8192');
     assert.strictEqual(llmPayloads.grok[llmPayloads.grok.length - 1].max_tokens, 8192, 'Clamped max_tokens must propagate to Grok');
 
     // Scenario 5: SSE disconnect decrements sseInFlight cleanly so a fresh SSE client can connect

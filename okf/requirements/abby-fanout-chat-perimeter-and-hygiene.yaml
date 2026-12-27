@@ -1,0 +1,108 @@
+okf_version: "0.1"
+type: "requirement"
+id: "abby-fanout-chat-perimeter-and-hygiene"
+project: "abby-reef"
+status: "approved"
+updated_at: "2026-12-27T19:10:00Z"
+
+feature:
+  name: "/fanout and /ARC01 Chat Perimeter Hardening, Browser URL Guard, Reef Hygiene and Qwen Circuit Sync"
+  description: >
+    Inject SK's trauma-informed Reef system contract into chat fan-out legs and
+    Abby /query Gemini fallback, skip URL-free browser legs immediately, keep
+    SurrealDB 8811 cache and subject_fact rows free of failed-leg tags and
+    domain typos, fast-trip the Qwen circuit on DNS or socket refusal, and
+    make /ARC01 send explicit mode, rawBypass, and 8192-token defaults.
+
+context:
+  application_state: "edge-communication"
+  role: "principal architect (SK) via /ARC01, ThinkPad CLIs, or Bearer clients"
+
+scenarios:
+  - number: 1
+    id: "chat-legs-and-fallback-inject-reef-system-contract"
+    name: "CHAT mode injects the Reef system contract unless rawBypass is true"
+    status: "approved"
+    given:
+      - "mode is CHAT and rawBypass is false"
+    when:
+      - "abby-edge invokes gemini, grok, qwen, or Abby /query gemini-fallback"
+    then:
+      - "Gemini generateContent includes systemInstruction.parts[0].text with the Reef trauma-informed contract"
+      - "Grok messages[0] is role system with the same contract"
+      - "Qwen messages[0] is role system with the same contract"
+      - "callOpenClawWithFallback gemini-fallback preserves the Reef contract if OpenClaw 18789 blips"
+      - "rawBypass true from Send Raw omits chat system injection"
+      - "/v1/workflows/cr and /v1/jira/issues/{key}/gem-review keep their explicit JSON-architect system prompts"
+
+  - number: 2
+    id: "browser-leg-skips-immediately-without-target-url"
+    name: "Browser leg skips in 5ms or less when no HTTPS target URL is supplied"
+    status: "approved"
+    given:
+      - "/v1/fanout includes browser in legs"
+      - "branches.browser.start_url is absent and the prompt contains no https URL"
+    when:
+      - "runSingleLeg executes the browser branch"
+    then:
+      - "zero HTTP calls are made to cfg.browserUrl"
+      - "the branch returns leg browser, ok false, status skipped, timeoutMs 0, error browser_skipped_no_target_url"
+      - "the skip completes in 5ms or less"
+
+  - number: 3
+    id: "reef-cache-hygiene-domain-typo-normalization-and-quarantine"
+    name: "8811 cache keeps only successful replies, query typos are normalised, and quarantine leaves 8812 immutable"
+    status: "approved"
+    given:
+      - "a /fanout turn has mixed successful and failed legs"
+      - "the query contains Reef domain typos such as indulin and ladt"
+    when:
+      - "D-028 persistence commits and POST /v1/reef/quarantine is later called"
+    then:
+      - "8812 history preserves the full branches receipt"
+      - "8811 cache.replyPreview includes only ok true replies"
+      - "extractSubjectFacts normalises indulin to insulin and ladt to last, then filters last as a stopword, strictly from the query"
+      - "POST /v1/reef/quarantine marks matching 8811 facet cache and subject_fact rows quarantined true"
+      - "8812 history rows are not modified"
+
+  - number: 4
+    id: "qwen-dns-fast-trip-and-live-sse-circuit-sync"
+    name: "DNS or socket-refused Qwen health failures open the circuit on the first failure"
+    status: "approved"
+    given:
+      - "probeQwenHealth fails with EAI_AGAIN, ENOTFOUND, or ECONNREFUSED"
+    when:
+      - "invokeQwenRaw records the probe failure"
+    then:
+      - "qwenCircuit opens on failure number 1 with lastError qwen_health_EAI_AGAIN when that is the code"
+      - "GET /health, POST /fanout, and POST /query return the qwenCircuit snapshot"
+      - "SSE broadcasts qwen.circuit.updated"
+
+  - number: 5
+    id: "arc01-explicit-mode-raw-bypass-and-8192-max-tokens"
+    name: "/ARC01 defaults CHAT fan-out to text legs and 8192 tokens, and splits Send from Send Raw"
+    status: "approved"
+    given:
+      - "SK uses the /ARC01 console in CHAT mode"
+    when:
+      - "the page loads and SK presses Send or Send Raw"
+    then:
+      - "CHAT multi-leg preset defaults to qwen, gemini, and grok"
+      - "the cloud token pill defaults to 8192 with timeoutMs 60000"
+      - "Send posts mode, rawBypass false, and maxTokens"
+      - "Send Raw posts mode, rawBypass true, and maxTokens"
+      - "the console markup contains zero HTML tables and zero CSS grids per D-051"
+
+  - number: 6
+    id: "browser-ssrf-and-all-failed-fanout-cache-guard"
+    name: "Private or non-HTTPS browser targets fail closed, and all-failed fan-out writes history only"
+    type: "negative"
+    status: "approved"
+    given:
+      - "branches.browser.start_url is non-HTTPS or a private, loopback, or metadata host"
+    when:
+      - "/fanout runs, or every requested leg fails"
+    then:
+      - "invalid start_url returns error browser_invalid_start_url without calling cfg.browserUrl"
+      - "when zero legs succeed, 8812 history commits with degraded true"
+      - "zero 8811 cache or subject_fact rows are created"
