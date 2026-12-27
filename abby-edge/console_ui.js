@@ -1,0 +1,1043 @@
+'use strict';
+
+const CONSOLE_CSP = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
+
+const CONSOLE_THEME = '#0B0E14';
+
+function consoleSecurityHeaders(extra) {
+  return Object.assign({
+    'Content-Security-Policy': CONSOLE_CSP,
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff'
+  }, extra || {});
+}
+
+function shouldBypassShaper(mode, route) {
+  const m = String(mode || '').toUpperCase();
+  const r = String(route || '').toLowerCase();
+  return m === 'IMAGE' || m === 'IMAGE / VIDEO' || r === 'images' || r === '/v1/images/grok';
+}
+
+function defaultShaperEnabled(mode, route) {
+  if (shouldBypassShaper(mode, route)) return false;
+  return String(mode || '').toUpperCase() !== 'CHAT';
+}
+
+function buildManifest(startUrl) {
+  const start = String(startUrl || '/ARC01');
+  return {
+    name: 'Abby Reef Console',
+    short_name: 'ARC01',
+    description: 'Temporary Abby Reef mobile supervision and routing console',
+    start_url: start,
+    scope: start.replace(/\/ARC01$/i, '/') || '/',
+    display: 'standalone',
+    background_color: CONSOLE_THEME,
+    theme_color: CONSOLE_THEME,
+    lang: 'en-GB'
+  };
+}
+
+function buildConsoleHtml(opts) {
+  const o = opts || {};
+  const manifestHref = String(o.manifestHref || '/ARC01/manifest.json');
+  const mountPrefix = String(o.mountPrefix || '');
+
+  return '<!DOCTYPE html>\n' +
+    '<html lang="en-GB">\n' +
+    '<head>\n' +
+    '<meta charset="utf-8">\n' +
+    '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n' +
+    '<meta name="theme-color" content="#0B0E14">\n' +
+    '<meta name="referrer" content="no-referrer">\n' +
+    '<meta name="apple-mobile-web-app-capable" content="yes">\n' +
+    '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">\n' +
+    '<title>Abby Reef Console</title>\n' +
+    '<link rel="manifest" href="' + manifestHref + '">\n' +
+    '<style>\n' +
+    ':root{--bg:#0B0E14;--card:#131924;--text:#E6EDF3;--muted:#9BA8B7;--line:#243044;--cyan:#7FDBDA;--violet:#B8A4E8;--ok:#8FCB9B;--warn:#E0C07A;--bad:#E09A9A;--tap:48px}\n' +
+    '*{box-sizing:border-box}\n' +
+    'html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font:16px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}\n' +
+    'body{min-height:100vh;padding:12px 12px 28px}\n' +
+    'h1,h2,h3,p{margin:0}\n' +
+    'button,input,select,textarea{font:inherit;color:inherit}\n' +
+    'button,.pill,.tap{min-height:var(--tap);min-width:var(--tap);border:1px solid var(--line);background:#182131;color:var(--text);border-radius:14px;padding:10px 14px}\n' +
+    'button:focus,input:focus,select:focus,textarea:focus{outline:2px solid var(--cyan);outline-offset:2px}\n' +
+    '.wrap{max-width:760px;margin:0 auto;display:flex;flex-direction:column;gap:12px}\n' +
+    '.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:14px;display:flex;flex-direction:column;gap:10px}\n' +
+    '.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n' +
+    '.grow{flex:1 1 160px}\n' +
+    '.muted{color:var(--muted);font-size:13px}\n' +
+    '.status{min-height:24px;color:var(--muted)}\n' +
+    '.pill[aria-pressed="true"],.leg[aria-pressed="true"]{border-color:var(--cyan);color:var(--cyan)}\n' +
+    '.primary{background:#1C3340;border-color:#2E5A66;color:var(--cyan)}\n' +
+    '.danger{border-color:#6A3A3A;color:var(--bad)}\n' +
+    'label{display:flex;flex-direction:column;gap:6px;font-size:14px;color:var(--muted)}\n' +
+    'input,select,textarea{width:100%;min-height:var(--tap);background:#0F1520;border:1px solid var(--line);border-radius:12px;padding:10px 12px}\n' +
+    'textarea{min-height:120px;resize:vertical}\n' +
+    '.hidden{display:none !important}\n' +
+    '.turn{border-top:1px solid var(--line);padding-top:10px;display:flex;flex-direction:column;gap:8px}\n' +
+    '.caption{min-height:20px;font-size:13px;color:var(--muted)}\n' +
+    '.badge{display:inline-flex;align-items:center;min-height:32px;padding:4px 10px;border-radius:999px;border:1px solid var(--line);color:var(--cyan);font-size:13px}\n' +
+    '.issueCard{width:100%;text-align:left;display:flex;flex-direction:column;gap:8px;background:#182131;margin-top:8px}\n' +
+    '#jiraIssueList{display:flex;flex-direction:column;gap:8px}\n' +
+    '.issueMeta{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n' +
+    'pre{white-space:pre-wrap;word-break:break-word;margin:0;font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;color:#D5DEE8}\n' +
+    'img.preview{max-width:100%;border-radius:12px;border:1px solid var(--line)}\n' +
+    'a{color:var(--cyan)}\n' +
+    '@media (prefers-reduced-motion:reduce){*{animation:none !important;transition:none !important}}\n' +
+    '</style>\n' +
+    '</head>\n' +
+    '<body>\n' +
+    '<div class="wrap">\n' +
+    '<header class="card" id="hdr">\n' +
+    '<div class="row"><h1 class="grow">Abby Reef Console</h1><button type="button" id="btnLogout" class="tap">Sign out</button></div>\n' +
+    '<p class="caption" id="connCaption">Connection: checking</p>\n' +
+    '<p class="caption" id="circuitCaption">Qwen circuit: unknown</p>\n' +
+    '<p class="caption" id="poolCaption">In flight: unknown</p>\n' +
+    '<p class="status" id="liveStatus" role="status">Waiting for a paired session.</p>\n' +
+    '</header>\n' +
+    '<section class="card hidden" id="unlockSheet">\n' +
+    '<h2>Unlock this phone</h2>\n' +
+    '<p class="muted">Paste the edge token once. It is exchanged for a 30-day HttpOnly cookie and is never stored in the page.</p>\n' +
+    '<label>Edge token<input id="tokenField" type="password" autocomplete="off" spellcheck="false"></label>\n' +
+    '<button type="button" class="primary" id="btnUnlock">Unlock console</button>\n' +
+    '<p class="status" id="unlockStatus"></p>\n' +
+    '</section>\n' +
+    '<main class="hidden" id="consoleMain">\n' +
+    '<section class="card">\n' +
+    '<h2>Surface</h2>\n' +
+    '<div class="row" id="surfacePills"></div>\n' +
+    '</section>\n' +
+    '<section class="card hidden" id="jiraBoardCard">\n' +
+    '<h2>JIRA (GW)</h2>\n' +
+    '<p class="muted" id="jiraHealthCaption">Jira status: checking</p>\n' +
+    '<div class="row" id="jiraFilterPills"></div>\n' +
+    '<div class="row">\n' +
+    '<button type="button" id="btnJiraRefresh">Refresh</button>\n' +
+    '<button type="button" class="primary" id="btnJiraNew">+ New GW Ticket</button>\n' +
+    '</div>\n' +
+    '<div class="hidden" id="jiraCreateSheet">\n' +
+    '<label>Summary<input id="jiraNewSummary" type="text" maxlength="255"></label>\n' +
+    '<label>Description<textarea id="jiraNewDescription"></textarea></label>\n' +
+    '<button type="button" class="primary" id="btnJiraCreate">Create GW ticket</button>\n' +
+    '</div>\n' +
+    '<div id="jiraIssueList"></div>\n' +
+    '<p class="status" id="jiraBoardStatus"></p>\n' +
+    '</section>\n' +
+    '<section class="card hidden" id="jiraTicketCard">\n' +
+    '<div class="row"><h2 class="grow" id="jiraTicketTitle">Ticket</h2><button type="button" id="btnJiraBack">Back to board</button></div>\n' +
+    '<p class="issueMeta" id="jiraTicketMeta"></p>\n' +
+    '<h3>Description</h3>\n' +
+    '<pre id="jiraTicketDescription"></pre>\n' +
+    '<details id="jiraCommentsWrap"><summary>Recent comments</summary><div id="jiraCommentList"></div></details>\n' +
+    '<h3>Live status</h3>\n' +
+    '<div class="row" id="jiraTransitionPills"></div>\n' +
+    '<label>Optional paste box for PR URL or diff notes<textarea id="jiraGemNotes"></textarea></label>\n' +
+    '<button type="button" class="primary" id="btnGemAudit">Gem Audit Ticket</button>\n' +
+    '<div class="card hidden" id="jiraGemCard">\n' +
+    '<h3 id="jiraGemVerdict">Gem verdict</h3>\n' +
+    '<pre id="jiraGemBody"></pre>\n' +
+    '<button type="button" class="primary hidden" id="btnGemPost">Post Gem Verdict to GW-X</button>\n' +
+    '</div>\n' +
+    '<button type="button" id="btnLoadCrGate">Load into CR Gate</button>\n' +
+    '<label>Quick comment<textarea id="jiraQuickComment"></textarea></label>\n' +
+    '<button type="button" id="btnJiraComment">Post [SK • /ARC01] comment</button>\n' +
+    '<p class="status" id="jiraTicketStatus"></p>\n' +
+    '</section>\n' +
+    '<section class="card" id="modeCard">\n' +
+    '<h2>Mode</h2>\n' +
+    '<div class="row" id="modePills"></div>\n' +
+    '<h2>Route and engine</h2>\n' +
+    '<div class="row" id="routePills"></div>\n' +
+    '</section>\n' +
+    '<section class="card hidden" id="fanoutCard">\n' +
+    '<h2>Fan-out legs</h2>\n' +
+    '<div class="row" id="legPills"></div>\n' +
+    '<div class="row" id="presetPills"></div>\n' +
+    '<button type="button" id="btnDrawer">Routing options</button>\n' +
+    '<div class="hidden" id="optionsDrawer">\n' +
+    '<label>Cloud max tokens (64 to 8192, blank leaves the server default)<input id="maxTokens" type="number" min="64" max="8192" inputmode="numeric"></label>\n' +
+    '<label class="row"><input id="qwenUnconstrained" type="checkbox" checked style="width:auto;min-width:24px;min-height:24px"> Leave local Colab Qwen unconstrained</label>\n' +
+    '<label>Reef subjects (comma separated)<input id="subjects" type="text" autocomplete="off"></label>\n' +
+    '<div id="browserFields" class="hidden">\n' +
+    '<label>Browser start URL<input id="startUrl" type="url" value="https://example.com"></label>\n' +
+    '<label>Browser goal (optional)<input id="browserGoal" type="text"></label>\n' +
+    '</div>\n' +
+    '<label class="row"><input id="perLegToggle" type="checkbox" style="width:auto;min-width:24px;min-height:24px"> Override prompts per leg</label>\n' +
+    '<div id="perLegFields" class="hidden"></div>\n' +
+    '<label class="row"><input id="saveDriveToggle" type="checkbox" style="width:auto;min-width:24px;min-height:24px"> Save to jailed Drive (Abby Reef — Assets)</label>\n' +
+    '<div id="saveDriveFields" class="hidden">\n' +
+    '<label>Relative path<input id="drivePath" type="text" placeholder="notes/turn.txt"></label>\n' +
+    '<label>MIME type<input id="driveMime" type="text" value="text/plain"></label>\n' +
+    '<label>Save a single leg (optional)<input id="driveLeg" type="text" placeholder="qwen"></label>\n' +
+    '</div>\n' +
+    '</div>\n' +
+    '</section>\n' +
+    '<section class="card hidden" id="crCard">\n' +
+    '<h2>CR workflow</h2>\n' +
+    '<label>Change request<textarea id="crText" maxlength="48000"></textarea></label>\n' +
+    '<label>Requirement<textarea id="crReq" maxlength="24000"></textarea></label>\n' +
+    '<label>Qwen max tokens (blank leaves vLLM unconstrained)<input id="crQwenTokens" type="number" min="256" max="65536"></label>\n' +
+    '<label class="row"><input id="crRepair" type="checkbox" checked style="width:auto;min-width:24px;min-height:24px"> Auto-repair on Stage 3 audit fail</label>\n' +
+    '<label>Reef subjects (comma separated)<input id="crSubjects" type="text"></label>\n' +
+    '<label class="row"><input id="crSaveToggle" type="checkbox" style="width:auto;min-width:24px;min-height:24px"> Save passed artefact to Drive</label>\n' +
+    '<label>Drive relative path<input id="crDrivePath" type="text"></label>\n' +
+    '<button type="button" class="primary" id="btnSendCr">Run CR workflow</button>\n' +
+    '</section>\n' +
+    '<section class="card hidden" id="imageCard">\n' +
+    '<h2>Grok image</h2>\n' +
+    '<p class="muted">Visual prompts go to xAI untouched. The request shaper is hard-bypassed on this route.</p>\n' +
+    '<label>Aspect ratio<select id="imgAspect"><option value="1:1">1:1</option><option value="16:9">16:9</option><option value="9:16">9:16</option><option value="4:3">4:3</option><option value="3:4">3:4</option></select></label>\n' +
+    '<label class="row"><input id="imgSaveToggle" type="checkbox" style="width:auto;min-width:24px;min-height:24px"> Save rendered asset to Drive</label>\n' +
+    '<label>Drive relative path<input id="imgDrivePath" type="text"></label>\n' +
+    '</section>\n' +
+    '<section class="card hidden" id="driveCard">\n' +
+    '<h2>Direct Drive upload</h2>\n' +
+    '<p class="muted">The 25 MB asset cap is enforced on this phone before upload.</p>\n' +
+    '<label>File<input id="driveFile" type="file"></label>\n' +
+    '<label>Or paste text<textarea id="driveText"></textarea></label>\n' +
+    '<label>Relative path<input id="directDrivePath" type="text"></label>\n' +
+    '<label>MIME type<input id="directDriveMime" type="text" value="text/plain"></label>\n' +
+    '<label>Description<input id="directDriveDesc" type="text"></label>\n' +
+    '<label>Reef subjects (comma separated)<input id="directDriveSubjects" type="text"></label>\n' +
+    '<button type="button" class="primary" id="btnSendDrive">Upload to Drive</button>\n' +
+    '</section>\n' +
+    '<section class="card" id="composerCard">\n' +
+    '<h2>Composer</h2>\n' +
+    '<label>Request<textarea id="composer" maxlength="8000"></textarea></label>\n' +
+    '<div class="row" id="shaperBar">\n' +
+    '<label class="row grow"><input id="autoShape" type="checkbox" style="width:auto;min-width:24px;min-height:24px"> Auto-shape</label>\n' +
+    '<button type="button" id="btnShapePreview">Shape Preview</button>\n' +
+    '</div>\n' +
+    '<p class="caption" id="shaperCaption">Shaper idle.</p>\n' +
+    '<div class="card hidden" id="shapePreview">\n' +
+    '<h3>Shaped request preview</h3>\n' +
+    '<pre id="shapeText"></pre>\n' +
+    '<div class="row">\n' +
+    '<button type="button" class="primary" id="btnSendWrapped">Send Wrapped</button>\n' +
+    '<button type="button" id="btnEditWrapped">Edit Wrapped</button>\n' +
+    '<button type="button" id="btnSendRaw">Send Raw</button>\n' +
+    '</div>\n' +
+    '</div>\n' +
+    '<div class="row">\n' +
+    '<button type="button" class="primary grow" id="btnSend">Send</button>\n' +
+    '<button type="button" id="btnSendRawAlways">Send Raw</button>\n' +
+    '</div>\n' +
+    '<p class="status" id="sendStatus"></p>\n' +
+    '</section>\n' +
+    '<section class="card" id="ledgerCard">\n' +
+    '<h2>Turns</h2>\n' +
+    '<div id="turnList"></div>\n' +
+    '</section>\n' +
+    '</main>\n' +
+    '</div>\n' +
+    '<script>\n' +
+    '(function () {\n' +
+    '  var MOUNT = ' + JSON.stringify(mountPrefix) + ';\n' +
+    '  var MAX_ASSET = 25 * 1024 * 1024;\n' +
+    '  var state = {\n' +
+    '    mode: "CHAT",\n' +
+    '    route: "query",\n' +
+    '    legs: ["qwen", "gemini", "grok"],\n' +
+    '    shaped: "",\n' +
+    '    shapeTimer: null,\n' +
+    '    sse: null,\n' +
+    '    lastHealthAt: 0,\n' +
+    '    stickyIds: null,\n' +
+    '    surface: "console",\n' +
+    '    jiraFilter: "All",\n' +
+    '    jiraIssueKey: "",\n' +
+    '    jiraIssue: null,\n' +
+    '    jiraGemPreview: null,\n' +
+    '    jiraConfigured: false\n' +
+    '  };\n' +
+    '  var MODES = ["CHAT", "DEV", "DOCS", "RESEARCH", "IMAGE / VIDEO"];\n' +
+    '  var ROUTES = [\n' +
+    '    { id: "query", label: "Abby /query" },\n' +
+    '    { id: "fanout", label: "Fan-out /fanout" },\n' +
+    '    { id: "cr", label: "CR workflow" },\n' +
+    '    { id: "images", label: "Grok image" },\n' +
+    '    { id: "drive", label: "Drive upload" }\n' +
+    '  ];\n' +
+    '  var LEGS = ["qwen", "gemini", "grok", "browser"];\n' +
+    '  var PRESETS = [\n' +
+    '    { label: "All 4 Legs", legs: ["qwen", "gemini", "grok", "browser"] },\n' +
+    '    { label: "Qwen Only", legs: ["qwen"] },\n' +
+    '    { label: "Gem Only", legs: ["gemini"] },\n' +
+    '    { label: "Grok Only", legs: ["grok"] },\n' +
+    '    { label: "Qwen + Gem", legs: ["qwen", "gemini"] }\n' +
+    '  ];\n' +
+    '  function $(id) { return document.getElementById(id); }\n' +
+    '  function api(path) { return (MOUNT || "") + path; }\n' +
+    '  function uuid() {\n' +
+    '    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();\n' +
+    '    var b = new Uint8Array(16);\n' +
+    '    crypto.getRandomValues(b);\n' +
+    '    b[6] = (b[6] & 15) | 64;\n' +
+    '    b[8] = (b[8] & 63) | 128;\n' +
+    '    var h = Array.prototype.map.call(b, function (x) { return ("0" + x.toString(16)).slice(-2); }).join("");\n' +
+    '    return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);\n' +
+    '  }\n' +
+    '  function parseSubjects(raw) {\n' +
+    '    return String(raw || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean);\n' +
+    '  }\n' +
+    '  function shouldBypassShaper() {\n' +
+    '    return state.mode === "IMAGE / VIDEO" || state.route === "images";\n' +
+    '  }\n' +
+    '  function defaultShaperOn() {\n' +
+    '    if (shouldBypassShaper()) return false;\n' +
+    '    return state.mode !== "CHAT";\n' +
+    '  }\n' +
+    '  function setStatus(text) { $("liveStatus").textContent = text; }\n' +
+    '  function showUnlock(msg) {\n' +
+    '    $("unlockSheet").classList.remove("hidden");\n' +
+    '    $("consoleMain").classList.add("hidden");\n' +
+    '    $("unlockStatus").textContent = msg || "";\n' +
+    '  }\n' +
+    '  function showConsole() {\n' +
+    '    $("unlockSheet").classList.add("hidden");\n' +
+    '    $("consoleMain").classList.remove("hidden");\n' +
+    '  }\n' +
+    '  function mintHeaders(extra) {\n' +
+    '    var ids = state.stickyIds || { correlationId: uuid(), clientRequestId: uuid() };\n' +
+    '    state.stickyIds = ids;\n' +
+    '    return Object.assign({\n' +
+    '      "Content-Type": "application/json",\n' +
+    '      "X-Correlation-Id": ids.correlationId,\n' +
+    '      "X-Client-Request-Id": ids.clientRequestId,\n' +
+    '      "X-Abby-Csrf": "1"\n' +
+    '    }, extra || {});\n' +
+    '  }\n' +
+    '  function clearSticky() { state.stickyIds = null; }\n' +
+    '  async function postJson(path, body, retryUnknown) {\n' +
+    '    var headers = mintHeaders();\n' +
+    '    var payload = Object.assign({ correlationId: headers["X-Correlation-Id"] }, body || {});\n' +
+    '    try {\n' +
+    '      var res = await fetch(api(path), {\n' +
+    '        method: "POST",\n' +
+    '        credentials: "same-origin",\n' +
+    '        headers: headers,\n' +
+    '        body: JSON.stringify(payload)\n' +
+    '      });\n' +
+    '      var text = await res.text();\n' +
+    '      var json = null;\n' +
+    '      try { json = text ? JSON.parse(text) : {}; } catch (e) { json = { raw: text }; }\n' +
+    '      if (res.ok) clearSticky();\n' +
+    '      return { ok: res.ok, status: res.status, json: json, headers: headers, latencyMs: 0 };\n' +
+    '    } catch (err) {\n' +
+    '      if (retryUnknown) {\n' +
+    '        return postJson(path, body, false);\n' +
+    '      }\n' +
+    '      throw err;\n' +
+    '    }\n' +
+    '  }\n' +
+    '  async function mintSession(token) {\n' +
+    '    var res = await fetch(api("/v1/console/session"), {\n' +
+    '      method: "POST",\n' +
+    '      credentials: "same-origin",\n' +
+    '      headers: { "Content-Type": "application/json" },\n' +
+    '      body: JSON.stringify({ token: token })\n' +
+    '    });\n' +
+    '    return res;\n' +
+    '  }\n' +
+    '  async function probeHealth() {\n' +
+    '    var res = await fetch(api("/health"), { credentials: "same-origin" });\n' +
+    '    if (res.status === 401) return null;\n' +
+    '    if (!res.ok) throw new Error("health_" + res.status);\n' +
+    '    return res.json();\n' +
+    '  }\n' +
+    '  function renderHealth(h) {\n' +
+    '    state.lastHealthAt = Date.now();\n' +
+    '    $("connCaption").textContent = "Connection: Connected";\n' +
+    '    var open = h && h.qwenCircuit && h.qwenCircuit.open;\n' +
+    '    $("circuitCaption").textContent = "Qwen circuit: " + (open ? "open" : "closed");\n' +
+    '    var pools = (h && h.pools) || {};\n' +
+    '    $("poolCaption").textContent = "In flight: " + String(pools.inFlight == null ? "?" : pools.inFlight);\n' +
+    '    var jira = (h && h.jira) || {};\n' +
+    '    state.jiraConfigured = Boolean(jira.configured);\n' +
+    '    if ($("jiraHealthCaption")) {\n' +
+    '      $("jiraHealthCaption").textContent = state.jiraConfigured\n' +
+    '        ? ("Jira status: configured for " + ((jira.allowedProjects || ["GW"]).join(", ")))\n' +
+    '        : "Jira status: not configured on claw-vm";\n' +
+    '    }\n' +
+    '  }\n' +
+    '  function markStale() {\n' +
+    '    if (!state.lastHealthAt) {\n' +
+    '      $("connCaption").textContent = "Connection: Reconnecting";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("connCaption").textContent = (Date.now() - state.lastHealthAt > 25000) ? "Connection: Stale" : "Connection: Connected";\n' +
+    '  }\n' +
+    '  function connectSse() {\n' +
+    '    if (state.sse) { try { state.sse.close(); } catch (e) {} }\n' +
+    '    try {\n' +
+    '      state.sse = new EventSource(api("/v1/events"), { withCredentials: true });\n' +
+    '    } catch (e) {\n' +
+    '      $("connCaption").textContent = "Connection: Reconnecting";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    state.sse.addEventListener("connected", function () {\n' +
+    '      $("connCaption").textContent = "Connection: Connected";\n' +
+    '    });\n' +
+    '    state.sse.addEventListener("reef.turn.committed", function (ev) {\n' +
+    '      var data = {};\n' +
+    '      try { data = JSON.parse(ev.data); } catch (e) {}\n' +
+    '      setStatus("Reef turn committed. History 8812 then cache 8811. historyId " + (data.historyId || ""));\n' +
+    '    });\n' +
+    '    state.sse.addEventListener("drive.asset.saved", function (ev) {\n' +
+    '      var data = {};\n' +
+    '      try { data = JSON.parse(ev.data); } catch (e) {}\n' +
+    '      setStatus("Drive asset saved: " + (data.relativePath || data.driveUri || ""));\n' +
+    '    });\n' +
+    '    ["jira.issue.created", "jira.issue.commented", "jira.issue.transitioned", "jira.gem.reviewed"].forEach(function (evtName) {\n' +
+    '      state.sse.addEventListener(evtName, function () {\n' +
+    '        if (state.surface !== "jira") return;\n' +
+    '        if (state.jiraIssueKey) openJiraTicket(state.jiraIssueKey);\n' +
+    '        else refreshJiraBoard();\n' +
+    '      });\n' +
+    '    });\n' +
+    '    state.sse.onerror = function () {\n' +
+    '      $("connCaption").textContent = "Connection: Reconnecting";\n' +
+    '    };\n' +
+    '  }\n' +
+    '  function applyModeDefaults() {\n' +
+    '    if (state.mode === "CHAT") state.route = "query";\n' +
+    '    if (state.mode === "DEV") state.route = "fanout";\n' +
+    '    if (state.mode === "DOCS") state.route = "fanout";\n' +
+    '    if (state.mode === "RESEARCH") state.route = "fanout";\n' +
+    '    if (state.mode === "IMAGE / VIDEO") state.route = "images";\n' +
+    '    if (state.mode === "DEV") state.legs = ["qwen"];\n' +
+    '    if (state.mode === "DOCS") state.legs = ["gemini"];\n' +
+    '    if (state.mode === "RESEARCH") state.legs = ["grok", "browser"];\n' +
+    '    $("autoShape").checked = defaultShaperOn();\n' +
+    '    $("autoShape").disabled = shouldBypassShaper();\n' +
+    '    $("btnShapePreview").disabled = shouldBypassShaper();\n' +
+    '    $("shaperCaption").textContent = shouldBypassShaper()\n' +
+    '      ? "Shaper hard-bypassed for Grok image prompts."\n' +
+    '      : (defaultShaperOn() ? "Shaper default on for this mode." : "Shaper default off. Raw pass-through for chat.");\n' +
+    '    renderChrome();\n' +
+    '  }\n' +
+    '  function pill(label, pressed, onClick, extraClass) {\n' +
+    '    var b = document.createElement("button");\n' +
+    '    b.type = "button";\n' +
+    '    b.className = "pill tap" + (extraClass ? (" " + extraClass) : "");\n' +
+    '    b.textContent = label;\n' +
+    '    b.setAttribute("aria-pressed", pressed ? "true" : "false");\n' +
+    '    b.addEventListener("click", onClick);\n' +
+    '    return b;\n' +
+    '  }\n' +
+    '  function jiraErrorText(err) {\n' +
+    '    if (err === "jira_unconfigured") return "Jira is not configured on claw-vm.";\n' +
+    '    if (err === "jira_base_url_invalid") return "The Jira base URL was rejected.";\n' +
+    '    if (err === "jira_project_forbidden") return "That ticket is outside the allowed Jira projects.";\n' +
+    '    if (err === "csrf_rejected") return "The request was blocked by the console CSRF check.";\n' +
+    '    return err || "The Jira request failed.";\n' +
+    '  }\n' +
+    '  function relativeUpdated(iso) {\n' +
+    '    var t = Date.parse(iso || "");\n' +
+    '    if (!t) return "updated time unknown";\n' +
+    '    var delta = Math.max(0, Date.now() - t);\n' +
+    '    var mins = Math.round(delta / 60000);\n' +
+    '    if (mins < 1) return "updated just now";\n' +
+    '    if (mins < 60) return "updated " + mins + " min ago";\n' +
+    '    var hours = Math.round(mins / 60);\n' +
+    '    if (hours < 48) return "updated " + hours + " h ago";\n' +
+    '    return "updated " + Math.round(hours / 24) + " d ago";\n' +
+    '  }\n' +
+    '  async function getJson(path) {\n' +
+    '    var res = await fetch(api(path), { credentials: "same-origin" });\n' +
+    '    var text = await res.text();\n' +
+    '    var json = null;\n' +
+    '    try { json = text ? JSON.parse(text) : {}; } catch (e) { json = { raw: text }; }\n' +
+    '    return { ok: res.ok, status: res.status, json: json };\n' +
+    '  }\n' +
+    '  function applySurface() {\n' +
+    '    var jiraOn = state.surface === "jira";\n' +
+    '    $("jiraBoardCard").classList.toggle("hidden", !jiraOn || Boolean(state.jiraIssueKey));\n' +
+    '    $("jiraTicketCard").classList.toggle("hidden", !jiraOn || !state.jiraIssueKey);\n' +
+    '    $("modeCard").classList.toggle("hidden", jiraOn);\n' +
+    '    if (jiraOn) {\n' +
+    '      $("fanoutCard").classList.add("hidden");\n' +
+    '      $("crCard").classList.add("hidden");\n' +
+    '      $("imageCard").classList.add("hidden");\n' +
+    '      $("driveCard").classList.add("hidden");\n' +
+    '      $("composerCard").classList.add("hidden");\n' +
+    '    }\n' +
+    '  }\n' +
+    '  async function refreshJiraBoard() {\n' +
+    '    if (!state.jiraConfigured) {\n' +
+    '      $("jiraIssueList").innerHTML = "";\n' +
+    '      $("jiraBoardStatus").textContent = "Jira is not configured on claw-vm.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("jiraBoardStatus").textContent = "Loading GW tickets.";\n' +
+    '    var qs = "/v1/jira/issues?project=GW&limit=25";\n' +
+    '    if (state.jiraFilter && state.jiraFilter !== "All") qs += "&statusCategory=" + encodeURIComponent(state.jiraFilter);\n' +
+    '    var listed = await getJson(qs);\n' +
+    '    var host = $("jiraIssueList");\n' +
+    '    host.innerHTML = "";\n' +
+    '    if (!listed.ok) {\n' +
+    '      $("jiraBoardStatus").textContent = jiraErrorText(listed.json && listed.json.error) || "Could not load Jira tickets.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    ((listed.json && listed.json.issues) || []).forEach(function (issue) {\n' +
+    '      var btn = document.createElement("button");\n' +
+    '      btn.type = "button";\n' +
+    '      btn.className = "issueCard tap";\n' +
+    '      var meta = document.createElement("div");\n' +
+    '      meta.className = "issueMeta";\n' +
+    '      var badge = document.createElement("span");\n' +
+    '      badge.className = "badge";\n' +
+    '      badge.textContent = issue.key;\n' +
+    '      var status = document.createElement("span");\n' +
+    '      status.className = "badge";\n' +
+    '      status.textContent = issue.status || "Unknown";\n' +
+    '      meta.appendChild(badge);\n' +
+    '      meta.appendChild(status);\n' +
+    '      var summary = document.createElement("strong");\n' +
+    '      summary.textContent = issue.summary || "(no summary)";\n' +
+    '      var when = document.createElement("span");\n' +
+    '      when.className = "muted";\n' +
+    '      when.textContent = relativeUpdated(issue.updated);\n' +
+    '      btn.appendChild(meta);\n' +
+    '      btn.appendChild(summary);\n' +
+    '      btn.appendChild(when);\n' +
+    '      btn.addEventListener("click", function () { openJiraTicket(issue.key); });\n' +
+    '      host.appendChild(btn);\n' +
+    '    });\n' +
+    '    $("jiraBoardStatus").textContent = "GW board refreshed.";\n' +
+    '  }\n' +
+    '  function renderJiraTicket(issue) {\n' +
+    '    state.jiraIssue = issue;\n' +
+    '    state.jiraIssueKey = issue.key;\n' +
+    '    $("jiraTicketTitle").textContent = issue.key + " · " + (issue.summary || "");\n' +
+    '    $("jiraTicketMeta").textContent = (issue.status || "") + " · " + relativeUpdated(issue.updated);\n' +
+    '    $("jiraTicketDescription").textContent = issue.description || "(no description)";\n' +
+    '    var comments = $("jiraCommentList");\n' +
+    '    comments.innerHTML = "";\n' +
+    '    (issue.comments || []).forEach(function (c) {\n' +
+    '      var block = document.createElement("article");\n' +
+    '      block.className = "turn";\n' +
+    '      var h = document.createElement("h3");\n' +
+    '      h.textContent = (c.author || "Unknown") + " · " + (c.created || "");\n' +
+    '      var pre = document.createElement("pre");\n' +
+    '      pre.textContent = c.body || "";\n' +
+    '      block.appendChild(h);\n' +
+    '      block.appendChild(pre);\n' +
+    '      comments.appendChild(block);\n' +
+    '    });\n' +
+    '    var pills = $("jiraTransitionPills");\n' +
+    '    pills.innerHTML = "";\n' +
+    '    (issue.transitions || []).forEach(function (tr) {\n' +
+    '      pills.appendChild(pill(tr.name || tr.to || tr.id, false, function () { runJiraTransition(tr); }));\n' +
+    '    });\n' +
+    '    $("btnGemPost").textContent = "Post Gem Verdict to " + issue.key;\n' +
+    '    applySurface();\n' +
+    '  }\n' +
+    '  async function openJiraTicket(issueKey) {\n' +
+    '    $("jiraTicketStatus").textContent = "Loading " + issueKey + ".";\n' +
+    '    var got = await getJson("/v1/jira/issues/" + encodeURIComponent(issueKey));\n' +
+    '    if (!got.ok) {\n' +
+    '      $("jiraBoardStatus").textContent = jiraErrorText(got.json && got.json.error) || "Could not open ticket.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    renderJiraTicket(got.json);\n' +
+    '    $("jiraTicketStatus").textContent = "Ticket loaded.";\n' +
+    '  }\n' +
+    '  async function runJiraTransition(tr) {\n' +
+    '    $("jiraTicketStatus").textContent = "Moving ticket.";\n' +
+    '    var r = await postJson("/v1/jira/issues/" + encodeURIComponent(state.jiraIssueKey) + "/transition", {\n' +
+    '      transitionId: tr.id\n' +
+    '    }, true);\n' +
+    '    if (!r.ok) {\n' +
+    '      $("jiraTicketStatus").textContent = (r.json && r.json.error) || "Transition failed.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    await openJiraTicket(state.jiraIssueKey);\n' +
+    '  }\n' +
+    '  function renderChrome() {\n' +
+    '    var surfaceHost = $("surfacePills");\n' +
+    '    surfaceHost.innerHTML = "";\n' +
+    '    surfaceHost.appendChild(pill("Console", state.surface === "console", function () {\n' +
+    '      state.surface = "console";\n' +
+    '      state.jiraIssueKey = "";\n' +
+    '      renderChrome();\n' +
+    '    }));\n' +
+    '    surfaceHost.appendChild(pill("JIRA (GW)", state.surface === "jira", function () {\n' +
+    '      state.surface = "jira";\n' +
+    '      state.jiraIssueKey = "";\n' +
+    '      renderChrome();\n' +
+    '      refreshJiraBoard();\n' +
+    '    }));\n' +
+    '    var filterHost = $("jiraFilterPills");\n' +
+    '    filterHost.innerHTML = "";\n' +
+    '    ["All", "To Do", "In Progress", "Done"].forEach(function (label) {\n' +
+    '      filterHost.appendChild(pill(label, state.jiraFilter === label, function () {\n' +
+    '        state.jiraFilter = label;\n' +
+    '        renderChrome();\n' +
+    '        refreshJiraBoard();\n' +
+    '      }));\n' +
+    '    });\n' +
+    '    var modeHost = $("modePills");\n' +
+    '    modeHost.innerHTML = "";\n' +
+    '    MODES.forEach(function (m) {\n' +
+    '      modeHost.appendChild(pill(m, state.mode === m, function () { state.mode = m; applyModeDefaults(); }));\n' +
+    '    });\n' +
+    '    var routeHost = $("routePills");\n' +
+    '    routeHost.innerHTML = "";\n' +
+    '    ROUTES.forEach(function (r) {\n' +
+    '      routeHost.appendChild(pill(r.label, state.route === r.id, function () {\n' +
+    '        state.route = r.id;\n' +
+    '        if (r.id === "images") state.mode = "IMAGE / VIDEO";\n' +
+    '        $("autoShape").checked = defaultShaperOn();\n' +
+    '        $("autoShape").disabled = shouldBypassShaper();\n' +
+    '        $("btnShapePreview").disabled = shouldBypassShaper();\n' +
+    '        renderChrome();\n' +
+    '      }));\n' +
+    '    });\n' +
+    '    $("fanoutCard").classList.toggle("hidden", state.route !== "fanout");\n' +
+    '    $("crCard").classList.toggle("hidden", state.route !== "cr");\n' +
+    '    $("imageCard").classList.toggle("hidden", state.route !== "images");\n' +
+    '    $("driveCard").classList.toggle("hidden", state.route !== "drive");\n' +
+    '    $("composerCard").classList.toggle("hidden", state.surface === "jira" || state.route === "drive" || state.route === "cr");\n' +
+    '    var legHost = $("legPills");\n' +
+    '    legHost.innerHTML = "";\n' +
+    '    LEGS.forEach(function (leg) {\n' +
+    '      var on = state.legs.indexOf(leg) !== -1;\n' +
+    '      legHost.appendChild(pill(leg, on, function () {\n' +
+    '        if (on) state.legs = state.legs.filter(function (x) { return x !== leg; });\n' +
+    '        else state.legs = state.legs.concat([leg]);\n' +
+    '        renderChrome();\n' +
+    '      }, "leg"));\n' +
+    '    });\n' +
+    '    var presetHost = $("presetPills");\n' +
+    '    presetHost.innerHTML = "";\n' +
+    '    PRESETS.forEach(function (p) {\n' +
+    '      presetHost.appendChild(pill(p.label, false, function () { state.legs = p.legs.slice(); renderChrome(); }));\n' +
+    '    });\n' +
+    '    $("browserFields").classList.toggle("hidden", state.legs.indexOf("browser") === -1);\n' +
+    '    applySurface();\n' +
+    '    var perHost = $("perLegFields");\n' +
+    '    perHost.innerHTML = "";\n' +
+    '    if ($("perLegToggle").checked) {\n' +
+    '      perHost.classList.remove("hidden");\n' +
+    '      state.legs.forEach(function (leg) {\n' +
+    '        var lab = document.createElement("label");\n' +
+    '        lab.textContent = "Prompt override for " + leg;\n' +
+    '        var inp = document.createElement("textarea");\n' +
+    '        inp.id = "legPrompt_" + leg;\n' +
+    '        lab.appendChild(inp);\n' +
+    '        perHost.appendChild(lab);\n' +
+    '      });\n' +
+    '    } else {\n' +
+    '      perHost.classList.add("hidden");\n' +
+    '    }\n' +
+    '  }\n' +
+    '  function addTurn(title, body, meta) {\n' +
+    '    var card = document.createElement("article");\n' +
+    '    card.className = "turn";\n' +
+    '    var h = document.createElement("h3");\n' +
+    '    h.textContent = title;\n' +
+    '    var pre = document.createElement("pre");\n' +
+    '    pre.textContent = body;\n' +
+    '    card.appendChild(h);\n' +
+    '    card.appendChild(pre);\n' +
+    '    if (meta && meta.imageUrl) {\n' +
+    '      var img = document.createElement("img");\n' +
+    '      img.className = "preview";\n' +
+    '      img.alt = "Rendered image preview";\n' +
+    '      img.src = meta.imageUrl;\n' +
+    '      card.appendChild(img);\n' +
+    '    }\n' +
+    '    if (meta && meta.driveUri) {\n' +
+    '      var a = document.createElement("a");\n' +
+    '      a.href = meta.driveUri;\n' +
+    '      a.rel = "noreferrer";\n' +
+    '      a.textContent = meta.driveUri;\n' +
+    '      card.appendChild(a);\n' +
+    '    }\n' +
+    '    var insp = document.createElement("details");\n' +
+    '    var sum = document.createElement("summary");\n' +
+    '    sum.textContent = "Wire and provenance inspector";\n' +
+    '    var dump = document.createElement("pre");\n' +
+    '    dump.textContent = JSON.stringify(meta || {}, null, 2);\n' +
+    '    insp.appendChild(sum);\n' +
+    '    insp.appendChild(dump);\n' +
+    '    card.appendChild(insp);\n' +
+    '    $("turnList").insertBefore(card, $("turnList").firstChild);\n' +
+    '  }\n' +
+    '  async function requestShape(raw) {\n' +
+    '    if (shouldBypassShaper()) return raw;\n' +
+    '    $("shaperCaption").textContent = "Shaping request.";\n' +
+    '    var result = await postJson("/v1/shape", { rawInput: raw }, false);\n' +
+    '    if (!result.ok) {\n' +
+    '      $("shaperCaption").textContent = "Shaper unavailable. Raw text is unchanged.";\n' +
+    '      return raw;\n' +
+    '    }\n' +
+    '    state.shaped = String((result.json && result.json.shaped) || raw);\n' +
+    '    $("shapeText").textContent = state.shaped;\n' +
+    '    $("shapePreview").classList.remove("hidden");\n' +
+    '    $("shaperCaption").textContent = "Shaped preview ready.";\n' +
+    '    return state.shaped;\n' +
+    '  }\n' +
+    '  function scheduleShape() {\n' +
+    '    if (shouldBypassShaper() || !$("autoShape").checked) return;\n' +
+    '    if (state.shapeTimer) clearTimeout(state.shapeTimer);\n' +
+    '    state.shapeTimer = setTimeout(function () {\n' +
+    '      var raw = $("composer").value.trim();\n' +
+    '      if (raw) requestShape(raw);\n' +
+    '    }, 350);\n' +
+    '  }\n' +
+    '  function saveDriveSpec(pathId, mimeId, legId) {\n' +
+    '    var relativePath = $(pathId).value.trim();\n' +
+    '    if (!relativePath) return null;\n' +
+    '    var spec = { relativePath: relativePath, mimeType: ($(mimeId) && $(mimeId).value.trim()) || "text/plain" };\n' +
+    '    if (legId && $(legId) && $(legId).value.trim()) spec.leg = $(legId).value.trim();\n' +
+    '    return spec;\n' +
+    '  }\n' +
+    '  async function sendCurrent(kind) {\n' +
+    '    var raw = $("composer").value.trim();\n' +
+    '    var text = raw;\n' +
+    '    if (kind === "wrapped") text = state.shaped || raw;\n' +
+    '    if (kind === "auto" && !shouldBypassShaper() && $("autoShape").checked && state.shaped) text = state.shaped;\n' +
+    '    if (shouldBypassShaper()) text = raw;\n' +
+    '    $("sendStatus").textContent = "Sending.";\n' +
+    '    var t0 = Date.now();\n' +
+    '    try {\n' +
+    '      if (state.route === "query") {\n' +
+    '        var q = await postJson("/query", { query: text, subjects: parseSubjects($("subjects").value) }, true);\n' +
+    '        addTurn("Abby reply", (q.json && q.json.reply) || JSON.stringify(q.json), {\n' +
+    '          correlationId: q.headers["X-Correlation-Id"],\n' +
+    '          clientRequestId: q.headers["X-Client-Request-Id"],\n' +
+    '          historyId: q.json && q.json.reef && q.json.reef.historyId,\n' +
+    '          fallbackUsed: q.json && q.json.fallbackUsed,\n' +
+    '          subjectCount: q.json && q.json.reef && q.json.reef.subjectCount,\n' +
+    '          latencyMs: Date.now() - t0,\n' +
+    '          response: q.json\n' +
+    '        });\n' +
+    '      } else if (state.route === "fanout") {\n' +
+    '        var branches = {};\n' +
+    '        state.legs.forEach(function (leg) {\n' +
+    '          var spec = { prompt: text };\n' +
+    '          var ov = $("legPrompt_" + leg);\n' +
+    '          if ($("perLegToggle").checked && ov && ov.value.trim()) spec.prompt = ov.value.trim();\n' +
+    '          if (leg === "browser") {\n' +
+    '            spec.start_url = $("startUrl").value.trim() || "https://example.com";\n' +
+    '            if ($("browserGoal").value.trim()) spec.goal = $("browserGoal").value.trim();\n' +
+    '          }\n' +
+    '          if (leg === "qwen" && $("qwenUnconstrained").checked) spec.maxTokens = null;\n' +
+    '          branches[leg] = spec;\n' +
+    '        });\n' +
+    '        var body = {\n' +
+    '          query: text,\n' +
+    '          legs: state.legs.slice(),\n' +
+    '          branches: branches,\n' +
+    '          subjects: parseSubjects($("subjects").value)\n' +
+    '        };\n' +
+    '        if ($("maxTokens").value) body.maxTokens = Number($("maxTokens").value);\n' +
+    '        if ($("saveDriveToggle").checked) body.saveToDrive = saveDriveSpec("drivePath", "driveMime", "driveLeg");\n' +
+    '        var f = await postJson("/fanout", body, true);\n' +
+    '        var lines = ((f.json && f.json.branches) || []).map(function (b) {\n' +
+    '          return b.leg + " · " + b.status + " · " + b.durationMs + " ms\\n" + (b.ok ? b.reply : b.error);\n' +
+    '        }).join("\\n\\n");\n' +
+    '        addTurn("Fan-out branches", lines || JSON.stringify(f.json), {\n' +
+    '          correlationId: f.headers["X-Correlation-Id"],\n' +
+    '          clientRequestId: f.headers["X-Client-Request-Id"],\n' +
+    '          historyId: f.json && f.json.reef && f.json.reef.historyId,\n' +
+    '          latencyMs: Date.now() - t0,\n' +
+    '          driveUri: f.json && f.json.driveAsset && f.json.driveAsset.driveUri,\n' +
+    '          response: f.json\n' +
+    '        });\n' +
+    '      } else if (state.route === "images") {\n' +
+    '        var imgBody = { prompt: raw, aspectRatio: $("imgAspect").value, subjects: parseSubjects($("subjects").value) };\n' +
+    '        if ($("imgSaveToggle").checked && $("imgDrivePath").value.trim()) {\n' +
+    '          imgBody.saveToDrive = { relativePath: $("imgDrivePath").value.trim(), mimeType: "image/jpeg" };\n' +
+    '        }\n' +
+    '        var im = await postJson("/v1/images/grok", imgBody, true);\n' +
+    '        addTurn("Grok image", (im.json && (im.json.url || im.json.error)) || JSON.stringify(im.json), {\n' +
+    '          correlationId: im.headers["X-Correlation-Id"],\n' +
+    '          clientRequestId: im.headers["X-Client-Request-Id"],\n' +
+    '          historyId: im.json && im.json.reef && im.json.reef.historyId,\n' +
+    '          latencyMs: Date.now() - t0,\n' +
+    '          imageUrl: im.json && im.json.url,\n' +
+    '          driveUri: im.json && im.json.driveAsset && im.json.driveAsset.driveUri,\n' +
+    '          response: im.json\n' +
+    '        });\n' +
+    '      }\n' +
+    '      $("sendStatus").textContent = "Turn finished.";\n' +
+    '    } catch (err) {\n' +
+    '      $("sendStatus").textContent = "The request outcome is unknown. A retry will reuse the same request identifiers.";\n' +
+    '    }\n' +
+    '  }\n' +
+    '  async function sendCr() {\n' +
+    '    $("sendStatus").textContent = "Running CR workflow.";\n' +
+    '    var t0 = Date.now();\n' +
+    '    var body = {\n' +
+    '      cr: $("crText").value,\n' +
+    '      requirement: $("crReq").value,\n' +
+    '      repair: $("crRepair").checked,\n' +
+    '      subjects: parseSubjects($("crSubjects").value)\n' +
+    '    };\n' +
+    '    if (state.jiraIssueKey) body.jiraIssueKey = state.jiraIssueKey;\n' +
+    '    if ($("crQwenTokens").value) body.qwenMaxTokens = Number($("crQwenTokens").value);\n' +
+    '    if ($("crSaveToggle").checked && $("crDrivePath").value.trim()) {\n' +
+    '      body.saveToDrive = { relativePath: $("crDrivePath").value.trim(), mimeType: "text/plain" };\n' +
+    '    }\n' +
+    '    var r = await postJson("/v1/workflows/cr", body, true);\n' +
+    '    var j = r.json || {};\n' +
+    '    var summary = "workflowStatus: " + (j.workflowStatus || r.status) + "\\nrepairUsed: " + String(j.repairUsed);\n' +
+    '    addTurn("CR workflow", summary, {\n' +
+    '      correlationId: r.headers["X-Correlation-Id"],\n' +
+    '      clientRequestId: r.headers["X-Client-Request-Id"],\n' +
+    '      historyId: j.reef && j.reef.historyId,\n' +
+    '      latencyMs: Date.now() - t0,\n' +
+    '      driveUri: j.driveAsset && j.driveAsset.driveUri,\n' +
+    '      response: j\n' +
+    '    });\n' +
+    '    $("sendStatus").textContent = "CR workflow finished.";\n' +
+    '  }\n' +
+    '  function readFileAsPayload(file) {\n' +
+    '    return new Promise(function (resolve, reject) {\n' +
+    '      if (file.size > MAX_ASSET) {\n' +
+    '        reject(new Error("asset_too_large"));\n' +
+    '        return;\n' +
+    '      }\n' +
+    '      var reader = new FileReader();\n' +
+    '      reader.onload = function () {\n' +
+    '        var s = String(reader.result || "");\n' +
+    '        var comma = s.indexOf(",");\n' +
+    '        resolve({ contentBase64: comma >= 0 ? s.slice(comma + 1) : s, mimeType: file.type || "application/octet-stream" });\n' +
+    '      };\n' +
+    '      reader.onerror = function () { reject(new Error("file_read_failed")); };\n' +
+    '      reader.readAsDataURL(file);\n' +
+    '    });\n' +
+    '  }\n' +
+    '  async function sendDrive() {\n' +
+    '    var file = $("driveFile").files && $("driveFile").files[0];\n' +
+    '    var body = {\n' +
+    '      relativePath: $("directDrivePath").value.trim(),\n' +
+    '      mimeType: $("directDriveMime").value.trim() || "text/plain",\n' +
+    '      description: $("directDriveDesc").value.trim(),\n' +
+    '      subjects: parseSubjects($("directDriveSubjects").value),\n' +
+    '      sourceRoute: "mobile_web_console"\n' +
+    '    };\n' +
+    '    if (file) {\n' +
+    '      if (file.size > MAX_ASSET) {\n' +
+    '        $("sendStatus").textContent = "That file is larger than the 25 MB cap.";\n' +
+    '        return;\n' +
+    '      }\n' +
+    '      var packed = await readFileAsPayload(file);\n' +
+    '      body.contentBase64 = packed.contentBase64;\n' +
+    '      if (file.type) body.mimeType = file.type;\n' +
+    '    } else {\n' +
+    '      body.content = $("driveText").value;\n' +
+    '      if (body.content.length > MAX_ASSET) {\n' +
+    '        $("sendStatus").textContent = "That text is larger than the 25 MB cap.";\n' +
+    '        return;\n' +
+    '      }\n' +
+    '    }\n' +
+    '    var r = await postJson("/v1/assets/drive", body, true);\n' +
+    '    addTurn("Drive upload", (r.json && (r.json.driveUri || r.json.error)) || JSON.stringify(r.json), {\n' +
+    '      correlationId: r.headers["X-Correlation-Id"],\n' +
+    '      clientRequestId: r.headers["X-Client-Request-Id"],\n' +
+    '      historyId: r.json && r.json.reef && r.json.reef.historyId,\n' +
+    '      driveUri: r.json && r.json.driveUri,\n' +
+    '      response: r.json\n' +
+    '    });\n' +
+    '  }\n' +
+    '  async function bootUnlocked() {\n' +
+    '    showConsole();\n' +
+    '    applyModeDefaults();\n' +
+    '    try {\n' +
+    '      var h = await probeHealth();\n' +
+    '      if (!h) { showUnlock("Session expired. Paste the edge token again."); return; }\n' +
+    '      renderHealth(h);\n' +
+    '      connectSse();\n' +
+    '      setStatus("Console unlocked.");\n' +
+    '    } catch (e) {\n' +
+    '      $("connCaption").textContent = "Connection: Reconnecting";\n' +
+    '    }\n' +
+    '  }\n' +
+    '  async function boot() {\n' +
+    '    var hash = String(window.location.hash || "");\n' +
+    '    if (hash.indexOf("#pair=") === 0) {\n' +
+    '      var token = decodeURIComponent(hash.slice(6));\n' +
+    '      history.replaceState(null, "", window.location.pathname);\n' +
+    '      var minted = await mintSession(token);\n' +
+    '      token = "";\n' +
+    '      if (minted.ok) { await bootUnlocked(); return; }\n' +
+    '      showUnlock("Pairing failed. Paste the edge token to unlock.");\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    try {\n' +
+    '      var h = await probeHealth();\n' +
+    '      if (h) { await bootUnlocked(); return; }\n' +
+    '    } catch (e) {}\n' +
+    '    showUnlock("");\n' +
+    '  }\n' +
+    '  $("btnUnlock").addEventListener("click", async function () {\n' +
+    '    var token = $("tokenField").value;\n' +
+    '    $("tokenField").value = "";\n' +
+    '    var minted = await mintSession(token);\n' +
+    '    token = "";\n' +
+    '    if (!minted.ok) {\n' +
+    '      $("unlockStatus").textContent = minted.status === 429 ? "Too many attempts. Wait a minute and try again." : "That token was not accepted.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    await bootUnlocked();\n' +
+    '  });\n' +
+    '  $("btnLogout").addEventListener("click", async function () {\n' +
+    '    await fetch(api("/v1/console/logout"), {\n' +
+    '      method: "POST",\n' +
+    '      credentials: "same-origin",\n' +
+    '      headers: { "Content-Type": "application/json", "X-Abby-Csrf": "1" },\n' +
+    '      body: "{}"\n' +
+    '    });\n' +
+    '    if (state.sse) try { state.sse.close(); } catch (e) {}\n' +
+    '    showUnlock("Signed out.");\n' +
+    '  });\n' +
+    '  $("btnDrawer").addEventListener("click", function () {\n' +
+    '    $("optionsDrawer").classList.toggle("hidden");\n' +
+    '  });\n' +
+    '  $("perLegToggle").addEventListener("change", renderChrome);\n' +
+    '  $("saveDriveToggle").addEventListener("change", function () {\n' +
+    '    $("saveDriveFields").classList.toggle("hidden", !$("saveDriveToggle").checked);\n' +
+    '  });\n' +
+    '  $("composer").addEventListener("input", scheduleShape);\n' +
+    '  $("btnShapePreview").addEventListener("click", function () {\n' +
+    '    var raw = $("composer").value.trim();\n' +
+    '    if (raw) requestShape(raw);\n' +
+    '  });\n' +
+    '  $("btnSendWrapped").addEventListener("click", function () { sendCurrent("wrapped"); });\n' +
+    '  $("btnEditWrapped").addEventListener("click", function () {\n' +
+    '    if (state.shaped) $("composer").value = state.shaped;\n' +
+    '  });\n' +
+    '  $("btnSendRaw").addEventListener("click", function () { sendCurrent("raw"); });\n' +
+    '  $("btnSendRawAlways").addEventListener("click", function () { sendCurrent("raw"); });\n' +
+    '  $("btnSend").addEventListener("click", function () {\n' +
+    '    if (state.route === "cr") { sendCr(); return; }\n' +
+    '    if (state.route === "drive") { sendDrive(); return; }\n' +
+    '    sendCurrent("auto");\n' +
+    '  });\n' +
+    '  $("btnSendCr").addEventListener("click", function () { sendCr(); });\n' +
+    '  $("btnSendDrive").addEventListener("click", function () { sendDrive(); });\n' +
+    '  $("btnJiraRefresh").addEventListener("click", function () { refreshJiraBoard(); });\n' +
+    '  $("btnJiraNew").addEventListener("click", function () {\n' +
+    '    $("jiraCreateSheet").classList.toggle("hidden");\n' +
+    '  });\n' +
+    '  $("btnJiraCreate").addEventListener("click", async function () {\n' +
+    '    $("jiraBoardStatus").textContent = "Creating GW ticket.";\n' +
+    '    var r = await postJson("/v1/jira/issues", {\n' +
+    '      projectKey: "GW",\n' +
+    '      summary: $("jiraNewSummary").value.trim(),\n' +
+    '      description: $("jiraNewDescription").value,\n' +
+    '      issueType: "Task"\n' +
+    '    }, true);\n' +
+    '    if (!r.ok) {\n' +
+    '      $("jiraBoardStatus").textContent = jiraErrorText(r.json && r.json.error) || "Could not create ticket.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("jiraNewSummary").value = "";\n' +
+    '    $("jiraNewDescription").value = "";\n' +
+    '    $("jiraCreateSheet").classList.add("hidden");\n' +
+    '    await refreshJiraBoard();\n' +
+    '  });\n' +
+    '  $("btnJiraBack").addEventListener("click", function () {\n' +
+    '    state.jiraIssueKey = "";\n' +
+    '    state.jiraIssue = null;\n' +
+    '    state.jiraGemPreview = null;\n' +
+    '    $("jiraGemCard").classList.add("hidden");\n' +
+    '    applySurface();\n' +
+    '    refreshJiraBoard();\n' +
+    '  });\n' +
+    '  $("btnGemAudit").addEventListener("click", async function () {\n' +
+    '    $("jiraTicketStatus").textContent = "Running Gem audit preview.";\n' +
+    '    var r = await postJson("/v1/jira/issues/" + encodeURIComponent(state.jiraIssueKey) + "/gem-review", {\n' +
+    '      postToJira: false,\n' +
+    '      supplementaryContext: $("jiraGemNotes").value.trim(),\n' +
+    '      codeOrDiffSnippet: $("jiraGemNotes").value.trim()\n' +
+    '    }, true);\n' +
+    '    if (!r.ok) {\n' +
+    '      $("jiraTicketStatus").textContent = (r.json && r.json.error) || "Gem audit failed.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    state.jiraGemPreview = r.json;\n' +
+    '    $("jiraGemCard").classList.remove("hidden");\n' +
+    '    $("jiraGemVerdict").textContent = "Gem verdict: " + (r.json.verdict || "");\n' +
+    '    $("jiraGemBody").textContent = r.json.commentText || "";\n' +
+    '    $("btnGemPost").classList.remove("hidden");\n' +
+    '    $("jiraTicketStatus").textContent = "Gem preview ready.";\n' +
+    '  });\n' +
+    '  $("btnGemPost").addEventListener("click", async function () {\n' +
+    '    $("jiraTicketStatus").textContent = "Posting Gem verdict.";\n' +
+    '    var r;\n' +
+    '    if (state.jiraGemPreview && state.jiraGemPreview.commentText) {\n' +
+    '      r = await postJson("/v1/jira/issues/" + encodeURIComponent(state.jiraIssueKey) + "/comment", {\n' +
+    '        comment: state.jiraGemPreview.commentText\n' +
+    '      }, true);\n' +
+    '    } else {\n' +
+    '      r = await postJson("/v1/jira/issues/" + encodeURIComponent(state.jiraIssueKey) + "/gem-review", {\n' +
+    '        postToJira: true,\n' +
+    '        supplementaryContext: $("jiraGemNotes").value.trim(),\n' +
+    '        codeOrDiffSnippet: $("jiraGemNotes").value.trim()\n' +
+    '      }, true);\n' +
+    '    }\n' +
+    '    if (!r.ok) {\n' +
+    '      $("jiraTicketStatus").textContent = (r.json && r.json.error) || "Could not post Gem verdict.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("jiraTicketStatus").textContent = "Gem verdict posted to " + state.jiraIssueKey + ".";\n' +
+    '    await openJiraTicket(state.jiraIssueKey);\n' +
+    '  });\n' +
+    '  $("btnLoadCrGate").addEventListener("click", function () {\n' +
+    '    var issue = state.jiraIssue || {};\n' +
+    '    state.surface = "console";\n' +
+    '    state.mode = "DEV";\n' +
+    '    state.route = "cr";\n' +
+    '    $("crText").value = (issue.key || state.jiraIssueKey) + ": " + (issue.summary || "");\n' +
+    '    $("crReq").value = issue.description || "";\n' +
+    '    applyModeDefaults();\n' +
+    '    setStatus("Loaded " + (issue.key || state.jiraIssueKey) + " into the CR Gate.");\n' +
+    '  });\n' +
+    '  $("btnJiraComment").addEventListener("click", async function () {\n' +
+    '    var text = $("jiraQuickComment").value.trim();\n' +
+    '    if (!text) {\n' +
+    '      $("jiraTicketStatus").textContent = "Write a comment first.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    var r = await postJson("/v1/jira/issues/" + encodeURIComponent(state.jiraIssueKey) + "/comment", {\n' +
+    '      comment: "[SK • /ARC01] " + text\n' +
+    '    }, true);\n' +
+    '    if (!r.ok) {\n' +
+    '      $("jiraTicketStatus").textContent = (r.json && r.json.error) || "Comment failed.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("jiraQuickComment").value = "";\n' +
+    '    await openJiraTicket(state.jiraIssueKey);\n' +
+    '  });\n' +
+    '  setInterval(function () {\n' +
+    '    markStale();\n' +
+    '    if ($("consoleMain").classList.contains("hidden")) return;\n' +
+    '    probeHealth().then(function (h) { if (h) renderHealth(h); }).catch(function () {\n' +
+    '      $("connCaption").textContent = "Connection: Reconnecting";\n' +
+    '    });\n' +
+    '  }, 15000);\n' +
+    '  boot();\n' +
+    '})();\n' +
+    '</script>\n' +
+    '</body>\n' +
+    '</html>\n';
+}
+
+module.exports = {
+  CONSOLE_CSP: CONSOLE_CSP,
+  CONSOLE_THEME: CONSOLE_THEME,
+  consoleSecurityHeaders: consoleSecurityHeaders,
+  shouldBypassShaper: shouldBypassShaper,
+  defaultShaperEnabled: defaultShaperEnabled,
+  buildManifest: buildManifest,
+  buildConsoleHtml: buildConsoleHtml
+};

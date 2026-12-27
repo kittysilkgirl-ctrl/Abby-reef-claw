@@ -189,7 +189,7 @@ async function runTests() {
     assert.strictEqual(passBody.codeArtifact.indexOf('```'), -1, 'SINGLE_FILE_CODE must unwrap outer Markdown code fences');
     assert.ok(passBody.codeArtifact.startsWith('import numpy as np'));
 
-    // Scenario 2: /fanout also omits max_tokens on local Qwen while capping cloud Gemini at 1024
+    // Scenario 2: /fanout also omits max_tokens on local Qwen while capping cloud Gemini at the D-058 default
     qwenBodies.length = 0;
     geminiBodies.length = 0;
     qwenQueue = [{ content: '<think>ok</think>Qwen unconstrained fanout reply.' }];
@@ -205,7 +205,7 @@ async function runTests() {
     })).json();
     assert.strictEqual(fanBody.branches.find(function (b) { return b.leg === 'qwen'; }).ok, true);
     assert.strictEqual('max_tokens' in qwenBodies[0], false, '/fanout must also omit max_tokens on local Qwen by default');
-    assert.strictEqual(geminiBodies[0].generationConfig.maxOutputTokens, 1024, 'Paid cloud leg keeps 1024 default on /fanout');
+    assert.strictEqual(geminiBodies[0].generationConfig.maxOutputTokens, 4096, 'Paid cloud leg keeps 4096 default on /fanout');
 
     // Scenario 3: Opt-in --repair (repair: true) recovers a Stage 3 gate rejection in 1 repair pass
     qwenBodies.length = 0;

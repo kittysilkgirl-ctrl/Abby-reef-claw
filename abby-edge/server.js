@@ -11,6 +11,19 @@ const {
   GrokImageError,
   createGrokImageService
 } = require('./grok_image.js');
+const {
+  consoleSecurityHeaders,
+  buildManifest,
+  buildConsoleHtml
+} = require('./console_ui.js');
+const {
+  JiraBridgeError,
+  validateJiraBaseUrl,
+  parseAllowedProjects,
+  parseIssueKey,
+  createJiraBridge,
+  textToAdfDoc
+} = require('./jira_bridge.js');
 
 const STOP_WORDS = new Set([
   'about', 'after', 'again', 'against', 'also', 'because', 'been', 'before', 'being', 'between', 'both',
@@ -49,6 +62,84 @@ function timingSafeEqualStr(a, b) {
     return false;
   }
   return crypto.timingSafeEqual(ab, bb);
+}
+
+function hmacSha256Hex(key, msg) {
+  return crypto.createHmac('sha256', String(key || '')).update(String(msg || ''), 'utf8').digest('hex');
+}
+
+function isLoopbackAddress(addr) {
+  const a = String(addr || '');
+  return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
+}
+
+function parseCookieHeader(header) {
+  const out = {};
+  String(header || '').split(';').forEach(function (part) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) return;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = v;
+  });
+  return out;
+}
+
+function normalisePath(pathname) {
+  const raw = String(pathname || '/');
+  if (raw.length > 1 && raw.charAt(raw.length - 1) === '/') return raw.slice(0, -1);
+  return raw || '/';
+}
+
+function isArc01HtmlPath(cleanPath) {
+  return normalisePath(cleanPath).toLowerCase() === '/arc01';
+}
+
+function isArc01ManifestPath(cleanPath) {
+  return normalisePath(cleanPath).toLowerCase() === '/arc01/manifest.json';
+}
+
+function isLegacyConsolePath(cleanPath) {
+  const p = normalisePath(cleanPath).toLowerCase();
+  return p === '/console' || p.indexOf('/console/') === 0;
+}
+
+function consoleMountPrefix(originalPathname) {
+  return /^\/abby-edge(\/|$)/i.test(String(originalPathname || '')) ? '/abby-edge' : '';
+}
+
+function localShapeFallback(rawInput) {
+  const text = String(rawInput || '').trim().replace(/\s+/g, ' ');
+  const first = text.slice(0, 180) || 'Carry out the requested work.';
+  return [
+    'TL;DR:',
+    first,
+    'Scope: preserve the original request without adding unstated work.',
+    '',
+    'FACTS:',
+    '- ' + (text.slice(0, 400) || 'The user supplied an empty request.'),
+    '',
+    'DIRECTIVES:',
+    '- Carry out the request exactly as stated.'
+  ].join('\n');
+}
+
+function shapedOutputLooksCanonical(text) {
+  const s = String(text || '');
+  return s.indexOf('TL;DR:') !== -1 && s.indexOf('FACTS:') !== -1 && s.indexOf('DIRECTIVES:') !== -1;
+}
+
+function originIsAllowed(originHeader) {
+  const origin = String(originHeader || '').trim();
+  if (!origin) return false;
+  if (origin === 'https://claw.codebabe.dev') return true;
+  try {
+    const u = new URL(origin);
+    const host = String(u.hostname || '').toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch (e) {
+    return false;
+  }
 }
 
 function clampInt(raw, fallback, minVal, maxVal) {
@@ -223,6 +314,10 @@ function buildConfig(env, overrides) {
     gatewayTimeoutMs: o.gatewayTimeoutMs || 45000,
     surrealTimeoutMs: o.surrealTimeoutMs || 5000,
     driveTimeoutMs: o.driveTimeoutMs || Number(e.ABBY_DRIVE_TIMEOUT_MS || 30000),
+    shapeTimeoutMs: o.shapeTimeoutMs || Number(e.ABBY_SHAPE_TIMEOUT_MS || 6000),
+    sessionTtlSec: o.sessionTtlSec || 2592000,
+    sessionFailMax: o.sessionFailMax || 5,
+    sessionFailWindowMs: o.sessionFailWindowMs || 60000,
     qwenConnectTimeoutMs: o.qwenConnectTimeoutMs || Number(e.ABBY_QWEN_CONNECT_MS || 2500),
     qwenCbThreshold: o.qwenCbThreshold || Number(e.ABBY_QWEN_CB_THRESHOLD || 2),
     qwenCbCooldownMs: o.qwenCbCooldownMs || Number(e.ABBY_QWEN_CB_COOLDOWN_MS || 60000),
@@ -250,6 +345,23 @@ function buildConfig(env, overrides) {
     driveApiBaseUrl: o.driveApiBaseUrl || e.ABBY_DRIVE_API_BASE_URL || 'https://www.googleapis.com/drive/v3',
     driveUploadBaseUrl: o.driveUploadBaseUrl || e.ABBY_DRIVE_UPLOAD_BASE_URL || 'https://www.googleapis.com/upload/drive/v3',
     driveStorageAdapter: o.driveStorageAdapter || null,
+    jiraBaseUrl: (function () {
+      const raw = o.jiraBaseUrl !== undefined ? o.jiraBaseUrl : (e.JIRA_BASE_URL || '');
+      const checked = validateJiraBaseUrl(raw);
+      return checked.ok ? checked.url : '';
+    })(),
+    jiraBaseUrlError: (function () {
+      const raw = o.jiraBaseUrl !== undefined ? o.jiraBaseUrl : (e.JIRA_BASE_URL || '');
+      const checked = validateJiraBaseUrl(raw);
+      return checked.ok ? '' : (checked.error || 'jira_base_url_invalid');
+    })(),
+    jiraEmail: o.jiraEmail !== undefined ? o.jiraEmail : (e.JIRA_EMAIL || ''),
+    jiraApiToken: o.jiraApiToken !== undefined ? o.jiraApiToken : (e.JIRA_API_TOKEN || ''),
+    jiraAllowedProjects: parseAllowedProjects(
+      o.jiraAllowedProjects !== undefined ? o.jiraAllowedProjects : (e.JIRA_ALLOWED_PROJECTS || 'GW')
+    ),
+    jiraTimeoutMs: o.jiraTimeoutMs || Number(e.ABBY_JIRA_TIMEOUT_MS || 15000),
+    jiraFetch: o.jiraFetch || null,
     nowFn: o.nowFn || Date.now,
     quietLogs: Boolean(o.quietLogs)
   };
@@ -282,11 +394,213 @@ function createEdgeApp(overrides) {
     logLine(status, correlationId, startedAt, extra);
   }
 
-  function authorised(req) {
+  const sessionFailByIp = new Map();
+
+  function bearerAuthorised(req) {
     if (!cfg.clientToken) return false;
     const h = req.headers.authorization || '';
     if (h.indexOf('Bearer ') !== 0) return false;
     return timingSafeEqualStr(h.slice(7), cfg.clientToken);
+  }
+
+  function mintConsoleSessionValue() {
+    const ts = Math.floor(cfg.nowFn() / 1000);
+    const mac = hmacSha256Hex(cfg.clientToken, 'abby-console-v1|' + ts);
+    return String(ts) + '.' + mac;
+  }
+
+  function verifyConsoleSessionValue(raw) {
+    if (!cfg.clientToken) return false;
+    const s = String(raw || '');
+    const dot = s.indexOf('.');
+    if (dot <= 0) return false;
+    const tsStr = s.slice(0, dot);
+    const mac = s.slice(dot + 1);
+    if (!/^\d{1,12}$/.test(tsStr) || !/^[a-f0-9]{64}$/i.test(mac)) return false;
+    const ts = Number(tsStr);
+    const nowSec = Math.floor(cfg.nowFn() / 1000);
+    if (ts > nowSec + 60) return false;
+    if ((nowSec - ts) > cfg.sessionTtlSec) return false;
+    const expected = hmacSha256Hex(cfg.clientToken, 'abby-console-v1|' + tsStr);
+    return timingSafeEqualStr(mac.toLowerCase(), expected);
+  }
+
+  function cookieAuthorised(req) {
+    const cookies = parseCookieHeader(req.headers.cookie);
+    return verifyConsoleSessionValue(cookies.abby_session);
+  }
+
+  function requestIsHttps(req) {
+    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    if (proto === 'https') return true;
+    const host = String(req.headers.host || '').toLowerCase();
+    return host.indexOf('claw.codebabe.dev') !== -1;
+  }
+
+  function shouldSetSecureCookie(req) {
+    if (requestIsHttps(req)) return true;
+    const remote = req.socket && req.socket.remoteAddress;
+    return !isLoopbackAddress(remote);
+  }
+
+  function buildSessionCookie(req, value, maxAge) {
+    const parts = [
+      'abby_session=' + value,
+      'HttpOnly',
+      'SameSite=Strict',
+      'Path=/',
+      'Max-Age=' + String(maxAge)
+    ];
+    if (shouldSetSecureCookie(req)) parts.splice(2, 0, 'Secure');
+    return parts.join('; ');
+  }
+
+  function clientIp(req) {
+    const sock = (req.socket && req.socket.remoteAddress) || '';
+    if (isLoopbackAddress(sock)) {
+      const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+      if (xff) return xff;
+    }
+    return sock || 'unknown';
+  }
+
+  function sessionRateLimited(ip) {
+    const rec = sessionFailByIp.get(ip);
+    if (!rec) return false;
+    if ((cfg.nowFn() - rec.windowStart) >= cfg.sessionFailWindowMs) {
+      sessionFailByIp.delete(ip);
+      return false;
+    }
+    return rec.count >= cfg.sessionFailMax;
+  }
+
+  function recordSessionFailure(ip) {
+    const now = cfg.nowFn();
+    let rec = sessionFailByIp.get(ip);
+    if (!rec || (now - rec.windowStart) >= cfg.sessionFailWindowMs) {
+      rec = { count: 0, windowStart: now };
+    }
+    rec.count += 1;
+    sessionFailByIp.set(ip, rec);
+    return rec.count;
+  }
+
+  function clearSessionFailures(ip) {
+    sessionFailByIp.delete(ip);
+  }
+
+  function authoriseRequest(req, mutating) {
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && authHeader.length) {
+      if (bearerAuthorised(req)) return { ok: true, mode: 'bearer' };
+      return { ok: false, status: 401, error: 'unauthorized' };
+    }
+    if (!cookieAuthorised(req)) return { ok: false, status: 401, error: 'unauthorized' };
+    if (mutating) {
+      const csrf = String(req.headers['x-abby-csrf'] || '');
+      if (csrf !== '1' || !originIsAllowed(req.headers.origin)) {
+        return { ok: false, status: 403, error: 'csrf_rejected' };
+      }
+    }
+    return { ok: true, mode: 'cookie' };
+  }
+
+  function authorised(req) {
+    return authoriseRequest(req, false).ok;
+  }
+
+  function readJsonBody(req, bodyLimit) {
+    return new Promise(function (resolve) {
+      const chunks = [];
+      let tooLarge = false;
+      let received = 0;
+      req.on('data', function (chunk) {
+        received += chunk.length;
+        if (received > bodyLimit) {
+          tooLarge = true;
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', function () {
+        if (tooLarge) {
+          resolve({ ok: false, status: 413, error: 'body_too_large', maxBytes: bodyLimit });
+          return;
+        }
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          resolve({ ok: true, parsed: parsed });
+        } catch (e) {
+          resolve({ ok: false, status: 400, error: 'invalid_json' });
+        }
+      });
+      req.on('error', function () {
+        resolve({ ok: false, status: 400, error: 'invalid_json' });
+      });
+    });
+  }
+
+  function sendConsoleHtml(req, res, originalPathname, startedAt) {
+    const prefix = consoleMountPrefix(originalPathname);
+    const html = buildConsoleHtml({
+      // APIs stay under /abby-edge so the public /ARC01 page does not collide with OpenClaw on claw.codebabe.dev.
+      mountPrefix: '/abby-edge',
+      manifestHref: (prefix || '') + '/ARC01/manifest.json'
+    });
+    const headers = consoleSecurityHeaders({
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Length': Buffer.byteLength(html)
+    });
+    res.writeHead(200, headers);
+    res.end(html);
+    logLine(200, '', startedAt, { route: 'arc01_console' });
+  }
+
+  function sendConsoleManifest(req, res, originalPathname, startedAt) {
+    const prefix = consoleMountPrefix(originalPathname);
+    const body = JSON.stringify(buildManifest((prefix || '') + '/ARC01'));
+    const headers = consoleSecurityHeaders({
+      'Content-Type': 'application/manifest+json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(body)
+    });
+    res.writeHead(200, headers);
+    res.end(body);
+    logLine(200, '', startedAt, { route: 'arc01_manifest' });
+  }
+
+  async function shapeRawInput(rawInput, correlationId) {
+    const prompt = [
+      'Rewrite the user request into this exact British English format.',
+      'Do not add commentary, markdown fences, or extra headings.',
+      'Omit the CONSTRAINTS section when there are no hard boundaries.',
+      '',
+      'TL;DR:',
+      '<Line 1: Primary goal / what needs to happen>',
+      '<Line 2: Scope, target artifact, or desired output>',
+      '',
+      'FACTS:',
+      '- <Atomic, self-contained fact statement>',
+      '',
+      'DIRECTIVES:',
+      '- <Imperative action verb + exact target>',
+      '',
+      'CONSTRAINTS:',
+      '- <Hard boundary or exclusion>',
+      '',
+      'User request:',
+      String(rawInput || '')
+    ].join('\n');
+    const gem = await invokeGeminiCall({
+      prompt: prompt,
+      maxTokens: 1024,
+      temperature: 0.1,
+      timeoutMs: cfg.shapeTimeoutMs,
+      correlationId: correlationId
+    });
+    if (gem && gem.ok && shapedOutputLooksCanonical(gem.text)) {
+      return { shaped: gem.text.trim(), source: 'gemini', fallbackUsed: false };
+    }
+    return { shaped: localShapeFallback(rawInput), source: 'local_fallback', fallbackUsed: true };
   }
 
   function resolveCloudMaxTokens(spec, topMaxTokens) {
@@ -422,9 +736,20 @@ function createEdgeApp(overrides) {
         cfg.browserToken,
         cfg.surrealPass,
         cfg.driveClientSecret,
-        cfg.driveRefreshToken
+        cfg.driveRefreshToken,
+        cfg.jiraApiToken
       ];
     }
+  });
+
+  const jiraBridge = (overrides && overrides.jiraBridge) || createJiraBridge({
+    baseUrl: cfg.jiraBaseUrl,
+    email: cfg.jiraEmail,
+    apiToken: cfg.jiraApiToken,
+    allowedProjects: cfg.jiraAllowedProjects,
+    timeoutMs: cfg.jiraTimeoutMs,
+    nowFn: cfg.nowFn,
+    fetchFn: cfg.jiraFetch || fetch
   });
 
   const grokImageService = (overrides && overrides.grokImageService) || createGrokImageService({
@@ -885,8 +1210,12 @@ function createEdgeApp(overrides) {
     const now = cfg.nowFn();
     sendJson(res, 200, {
       status: 'ok',
-      version: 'd059',
+      version: 'd061',
       workflows: ['cr'],
+      jira: {
+        configured: Boolean(jiraBridge.isConfigured()),
+        allowedProjects: cfg.jiraAllowedProjects.slice()
+      },
       grokImage: {
         configured: grokImageService.isConfigured(),
         defaultModel: grokImageService.defaultModel
@@ -949,14 +1278,216 @@ function createEdgeApp(overrides) {
     sendJson(res, 502, { ok: false, error: 'gkimage_internal_error' }, correlationId, startedAt, { route: 'images_grok', error: 'gkimage_internal_error' });
   }
 
+  function sendJiraError(res, err, correlationId, startedAt, routeName) {
+    if (err instanceof JiraBridgeError || (err && err.name === 'JiraBridgeError')) {
+      const payload = { ok: false, error: err.errorCode || 'jira_error' };
+      sendJson(res, err.httpStatus || 502, payload, correlationId, startedAt, {
+        route: routeName,
+        error: err.errorCode || 'jira_error'
+      });
+      return;
+    }
+    sendJson(res, 502, { ok: false, error: 'jira_internal_error' }, correlationId, startedAt, {
+      route: routeName,
+      error: 'jira_internal_error'
+    });
+  }
+
+  function parseGemVerdictJson(rawText) {
+    let candidate = String(rawText || '').trim();
+    if (candidate.indexOf('```') === 0) {
+      candidate = candidate.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+    }
+    const parsed = JSON.parse(candidate);
+    const verdict = String(parsed.verdict || '').toUpperCase();
+    if (verdict !== 'PASS' && verdict !== 'NEEDS_WORK' && verdict !== 'BLOCKED') {
+      throw new Error('gem_verdict_invalid');
+    }
+    const recommended = String(parsed.recommendedStatus || '');
+    const allowedStatus = ['In Progress', 'In Review', 'Done'];
+    return {
+      verdict: verdict,
+      tldr: String(parsed.tldr || '').trim().slice(0, 600),
+      findings: Array.isArray(parsed.findings) ? parsed.findings.map(function (x) { return String(x).trim(); }).filter(Boolean).slice(0, 16) : [],
+      missingCriteria: Array.isArray(parsed.missingCriteria) ? parsed.missingCriteria.map(function (x) { return String(x).trim(); }).filter(Boolean).slice(0, 16) : [],
+      recommendedStatus: allowedStatus.indexOf(recommended) !== -1 ? recommended : 'In Review'
+    };
+  }
+
+  function formatGemAuditComment(issueKey, correlationId, verdict) {
+    const lines = [
+      '[Gem • Abby Reef Architect Review | Verdict: ' + verdict.verdict + ' | Corr: ' + correlationId + ']',
+      '',
+      'TL;DR',
+      verdict.tldr || 'Gem returned a verdict without a summary.',
+      '',
+      'FINDINGS'
+    ];
+    (verdict.findings.length ? verdict.findings : ['No concrete findings were returned.']).forEach(function (item) {
+      lines.push('- ' + item);
+    });
+    lines.push('');
+    lines.push('MISSING CRITERIA');
+    (verdict.missingCriteria.length ? verdict.missingCriteria : ['None recorded.']).forEach(function (item) {
+      lines.push('- ' + item);
+    });
+    lines.push('');
+    lines.push('Recommended status: ' + verdict.recommendedStatus);
+    lines.push('Ticket: ' + issueKey);
+    return lines.join('\n');
+  }
+
+  function buildGemReviewPrompt(issue, extras) {
+    const comments = (issue.comments || []).slice(-5).map(function (c, idx) {
+      return String(idx + 1) + '. ' + (c.author || 'unknown') + ': ' + String(c.body || '').slice(0, 800);
+    }).join('\n');
+    return [
+      'You are Gem, the adversarial OKF v0.1 Architect reviewing a live Abby Reef Jira ticket.',
+      'Return STRICT JSON only. Never use tables, grids, ASCII art, or markdown table syntax.',
+      'JSON schema:',
+      '{"verdict":"PASS"|"NEEDS_WORK"|"BLOCKED","tldr":"2-line plain verdict summary","findings":["concrete bolt or verification point"],"missingCriteria":["unmet requirement or empty array"],"recommendedStatus":"In Progress"|"In Review"|"Done"}',
+      '',
+      'Ticket: ' + issue.key,
+      'Status: ' + (issue.status || ''),
+      'Summary: ' + (issue.summary || ''),
+      'Description:',
+      String(issue.description || '').slice(0, 6000),
+      '',
+      'Last comments:',
+      comments || '(none)',
+      '',
+      'Supplementary context:',
+      String((extras && extras.supplementaryContext) || '').slice(0, 4000),
+      '',
+      'Code or diff snippet:',
+      String((extras && extras.codeOrDiffSnippet) || '').slice(0, 8000)
+    ].join('\n');
+  }
+
+  async function commitJiraProvenance(correlationId, routeName, queryText, replyText, issueKey) {
+    const branchWrap = [{
+      leg: 'jira',
+      ok: true,
+      status: 'ok',
+      timeoutMs: cfg.jiraTimeoutMs,
+      durationMs: 0,
+      reply: replyText
+    }];
+    return commitD028Reef(correlationId, routeName, queryText, branchWrap, replyText, [], [issueKey]);
+  }
+
+  function matchJiraPath(cleanPath) {
+    const p = String(cleanPath || '');
+    if (p === '/v1/jira/issues') return { kind: 'collection' };
+    const m = p.match(/^\/v1\/jira\/issues\/([^/]+)(?:\/(comment|transition|gem-review))?$/);
+    if (!m) return null;
+    return { kind: m[2] || 'item', issueKey: decodeURIComponent(m[1]) };
+  }
+
+  async function postCrJiraReceipt(jiraIssueKey, wfResult, correlationId) {
+    const parsed = parseIssueKey(jiraIssueKey);
+    if (!parsed.ok) return { ok: false, error: parsed.error };
+    if (cfg.jiraAllowedProjects.indexOf(parsed.projectKey) === -1) {
+      return { ok: false, error: 'jira_project_forbidden' };
+    }
+    if (!jiraBridge.isConfigured()) return { ok: false, error: 'jira_unconfigured' };
+    const driveUri = wfResult && wfResult.driveAsset && wfResult.driveAsset.driveUri
+      ? String(wfResult.driveAsset.driveUri)
+      : '';
+    const historyId = wfResult && wfResult.reef && wfResult.reef.historyId
+      ? String(wfResult.reef.historyId)
+      : '';
+    const receipt = [
+      '[CR Gate Receipt | ' + parsed.issueKey + ']',
+      'workflowStatus: ' + String((wfResult && wfResult.workflowStatus) || 'STEP_FAILED'),
+      'correlationId: ' + correlationId,
+      'historyId: ' + (historyId || '(none)'),
+      driveUri ? ('driveUri: ' + driveUri) : 'driveUri: (none)'
+    ].join('\n');
+    const posted = await jiraBridge.addComment(parsed.issueKey, receipt);
+    emitSseEvent('jira.issue.commented', {
+      correlationId: correlationId,
+      issueKey: parsed.issueKey,
+      commentId: posted.commentId,
+      source: 'workflow_cr_receipt'
+    });
+    return { ok: true, issueKey: parsed.issueKey, commentId: posted.commentId };
+  }
+
   const server = http.createServer(function (req, res) {
     const startedAt = cfg.nowFn();
     const url = new URL(req.url || '/', 'http://127.0.0.1');
-    const cleanPath = url.pathname.replace(/^\/abby-edge(?=\/)/, '');
+    const originalPath = url.pathname;
+    const cleanPath = originalPath.replace(/^\/abby-edge(?=\/)/i, '');
+
+    if (req.method === 'GET' && isLegacyConsolePath(cleanPath)) {
+      sendJson(res, 404, { error: 'not_found' }, '', startedAt);
+      return;
+    }
+
+    if (req.method === 'GET' && isArc01HtmlPath(cleanPath)) {
+      sendConsoleHtml(req, res, originalPath, startedAt);
+      return;
+    }
+
+    if (req.method === 'GET' && isArc01ManifestPath(cleanPath)) {
+      sendConsoleManifest(req, res, originalPath, startedAt);
+      return;
+    }
+
+    if (req.method === 'POST' && (cleanPath === '/v1/console/session' || cleanPath === '/v1/console/logout')) {
+      if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
+        sendJson(res, 415, { error: 'json_only' }, '', startedAt);
+        return;
+      }
+      readJsonBody(req, cfg.maxBody).then(function (bodyRes) {
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
+          return;
+        }
+        if (cleanPath === '/v1/console/logout') {
+          const headers = {
+            'Content-Type': 'application/json',
+            'Set-Cookie': buildSessionCookie(req, '', 0),
+            'Cache-Control': 'no-store'
+          };
+          const payload = JSON.stringify({ ok: true, loggedOut: true });
+          headers['Content-Length'] = Buffer.byteLength(payload);
+          res.writeHead(200, headers);
+          res.end(payload);
+          logLine(200, '', startedAt, { route: 'console_logout' });
+          return;
+        }
+        const ip = clientIp(req);
+        if (sessionRateLimited(ip)) {
+          sendJson(res, 429, { error: 'too_many_session_attempts' }, '', startedAt, { route: 'console_session' });
+          return;
+        }
+        const candidate = bodyRes.parsed && typeof bodyRes.parsed.token === 'string' ? bodyRes.parsed.token : '';
+        if (!cfg.clientToken || !timingSafeEqualStr(candidate, cfg.clientToken)) {
+          recordSessionFailure(ip);
+          sendJson(res, 401, { error: 'unauthorized' }, '', startedAt, { route: 'console_session' });
+          return;
+        }
+        clearSessionFailures(ip);
+        const signed = mintConsoleSessionValue();
+        const payload = JSON.stringify({ ok: true, paired: true, maxAge: cfg.sessionTtlSec });
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+          'Set-Cookie': buildSessionCookie(req, signed, cfg.sessionTtlSec),
+          'Cache-Control': 'no-store'
+        });
+        res.end(payload);
+        logLine(200, '', startedAt, { route: 'console_session' });
+      });
+      return;
+    }
 
     if (req.method === 'GET' && (cleanPath === '/health' || cleanPath === '/v1/events')) {
-      if (!authorised(req)) {
-        sendJson(res, 401, { error: 'unauthorized' }, '', startedAt);
+      const gate = authoriseRequest(req, false);
+      if (!gate.ok) {
+        sendJson(res, gate.status, { error: gate.error }, '', startedAt);
         return;
       }
       if (cleanPath === '/health') {
@@ -964,6 +1495,336 @@ function createEdgeApp(overrides) {
         return;
       }
       handleSseEvents(req, res, url, startedAt);
+      return;
+    }
+
+    const jiraMatch = matchJiraPath(cleanPath);
+    if (jiraMatch && (req.method === 'GET' || req.method === 'POST')) {
+      const mutating = req.method === 'POST';
+      const gate = authoriseRequest(req, mutating);
+      if (!gate.ok) {
+        sendJson(res, gate.status, { error: gate.error }, '', startedAt);
+        return;
+      }
+      if (cfg.jiraBaseUrlError) {
+        sendJson(res, 400, { ok: false, error: 'jira_base_url_invalid' }, '', startedAt, { route: 'jira' });
+        return;
+      }
+      if (!jiraBridge.isConfigured()) {
+        sendJson(res, 503, { ok: false, error: 'jira_unconfigured' }, '', startedAt, { route: 'jira' });
+        return;
+      }
+
+      if (req.method === 'GET' && jiraMatch.kind === 'collection') {
+        const projectKey = url.searchParams.get('project') || cfg.jiraAllowedProjects[0] || 'GW';
+        const statusCategory = url.searchParams.get('statusCategory') || url.searchParams.get('category') || '';
+        const limit = url.searchParams.get('limit');
+        const nextPageToken = url.searchParams.get('nextPageToken') || '';
+        jiraBridge.listIssues({
+          projectKey: projectKey,
+          statusCategory: statusCategory,
+          limit: limit,
+          nextPageToken: nextPageToken
+        }).then(function (listed) {
+          sendJson(res, 200, listed, '', startedAt, { route: 'jira_list', projectKey: listed.projectKey });
+        }).catch(function (err) {
+          sendJiraError(res, err, '', startedAt, 'jira_list');
+        });
+        return;
+      }
+
+      if (req.method === 'GET' && jiraMatch.kind === 'item') {
+        jiraBridge.getIssue(jiraMatch.issueKey, 10).then(function (issue) {
+          sendJson(res, 200, issue, '', startedAt, { route: 'jira_get', issueKey: issue.key });
+        }).catch(function (err) {
+          sendJiraError(res, err, '', startedAt, 'jira_get');
+        });
+        return;
+      }
+
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' }, '', startedAt);
+        return;
+      }
+      if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
+        sendJson(res, 415, { error: 'json_only' }, '', startedAt);
+        return;
+      }
+      if (inFlight >= cfg.maxInflight) {
+        sendJson(res, 429, { error: 'too_many_requests' }, '', startedAt);
+        return;
+      }
+
+      readJsonBody(req, cfg.maxBody).then(async function (bodyRes) {
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
+          return;
+        }
+        const parsed = bodyRes.parsed || {};
+        const hdrCid = req.headers['x-correlation-id'];
+        const correlationId = (typeof hdrCid === 'string' && hdrCid.trim())
+          ? hdrCid.trim()
+          : ((typeof parsed.correlationId === 'string' && parsed.correlationId) ? parsed.correlationId : ('jira-' + cfg.nowFn()));
+        if (typeof correlationId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(correlationId)) {
+          sendJson(res, 400, { error: 'correlationId_invalid' }, '', startedAt);
+          return;
+        }
+
+        inFlight += 1;
+        try {
+          if (jiraMatch.kind === 'collection') {
+            const created = await jiraBridge.createIssue({
+              projectKey: parsed.projectKey || 'GW',
+              summary: parsed.summary,
+              description: parsed.description,
+              issueType: parsed.issueType || 'Task',
+              labels: parsed.labels
+            });
+            let reef = { committed: false };
+            try {
+              reef = await commitJiraProvenance(
+                correlationId,
+                'jira_issue_create',
+                'JIRA CREATE ' + created.key + ': ' + created.summary,
+                created.key,
+                created.key
+              );
+            } catch (re) {
+              reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
+            }
+            emitSseEvent('jira.issue.created', {
+              correlationId: correlationId,
+              issueKey: created.key,
+              summary: created.summary,
+              historyId: (reef && reef.historyId) || ''
+            });
+            sendJson(res, 200, Object.assign({}, created, { correlationId: correlationId, reef: reef }), correlationId, startedAt, {
+              route: 'jira_create',
+              issueKey: created.key
+            });
+            return;
+          }
+
+          if (jiraMatch.kind === 'comment') {
+            const commentText = typeof parsed.comment === 'string' ? parsed.comment
+              : (typeof parsed.body === 'string' ? parsed.body : '');
+            const commented = await jiraBridge.addComment(jiraMatch.issueKey, commentText);
+            let reef = { committed: false };
+            try {
+              reef = await commitJiraProvenance(
+                correlationId,
+                'jira_issue_comment',
+                'JIRA COMMENT ' + commented.issueKey,
+                commented.body,
+                commented.issueKey
+              );
+            } catch (re) {
+              reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
+            }
+            emitSseEvent('jira.issue.commented', {
+              correlationId: correlationId,
+              issueKey: commented.issueKey,
+              commentId: commented.commentId,
+              historyId: (reef && reef.historyId) || ''
+            });
+            sendJson(res, 200, Object.assign({}, commented, { correlationId: correlationId, reef: reef }), correlationId, startedAt, {
+              route: 'jira_comment',
+              issueKey: commented.issueKey
+            });
+            return;
+          }
+
+          if (jiraMatch.kind === 'transition') {
+            const moved = await jiraBridge.transitionIssue(jiraMatch.issueKey, {
+              transitionId: parsed.transitionId,
+              transition: parsed.transition,
+              transitionTo: parsed.transitionTo,
+              name: parsed.name,
+              comment: parsed.comment
+            });
+            let reef = { committed: false };
+            try {
+              reef = await commitJiraProvenance(
+                correlationId,
+                'jira_issue_transition',
+                'JIRA TRANSITION ' + moved.issueKey + ' -> ' + (moved.to || moved.transitionName),
+                moved.transitionId,
+                moved.issueKey
+              );
+            } catch (re) {
+              reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
+            }
+            if (moved.comment) {
+              emitSseEvent('jira.issue.commented', {
+                correlationId: correlationId,
+                issueKey: moved.issueKey,
+                commentId: moved.comment.commentId,
+                historyId: (reef && reef.historyId) || ''
+              });
+            }
+            emitSseEvent('jira.issue.transitioned', {
+              correlationId: correlationId,
+              issueKey: moved.issueKey,
+              transitionId: moved.transitionId,
+              to: moved.to,
+              historyId: (reef && reef.historyId) || ''
+            });
+            sendJson(res, 200, Object.assign({}, moved, { correlationId: correlationId, reef: reef }), correlationId, startedAt, {
+              route: 'jira_transition',
+              issueKey: moved.issueKey
+            });
+            return;
+          }
+
+          if (jiraMatch.kind === 'gem-review') {
+            const issue = await jiraBridge.getIssue(jiraMatch.issueKey, 10);
+            const gem = await invokeGeminiCall({
+              prompt: buildGemReviewPrompt(issue, {
+                supplementaryContext: parsed.supplementaryContext,
+                codeOrDiffSnippet: parsed.codeOrDiffSnippet
+              }),
+              maxTokens: 8192,
+              temperature: 0.1,
+              responseMimeType: 'application/json',
+              timeoutMs: 60000,
+              correlationId: correlationId
+            });
+            if (!gem || !gem.ok) {
+              sendJson(res, 502, { ok: false, error: (gem && gem.error) || 'gem_review_failed' }, correlationId, startedAt, {
+                route: 'jira_gem_review'
+              });
+              return;
+            }
+            let verdict;
+            try {
+              verdict = parseGemVerdictJson(gem.text);
+            } catch (parseErr) {
+              sendJson(res, 502, { ok: false, error: 'gem_verdict_invalid' }, correlationId, startedAt, {
+                route: 'jira_gem_review'
+              });
+              return;
+            }
+            const commentText = formatGemAuditComment(issue.key, correlationId, verdict);
+            const postToJira = parsed.postToJira === true;
+            let posted = null;
+            let transitioned = null;
+            if (postToJira) {
+              posted = await jiraBridge.addComment(issue.key, commentText);
+              emitSseEvent('jira.issue.commented', {
+                correlationId: correlationId,
+                issueKey: issue.key,
+                commentId: posted.commentId
+              });
+              if (typeof parsed.transitionTo === 'string' && parsed.transitionTo.trim()) {
+                transitioned = await jiraBridge.transitionIssue(issue.key, {
+                  transitionTo: parsed.transitionTo.trim()
+                });
+                emitSseEvent('jira.issue.transitioned', {
+                  correlationId: correlationId,
+                  issueKey: issue.key,
+                  transitionId: transitioned.transitionId,
+                  to: transitioned.to
+                });
+              }
+            }
+            let reef = { committed: false };
+            try {
+              reef = await commitJiraProvenance(
+                correlationId,
+                'jira_gem_review',
+                'JIRA GEM REVIEW ' + issue.key + ' verdict ' + verdict.verdict,
+                commentText,
+                issue.key
+              );
+            } catch (re) {
+              reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
+            }
+            if (postToJira) {
+              emitSseEvent('jira.gem.reviewed', {
+                correlationId: correlationId,
+                issueKey: issue.key,
+                verdict: verdict.verdict,
+                posted: true,
+                historyId: (reef && reef.historyId) || ''
+              });
+            }
+            sendJson(res, 200, {
+              ok: true,
+              correlationId: correlationId,
+              issueKey: issue.key,
+              postToJira: postToJira,
+              verdict: verdict.verdict,
+              tldr: verdict.tldr,
+              findings: verdict.findings,
+              missingCriteria: verdict.missingCriteria,
+              recommendedStatus: verdict.recommendedStatus,
+              commentText: commentText,
+              posted: Boolean(posted),
+              commentId: posted ? posted.commentId : '',
+              transition: transitioned,
+              reef: reef
+            }, correlationId, startedAt, { route: 'jira_gem_review', issueKey: issue.key, verdict: verdict.verdict });
+            return;
+          }
+
+          sendJson(res, 404, { error: 'not_found' }, correlationId, startedAt);
+        } catch (jErr) {
+          sendJiraError(res, jErr, correlationId, startedAt, 'jira');
+        } finally {
+          inFlight = Math.max(0, inFlight - 1);
+        }
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && cleanPath === '/v1/shape') {
+      const gate = authoriseRequest(req, true);
+      if (!gate.ok) {
+        sendJson(res, gate.status, { error: gate.error }, '', startedAt);
+        return;
+      }
+      if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
+        sendJson(res, 415, { error: 'json_only' }, '', startedAt);
+        return;
+      }
+      readJsonBody(req, cfg.maxBody).then(async function (bodyRes) {
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
+          return;
+        }
+        const parsed = bodyRes.parsed || {};
+        const rawInput = typeof parsed.rawInput === 'string' ? parsed.rawInput
+          : (typeof parsed.query === 'string' ? parsed.query
+            : (typeof parsed.text === 'string' ? parsed.text : ''));
+        if (!rawInput.trim() || rawInput.length > cfg.maxQuery) {
+          sendJson(res, 400, { error: 'shape_input_invalid' }, '', startedAt);
+          return;
+        }
+        const hdrCid = req.headers['x-correlation-id'];
+        const correlationId = (typeof hdrCid === 'string' && hdrCid.trim())
+          ? hdrCid.trim()
+          : ((typeof parsed.correlationId === 'string' && parsed.correlationId) ? parsed.correlationId : ('shape-' + cfg.nowFn()));
+        try {
+          const shaped = await shapeRawInput(rawInput.trim(), correlationId);
+          sendJson(res, 200, {
+            ok: true,
+            correlationId: correlationId,
+            shaped: shaped.shaped,
+            source: shaped.source,
+            fallbackUsed: shaped.fallbackUsed,
+            reefWritten: false
+          }, correlationId, startedAt, { route: 'shape', fallbackUsed: shaped.fallbackUsed });
+        } catch (shapeErr) {
+          sendJson(res, 200, {
+            ok: true,
+            correlationId: correlationId,
+            shaped: localShapeFallback(rawInput),
+            source: 'local_fallback',
+            fallbackUsed: true,
+            reefWritten: false
+          }, correlationId, startedAt, { route: 'shape', fallbackUsed: true });
+        }
+      });
       return;
     }
 
@@ -976,8 +1837,9 @@ function createEdgeApp(overrides) {
       sendJson(res, 404, { error: 'not_found' }, '', startedAt);
       return;
     }
-    if (!authorised(req)) {
-      sendJson(res, 401, { error: 'unauthorized' }, '', startedAt);
+    const postGate = authoriseRequest(req, true);
+    if (!postGate.ok) {
+      sendJson(res, postGate.status, { error: postGate.error }, '', startedAt);
       return;
     }
     if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
@@ -1179,6 +2041,19 @@ function createEdgeApp(overrides) {
           sendDriveSinkError(res, pathErr, correlationId, startedAt, 'workflow_cr');
           return;
         }
+        let crJiraIssueKey = '';
+        if (parsed.jiraIssueKey) {
+          const parsedKey = parseIssueKey(parsed.jiraIssueKey);
+          if (!parsedKey.ok) {
+            sendJson(res, 400, { error: parsedKey.error }, correlationId, startedAt);
+            return;
+          }
+          if (cfg.jiraAllowedProjects.indexOf(parsedKey.projectKey) === -1) {
+            sendJson(res, 403, { error: 'jira_project_forbidden' }, correlationId, startedAt);
+            return;
+          }
+          crJiraIssueKey = parsedKey.issueKey;
+        }
 
         const rawQwenLimit = parsed.qwenMaxTokens !== undefined ? parsed.qwenMaxTokens : parsed.codingMaxTokens;
         const qwenMaxTokens = (rawQwenLimit !== undefined && rawQwenLimit !== null && Number(rawQwenLimit) > 0)
@@ -1227,7 +2102,18 @@ function createEdgeApp(overrides) {
               );
             }
           });
-          sendJson(res, 200, wfResult, correlationId, startedAt, {
+          let jiraReceipt = null;
+          if (crJiraIssueKey && wfResult && wfResult.reef && (wfResult.reef.committed || wfResult.reef.historyCommitted)) {
+            try {
+              jiraReceipt = await postCrJiraReceipt(crJiraIssueKey, wfResult, correlationId);
+            } catch (jiraErr) {
+              jiraReceipt = {
+                ok: false,
+                error: (jiraErr && jiraErr.errorCode) || 'jira_receipt_failed'
+              };
+            }
+          }
+          sendJson(res, 200, Object.assign({}, wfResult, { jiraReceipt: jiraReceipt }), correlationId, startedAt, {
             route: 'workflow_cr',
             workflowStatus: wfResult.workflowStatus,
             failedStage: wfResult.failedStage,
@@ -1406,7 +2292,7 @@ if (require.main === module) {
   app.server.listen(app.cfg.port, app.cfg.host, function () {
     console.log(JSON.stringify({
       ts: new Date().toISOString(),
-      msg: 'abby-edge listening (d059)',
+      msg: 'abby-edge listening (d061)',
       host: app.cfg.host,
       port: app.cfg.port,
       workflows: ['cr'],
@@ -1423,5 +2309,9 @@ module.exports = {
   extractSubjectFacts: extractSubjectFacts,
   clampInt: clampInt,
   computeLlmTimeoutMs: computeLlmTimeoutMs,
-  probeQwenHealth: probeQwenHealth
+  probeQwenHealth: probeQwenHealth,
+  localShapeFallback: localShapeFallback,
+  originIsAllowed: originIsAllowed,
+  validateJiraBaseUrl: validateJiraBaseUrl,
+  textToAdfDoc: textToAdfDoc
 };

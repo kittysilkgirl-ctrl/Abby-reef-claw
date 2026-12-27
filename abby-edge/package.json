@@ -1,12 +1,12 @@
 {
   "name": "abby-edge",
-  "version": "0.59.0",
+  "version": "0.61.0",
   "private": true,
-  "description": "Abby Reef loopback TLS edge router, SurrealDB D-028 persistence client, 3-stage CR workflow, and jailed drive.file Asset Sink",
+  "description": "Abby Reef loopback TLS edge router, SurrealDB D-028 persistence client, 3-stage CR workflow, jailed drive.file Asset Sink, temporary /ARC01 mobile console, and live Jira GW panel",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node test_d058_drive_sink.js && node test_d059_gkimage.js"
+    "test": "node test_d053_slice.js && node test_d054_slice.js && node test_d055_workflow.js && node test_d056_workflow.js && node test_d058_drive_sink.js && node test_d059_gkimage.js && node test_d060_console.js && node test_jira_bridge.js"
   },
   "engines": {
     "node": ">=20.0.0"

@@ -1,0 +1,136 @@
+okf_version: "0.1"
+type: "requirement"
+id: "abby-jira-gw-panel-and-gem-bridge"
+project: "abby-reef"
+status: "approved"
+updated_at: "2026-12-27T16:10:00Z"
+
+feature:
+  name: "Live Jira GW Panel and Gem Ticket-Audit Bridge"
+  description: >
+    Expose a server-side Jira Cloud REST API v3 adapter on abby-edge, a
+    D-051-compliant JIRA (GW) panel on /ARC01, Gem ticket audits against live
+    GW issues, optional CR-gate receipts onto a Jira key, and ThinkPad CLI
+    parity, while keeping JIRA_API_TOKEN on claw-vm only.
+
+context:
+  application_state: "edge-communication"
+  role: "principal architect (SK) via /ARC01, ThinkPad Gem/Abbey CLIs, or Bearer clients"
+
+scenarios:
+  - number: 1
+    id: "jira-config-stays-server-side-and-ssrf-safe"
+    name: "Jira credentials load only in buildConfig and reject non-HTTPS or non-Atlassian hosts"
+    status: "approved"
+    given:
+      - "abby-edge reads /etc/abby-reef/.env on claw-vm"
+    when:
+      - "JIRA_BASE_URL is missing, http://, or not https://<subdomain>.atlassian.net"
+    then:
+      - "Jira stays unconfigured or the invalid base URL is rejected"
+      - "GET /health exposes jira.configured and jira.allowedProjects with zero secrets"
+      - "cfg.jiraApiToken is included in driveSink runtime secrets for D-058 scanning"
+
+  - number: 2
+    id: "list-issues-uses-enhanced-jql-search"
+    name: "Board listing uses POST /rest/api/3/search/jql with a bounded project query"
+    status: "approved"
+    given:
+      - "Jira is configured and the caller is authorised"
+    when:
+      - "The client lists GW issues with an optional status category and limit"
+    then:
+      - "abby-edge posts a bounded JQL query ordered by updated DESC"
+      - "fields are explicit and maxResults is clamped between 1 and 50"
+      - "nextPageToken is passed through only when the client supplies it"
+      - "/rest/api/3/search is never called"
+
+  - number: 3
+    id: "adf-v1-round-trip-without-tables"
+    name: "Descriptions and comments use ADF v1 with zero table nodes"
+    status: "approved"
+    given:
+      - "A ticket description or comment is plain text with headings, bullets, or fenced code"
+    when:
+      - "textToAdfDoc encodes the text and adfToPlainText flattens ADF"
+    then:
+      - "The ADF document is version 1 type doc"
+      - "No ADF table nodes are emitted"
+      - "Paragraph and bullet breaks survive flattening"
+
+  - number: 4
+    id: "comment-then-transition-never-inline"
+    name: "Optional transition comments post first, then the transition id"
+    status: "approved"
+    given:
+      - "A GW issue has live transitions"
+    when:
+      - "POST /v1/jira/issues/{issueKey}/transition includes an optional comment"
+    then:
+      - "POST /rest/api/3/issue/{issueKey}/comment runs first"
+      - "The transition posts only { transition: { id } } with no update.comment"
+      - "SSE emits jira.issue.commented and jira.issue.transitioned and D-028 commits 8812 then 8811"
+
+  - number: 5
+    id: "cross-project-keys-are-jailed"
+    name: "Issue keys outside allowed projects return HTTP 403"
+    type: "negative"
+    status: "approved"
+    given:
+      - "jiraAllowedProjects is GW"
+    when:
+      - "A caller requests ABC-1 or another non-GW key"
+    then:
+      - "abby-edge returns HTTP 403 jira_project_forbidden"
+      - "Malformed keys return HTTP 400"
+
+  - number: 6
+    id: "cookie-mutating-jira-posts-require-csrf"
+    name: "Cookie-authenticated Jira POSTs require X-Abby-Csrf and a verified Origin"
+    type: "negative"
+    status: "approved"
+    given:
+      - "The phone holds a valid abby_session cookie"
+    when:
+      - "A mutating /v1/jira POST omits X-Abby-Csrf: 1"
+    then:
+      - "abby-edge returns HTTP 403 csrf_rejected"
+
+  - number: 7
+    id: "gem-review-preview-then-optional-post"
+    name: "Gem audits a live GW ticket and posts only after SK confirms"
+    status: "approved"
+    given:
+      - "Gemini Leg 2 is configured and the GW ticket exists"
+    when:
+      - "POST /v1/jira/issues/{issueKey}/gem-review runs with postToJira false then true"
+    then:
+      - "Gemini is invoked with maxTokens 8192, temperature 0.1, JSON mime type, and a 60s timeout"
+      - "The verdict JSON is PASS, NEEDS_WORK, or BLOCKED"
+      - "Preview returns the formatted audit without posting"
+      - "Confirm posts an ADF comment, optional sequential transition, SSE jira.gem.reviewed, and D-028 8812 then 8811"
+
+  - number: 8
+    id: "cr-workflow-optional-jira-receipt"
+    name: "CR workflow can post a concise ADF gate receipt onto a GW ticket"
+    status: "approved"
+    given:
+      - "POST /v1/workflows/cr includes a valid jiraIssueKey"
+    when:
+      - "The workflow finishes and D-028 commits"
+    then:
+      - "abby-edge posts workflowStatus, correlationId, historyId, and any jailed driveUri onto that ticket"
+
+  - number: 9
+    id: "arc01-jira-panel-and-cli-parity"
+    name: "/ARC01 JIRA (GW) panel and ThinkPad CLIs operate without exposing Jira tokens"
+    status: "approved"
+    given:
+      - "SK is paired to /ARC01 or holds the ThinkPad edge token"
+    when:
+      - "SK opens JIRA (GW), runs Gem --jira GW-6, or runs Abbey --jira-list"
+    then:
+      - "The panel uses stacked flex cards, 48px targets, and SSE refresh"
+      - "Gem --jira calls /v1/jira/issues/GW-6/gem-review"
+      - "Abbey --jira-list prints GW tickets as bullet lines"
+      - "Client JS, CLI output, and logs never contain JIRA_API_TOKEN or Basic Auth headers"

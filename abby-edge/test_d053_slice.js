@@ -14,7 +14,10 @@ function listenEphemeral(srv) {
 
 function closeServer(srv) {
   return new Promise(function (resolve) {
-    try { srv.close(function () { resolve(); }); } catch (e) { resolve(); }
+    try {
+      if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections();
+      srv.close(function () { resolve(); });
+    } catch (e) { resolve(); }
   });
 }
 
@@ -29,6 +32,12 @@ async function runTests() {
     req.on('end', function () {
       const raw = Buffer.concat(chunks).toString('utf8');
       const body = raw ? JSON.parse(raw) : {};
+
+      if (req.url === '/health' || req.url === '/v1/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok' }));
+        return;
+      }
 
       if (req.url === '/rpc') {
         rpcCalls.push({ headers: req.headers, body: body });
@@ -167,7 +176,7 @@ async function runTests() {
     });
     assert.strictEqual(fan1.status, 200, '/fanout must succeed while SSE pool is full');
     const fan1Body = await fan1.json();
-    assert.strictEqual(fan1Body.maxTokens, 1024, 'Default maxTokens must be 1024');
+    assert.strictEqual(fan1Body.maxTokens, 'qwen:unconstrained|cloud:4096', 'Default fan-out maxTokens must keep Qwen unconstrained and cloud default 4096');
     assert.strictEqual(fan1Body.reef.committed, true, 'D-028 reef commit must succeed');
     assert.strictEqual(fan1Body.reef.historyId, 'adhesive_token:hist_test_001');
 
@@ -215,8 +224,8 @@ async function runTests() {
     const qwenB3 = fan3Body.branches.find(function (b) { return b.leg === 'qwen'; });
     assert.strictEqual(qwenB3.status, 'circuit_open', 'Third call within 60s must short-circuit as circuit_open');
     assert.ok((Date.now() - tOpenStart) < 200, 'Open circuit must return without waiting on TCP probe');
-    assert.strictEqual(fan3Body.maxTokens, 4096, 'maxTokens=99999 must clamp to ceiling 4096');
-    assert.strictEqual(llmPayloads.grok[llmPayloads.grok.length - 1].max_tokens, 4096, 'Clamped max_tokens must propagate to Grok');
+    assert.strictEqual(fan3Body.maxTokens, 8192, 'maxTokens=99999 must clamp to ceiling 8192');
+    assert.strictEqual(llmPayloads.grok[llmPayloads.grok.length - 1].max_tokens, 8192, 'Clamped max_tokens must propagate to Grok');
 
     // Scenario 5: SSE disconnect decrements sseInFlight cleanly so a fresh SSE client can connect
     sse1Abort.abort();
