@@ -257,7 +257,7 @@ async function runTests() {
     const healthCookie = await fetch(baseUrl + '/health', { headers: { Cookie: sessionCookie } });
     assert.strictEqual(healthCookie.status, 200);
     const healthJson = await healthCookie.json();
-    assert.ok(['d060', 'd061', 'd064', 'd065', 'd066'].includes(healthJson.version));
+    assert.ok(['d060', 'd061', 'd064', 'd065', 'd066', 'd067'].includes(healthJson.version));
 
     const healthBearer = await fetch(baseUrl + '/health', {
       headers: { Authorization: 'Bearer ' + TOKEN }

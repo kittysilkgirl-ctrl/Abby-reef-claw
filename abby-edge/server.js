@@ -9,8 +9,14 @@ const {
 } = require('./drive_asset_sink.js');
 const {
   GrokImageError,
-  createGrokImageService
+  createGrokImageService,
+  sanitiseFilenamePrefix: sanitiseImageFilenamePrefix
 } = require('./grok_image.js');
+const {
+  GrokVideoError,
+  createGrokVideoService,
+  isValidRequestId
+} = require('./grok_video.js');
 const {
   consoleSecurityHeaders,
   buildManifest,
@@ -79,6 +85,85 @@ const REEF_FT_FALLBACK_V2 =
   'DEFINE INDEX IF NOT EXISTS idx_reef_ft ON TABLE adhesive_token FIELDS searchText SEARCH ANALYZER reef_analyzer BM25;';
 
 const LLM_TIMEOUT_SCALE_THRESHOLD_TOKENS = 1536;
+const MODEL_ID_RE = /^[a-zA-Z0-9._:/-]{1,120}$/;
+const MODEL_PRESETS = {
+  gemini: ['gemini-3.8-flash', 'gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+  grok: ['grok-4.3', 'grok-4', 'grok-3', 'grok-3-mini'],
+  qwen: ['qwen4-35b-a3b', 'Qwen3.8-27B'],
+  grokImage: ['grok-imagine-image', 'grok-2-image-1212'],
+  grokVideo: ['grok-imagine-video', 'grok-imagine-video-1.5']
+};
+
+function isValidModelId(raw) {
+  return typeof raw === 'string' && MODEL_ID_RE.test(raw);
+}
+
+function readOptionalModelId(raw) {
+  if (raw === undefined || raw === null) return '';
+  const s = String(raw).trim();
+  if (!s) return '';
+  if (!isValidModelId(s)) {
+    const err = new Error('invalid_model_id');
+    err.code = 'invalid_model_id';
+    throw err;
+  }
+  return s;
+}
+
+function resolveLegModelId(leg, spec, modelsMap, cfg) {
+  const specModel = (spec && typeof spec === 'object') ? readOptionalModelId(spec.model) : '';
+  if (specModel) return specModel;
+  const mapped = modelsMap && typeof modelsMap === 'object' ? readOptionalModelId(modelsMap[leg]) : '';
+  if (mapped) return mapped;
+  if (leg === 'gemini') return cfg.geminiModel;
+  if (leg === 'grok') return cfg.grokModel;
+  if (leg === 'qwen') return cfg.qwenModel;
+  return '';
+}
+
+function collectFanoutModelOverrides(parsed) {
+  const models = {};
+  if (parsed && parsed.models !== undefined && parsed.models !== null) {
+    if (typeof parsed.models !== 'object' || Array.isArray(parsed.models)) {
+      const err = new Error('invalid_model_id');
+      err.code = 'invalid_model_id';
+      throw err;
+    }
+    ['gemini', 'grok', 'qwen'].forEach(function (leg) {
+      const checked = readOptionalModelId(parsed.models[leg]);
+      if (checked) models[leg] = checked;
+    });
+  }
+  const branches = parsed && parsed.branches;
+  if (branches && typeof branches === 'object' && !Array.isArray(branches)) {
+    Object.keys(branches).forEach(function (leg) {
+      const spec = branches[leg];
+      if (spec && typeof spec === 'object' && spec.model !== undefined) {
+        readOptionalModelId(spec.model);
+      }
+    });
+  }
+  return models;
+}
+
+function buildHealthModels(cfg) {
+  return {
+    defaults: {
+      gemini: cfg.geminiModel,
+      grok: cfg.grokModel,
+      qwen: cfg.qwenModel,
+      grokImage: cfg.grokImageModel,
+      grokVideo: cfg.grokVideoModel
+    },
+    presets: {
+      gemini: MODEL_PRESETS.gemini.slice(),
+      grok: MODEL_PRESETS.grok.slice(),
+      qwen: MODEL_PRESETS.qwen.slice(),
+      grokImage: MODEL_PRESETS.grokImage.slice(),
+      grokVideo: MODEL_PRESETS.grokVideo.slice()
+    }
+  };
+}
 
 function sha256Hex(v) {
   return crypto.createHash('sha256').update(String(v || ''), 'utf8').digest('hex');
@@ -421,6 +506,13 @@ function buildConfig(env, overrides) {
     grokSearchMode: o.grokSearchMode || e.ABBY_GROK_SEARCH_MODE || 'auto',
     grokImageModel: o.grokImageModel || e.ABBY_GROK_IMAGE_MODEL || 'grok-imagine-image',
     grokImageTimeoutMs: o.grokImageTimeoutMs || Number(e.ABBY_GROK_IMAGE_TIMEOUT_MS || 60000),
+    grokVideoModel: o.grokVideoModel || e.ABBY_GROK_VIDEO_MODEL || 'grok-imagine-video',
+    grokVideoUrl: o.grokVideoUrl || e.ABBY_GROK_VIDEO_URL || 'https://api.x.ai/v1/videos/generations',
+    grokVideoStatusUrl: o.grokVideoStatusUrl || e.ABBY_GROK_VIDEO_STATUS_URL || 'https://api.x.ai/v1/videos',
+    grokVideoConfigFile: o.grokVideoConfigFile !== undefined
+      ? o.grokVideoConfigFile
+      : (e.ABBY_GROK_VIDEO_CONFIG_FILE || '/var/lib/abby-reef/grok-video-config.json'),
+    grokVideoTimeoutMs: o.grokVideoTimeoutMs || Number(e.ABBY_GROK_VIDEO_TIMEOUT_MS || 60000),
     surrealRpcUrl: o.surrealRpcUrl || ('http://' + surrealBind + '/rpc'),
     surrealNs: o.surrealNs || 'abby_reef',
     surrealDb: o.surrealDb || 'reef',
@@ -985,6 +1077,16 @@ function createEdgeApp(overrides) {
     getApiKey: function () { return cfg.xaiKey; }
   });
 
+  const grokVideoService = (overrides && overrides.grokVideoService) || createGrokVideoService({
+    nowFn: cfg.nowFn,
+    generateUrl: cfg.grokVideoUrl,
+    statusUrl: cfg.grokVideoStatusUrl,
+    defaultModel: cfg.grokVideoModel,
+    timeoutMs: cfg.grokVideoTimeoutMs,
+    configFile: cfg.grokVideoConfigFile,
+    getApiKey: function () { return cfg.xaiKey; }
+  });
+
   async function commitD028Reef(correlationId, routeName, queryText, branchList, stitchedReply, mediaPointers, explicitSubjects, persistOpts) {
     const persist = persistOpts || {};
     const qHash = sha256Hex(queryText);
@@ -1028,7 +1130,8 @@ function createEdgeApp(overrides) {
           durationMs: b.durationMs,
           timeoutMs: b.timeoutMs,
           outputSha256: sha256Hex(b.reply || b.error || ''),
-          preview: String(b.reply || b.error || '').slice(0, 400)
+          preview: String(b.reply || b.error || '').slice(0, 400),
+          model: b.model || ''
         };
       }),
       committedAt: committedIso
@@ -1153,9 +1256,10 @@ function createEdgeApp(overrides) {
 
   async function invokeQwenRaw(prompt, maxTokens, timeoutMs, correlationId, temperature, topP, extraOpts) {
     const extra = extraOpts || {};
+    const usedModel = extra.model || cfg.qwenModel;
     const t0 = cfg.nowFn();
     if (!cfg.vllmKey) {
-      return { leg: 'qwen', ok: false, status: 'error', timeoutMs: timeoutMs, durationMs: 0, error: 'vllm_key_missing' };
+      return { leg: 'qwen', ok: false, status: 'error', timeoutMs: timeoutMs, durationMs: 0, error: 'vllm_key_missing', model: usedModel };
     }
     const now = cfg.nowFn();
     if (now < qwenCircuit.openUntil) {
@@ -1166,7 +1270,8 @@ function createEdgeApp(overrides) {
         status: 'circuit_open',
         timeoutMs: timeoutMs,
         durationMs: cfg.nowFn() - t0,
-        error: 'qwen_circuit_open_retry_' + retrySec + 's'
+        error: 'qwen_circuit_open_retry_' + retrySec + 's',
+        model: usedModel
       };
     }
     const probe = await probeQwenHealth(cfg.vllmHealthUrl, cfg.vllmModelsUrl, cfg.vllmKey, cfg.qwenConnectTimeoutMs);
@@ -1184,7 +1289,8 @@ function createEdgeApp(overrides) {
         status: 'unreachable',
         timeoutMs: cfg.qwenConnectTimeoutMs,
         durationMs: cfg.nowFn() - t0,
-        error: qwenCircuit.lastError
+        error: qwenCircuit.lastError,
+        model: usedModel
       };
     }
     const prevHealthy = qwenCircuitFingerprint();
@@ -1196,7 +1302,7 @@ function createEdgeApp(overrides) {
     try {
       const sys = extra.systemInstruction && String(extra.systemInstruction).trim();
       const payload = {
-        model: cfg.qwenModel,
+        model: usedModel,
         stream: false,
         messages: sys
           ? [{ role: 'system', content: sys }, { role: 'user', content: prompt }]
@@ -1234,7 +1340,8 @@ function createEdgeApp(overrides) {
         timeoutMs: timeoutMs,
         durationMs: cfg.nowFn() - t0,
         rawText: raw,
-        reply: text
+        reply: text,
+        model: usedModel
       };
     } catch (e) {
       const isTo = Boolean(e && (e.name === 'TimeoutError' || e.name === 'AbortError'));
@@ -1244,7 +1351,8 @@ function createEdgeApp(overrides) {
         status: isTo ? 'timeout' : 'error',
         timeoutMs: timeoutMs,
         durationMs: cfg.nowFn() - t0,
-        error: isTo ? ('branch_timeout_' + timeoutMs + 'ms') : String((e && e.message) || 'branch_error')
+        error: isTo ? ('branch_timeout_' + timeoutMs + 'ms') : String((e && e.message) || 'branch_error'),
+        model: usedModel
       };
     }
   }
@@ -1252,9 +1360,10 @@ function createEdgeApp(overrides) {
   async function invokeGeminiCall(opts) {
     const t0 = cfg.nowFn();
     const timeoutMs = opts.timeoutMs;
+    const usedModel = (opts && opts.model) ? String(opts.model) : cfg.geminiModel;
     try {
       if (!cfg.geminiKey) throw new Error('gemini_key_missing');
-      const u = cfg.geminiBaseUrl + '/' + encodeURIComponent(cfg.geminiModel) + ':generateContent?key=' + encodeURIComponent(cfg.geminiKey);
+      const u = cfg.geminiBaseUrl + '/' + encodeURIComponent(usedModel) + ':generateContent?key=' + encodeURIComponent(cfg.geminiKey);
       const genCfg = { maxOutputTokens: opts.maxTokens };
       if (opts.responseMimeType) genCfg.responseMimeType = opts.responseMimeType;
       if (typeof opts.temperature === 'number') genCfg.temperature = opts.temperature;
@@ -1289,7 +1398,8 @@ function createEdgeApp(overrides) {
         timeoutMs: timeoutMs,
         text: text,
         groundingSources: grounding.groundingSources,
-        webSearchQueries: grounding.webSearchQueries
+        webSearchQueries: grounding.webSearchQueries,
+        model: usedModel
       };
     } catch (e) {
       const isTo = Boolean(e && (e.name === 'TimeoutError' || e.name === 'AbortError'));
@@ -1298,7 +1408,8 @@ function createEdgeApp(overrides) {
         status: isTo ? 'timeout' : 'error',
         durationMs: cfg.nowFn() - t0,
         timeoutMs: timeoutMs,
-        error: isTo ? ('branch_timeout_' + timeoutMs + 'ms') : String((e && e.message) || 'gemini_error')
+        error: isTo ? ('branch_timeout_' + timeoutMs + 'ms') : String((e && e.message) || 'gemini_error'),
+        model: usedModel
       };
     }
   }
@@ -1323,13 +1434,16 @@ function createEdgeApp(overrides) {
           cfg.llmMaxTimeoutMs,
           cfg.maxTokensCeiling
         );
+    const usedModel = resolveLegModelId(leg, spec, branchOpts.models, cfg);
     try {
       if (leg === 'qwen') {
         const qRes = await invokeQwenRaw(prompt, qwenTokens, timeoutMs, correlationId, 0.6, 0.95, {
-          systemInstruction: sysPrompt
+          systemInstruction: sysPrompt,
+          model: usedModel
         });
+        qRes.model = usedModel;
         if (!qRes.ok) return qRes;
-        return { leg: 'qwen', ok: true, status: 'ok', timeoutMs: timeoutMs, durationMs: qRes.durationMs, reply: qRes.reply };
+        return { leg: 'qwen', ok: true, status: 'ok', timeoutMs: timeoutMs, durationMs: qRes.durationMs, reply: qRes.reply, model: usedModel };
       }
       if (leg === 'gemini') {
         const gRes = await invokeGeminiCall({
@@ -1338,10 +1452,11 @@ function createEdgeApp(overrides) {
           timeoutMs: timeoutMs,
           correlationId: correlationId,
           systemInstruction: sysPrompt,
-          webSearch: branchOpts.webSearch === true
+          webSearch: branchOpts.webSearch === true,
+          model: usedModel
         });
         if (!gRes.ok) {
-          return { leg: 'gemini', ok: false, status: gRes.status, timeoutMs: timeoutMs, durationMs: gRes.durationMs, error: gRes.error };
+          return { leg: 'gemini', ok: false, status: gRes.status, timeoutMs: timeoutMs, durationMs: gRes.durationMs, error: gRes.error, model: usedModel };
         }
         return {
           leg: 'gemini',
@@ -1350,7 +1465,8 @@ function createEdgeApp(overrides) {
           timeoutMs: timeoutMs,
           durationMs: gRes.durationMs,
           reply: gRes.text,
-          groundingSources: gRes.groundingSources || []
+          groundingSources: gRes.groundingSources || [],
+          model: usedModel
         };
       }
       if (leg === 'grok') {
@@ -1360,7 +1476,7 @@ function createEdgeApp(overrides) {
           ? [{ role: 'system', content: sysPrompt }, { role: 'user', content: prompt }]
           : [{ role: 'user', content: prompt }];
         const grokPayload = {
-          model: cfg.grokModel,
+          model: usedModel,
           stream: false,
           max_tokens: cloudTokens,
           messages: grokMessages
@@ -1401,7 +1517,8 @@ function createEdgeApp(overrides) {
           timeoutMs: timeoutMs,
           durationMs: cfg.nowFn() - t0,
           reply: text,
-          groundingSources: extractGrokCitations(d)
+          groundingSources: extractGrokCitations(d),
+          model: usedModel
         };
       }
       if (leg === 'browser') {
@@ -1413,7 +1530,8 @@ function createEdgeApp(overrides) {
             status: 'skipped',
             timeoutMs: 0,
             durationMs: Date.now() - t0,
-            error: 'browser_skipped_no_target_url'
+            error: 'browser_skipped_no_target_url',
+            model: 'browser'
           };
         }
         if (target.action === 'reject') {
@@ -1423,7 +1541,8 @@ function createEdgeApp(overrides) {
             status: 'rejected',
             timeoutMs: 0,
             durationMs: Date.now() - t0,
-            error: 'browser_invalid_start_url'
+            error: 'browser_invalid_start_url',
+            model: 'browser'
           };
         }
         if (!cfg.browserUrl || !cfg.browserToken) throw new Error('browser_unconfigured');
@@ -1448,10 +1567,11 @@ function createEdgeApp(overrides) {
             timeoutMs: timeoutMs,
             durationMs: cfg.nowFn() - t0,
             error: 'browser_safety_confirmation_required',
-            reply: text
+            reply: text,
+            model: 'browser'
           };
         }
-        return { leg: leg, ok: true, status: 'ok', timeoutMs: timeoutMs, durationMs: cfg.nowFn() - t0, reply: text };
+        return { leg: leg, ok: true, status: 'ok', timeoutMs: timeoutMs, durationMs: cfg.nowFn() - t0, reply: text, model: 'browser' };
       }
       throw new Error('unknown_leg_' + leg);
     } catch (e) {
@@ -1462,7 +1582,8 @@ function createEdgeApp(overrides) {
         status: isTo ? 'timeout' : 'error',
         timeoutMs: timeoutMs,
         durationMs: cfg.nowFn() - t0,
-        error: isTo ? ('branch_timeout_' + timeoutMs + 'ms') : String((e && e.message) || 'branch_error')
+        error: isTo ? ('branch_timeout_' + timeoutMs + 'ms') : String((e && e.message) || 'branch_error'),
+        model: usedModel || (leg === 'browser' ? 'browser' : '')
       };
     }
   }
@@ -1623,8 +1744,9 @@ function createEdgeApp(overrides) {
     const now = cfg.nowFn();
     sendJson(res, 200, {
       status: 'ok',
-      version: 'd066',
+      version: 'd067',
       workflows: ['cr'],
+      models: buildHealthModels(cfg),
       jira: {
         configured: Boolean(jiraBridge.isConfigured()),
         allowedProjects: cfg.jiraAllowedProjects.slice()
@@ -1632,6 +1754,11 @@ function createEdgeApp(overrides) {
       grokImage: {
         configured: grokImageService.isConfigured(),
         defaultModel: grokImageService.defaultModel
+      },
+      grokVideo: {
+        configured: grokVideoService.isConfigured(),
+        defaultModel: grokVideoService.defaultModel,
+        persistMode: grokVideoService.getPersistMode()
       },
       driveAssetSink: {
         adapterMode: driveSink.adapterMode,
@@ -1685,6 +1812,63 @@ function createEdgeApp(overrides) {
       return;
     }
     sendJson(res, 502, { ok: false, error: 'gkimage_internal_error' }, correlationId, startedAt, { route: 'images_grok', error: 'gkimage_internal_error' });
+  }
+
+  function sendGrokVideoError(res, err, correlationId, startedAt, routeName) {
+    if (err instanceof GrokVideoError || (err && err.name === 'GrokVideoError')) {
+      const payload = { ok: false, error: err.errorCode || 'gkvideo_error' };
+      if (err.detail) payload.detail = err.detail;
+      sendJson(res, err.httpStatus || 502, payload, correlationId, startedAt, {
+        route: routeName,
+        error: err.errorCode || 'gkvideo_error'
+      });
+      return;
+    }
+    sendJson(res, 502, { ok: false, error: 'gkvideo_internal_error' }, correlationId, startedAt, {
+      route: routeName,
+      error: 'gkvideo_internal_error'
+    });
+  }
+
+  async function maybeSaveGrokImageToDrive(parsed, rendered, correlationId) {
+    const wantsSave = parsed.saveToDrive === true || (parsed.saveToDrive && typeof parsed.saveToDrive === 'object');
+    if (!wantsSave) return null;
+    const prefix = sanitiseImageFilenamePrefix(
+      parsed.filenamePrefix || rendered.filenamePrefix || 'v1-grok-image',
+      'v1-grok-image'
+    );
+    let relativePath = '';
+    if (parsed.saveToDrive && typeof parsed.saveToDrive === 'object') {
+      relativePath = String(parsed.saveToDrive.relativePath || parsed.saveToDrive.path || '').trim();
+    }
+    if (!relativePath) {
+      relativePath = 'media/' + prefix + '-' + String(cfg.nowFn()) + '.jpg';
+    }
+    let contentBase64 = rendered.b64_json || '';
+    if (!contentBase64 && rendered.url) {
+      const imgResp = await fetch(rendered.url, { signal: AbortSignal.timeout(cfg.grokImageTimeoutMs) });
+      if (!imgResp.ok) {
+        return { ok: false, error: 'gkimage_drive_fetch_failed' };
+      }
+      const buf = Buffer.from(await imgResp.arrayBuffer());
+      contentBase64 = buf.toString('base64');
+    }
+    if (!contentBase64) return { ok: false, error: 'gkimage_drive_content_missing' };
+    try {
+      return await driveSink.saveAsset({
+        correlationId: correlationId,
+        relativePath: relativePath,
+        mimeType: rendered.mimeType || 'image/jpeg',
+        contentBase64: contentBase64,
+        sourceRoute: 'images_grok'
+      });
+    } catch (dErr) {
+      return {
+        ok: false,
+        error: (dErr && dErr.errorCode) || 'drive_upload_failed',
+        rule: (dErr && dErr.rule) || null
+      };
+    }
   }
 
   function sendJiraError(res, err, correlationId, startedAt, routeName) {
@@ -2037,6 +2221,140 @@ function createEdgeApp(overrides) {
         return;
       }
       handleSseEvents(req, res, url, startedAt);
+      return;
+    }
+
+    if (cleanPath === '/v1/grok/video/config' && (req.method === 'GET' || req.method === 'POST' || req.method === 'PUT')) {
+      const mutating = req.method !== 'GET';
+      const gate = authoriseRequest(req, mutating);
+      if (!gate.ok) {
+        sendJson(res, gate.status, { error: gate.error }, '', startedAt);
+        return;
+      }
+      if (req.method === 'GET') {
+        sendJson(res, 200, grokVideoService.getConfig(), '', startedAt, { route: 'grok_video_config_get' });
+        return;
+      }
+      if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
+        sendJson(res, 415, { error: 'json_only' }, '', startedAt);
+        return;
+      }
+      readJsonBody(req, cfg.maxBody).then(function (bodyRes) {
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
+          return;
+        }
+        try {
+          const saved = grokVideoService.saveConfig(bodyRes.parsed || {});
+          emitSseEvent('grok.video.config.updated', {
+            persistMode: saved.persistMode,
+            persisted: saved.persisted,
+            model: saved.config && saved.config.model
+          });
+          sendJson(res, 200, saved, '', startedAt, { route: 'grok_video_config_save' });
+        } catch (err) {
+          sendGrokVideoError(res, err, '', startedAt, 'grok_video_config_save');
+        }
+      });
+      return;
+    }
+
+    const videoStatusMatch = cleanPath.match(/^\/v1\/grok\/video\/status\/([^/]+)$/);
+    if (videoStatusMatch && req.method === 'GET') {
+      const gate = authoriseRequest(req, false);
+      if (!gate.ok) {
+        sendJson(res, gate.status, { error: gate.error }, '', startedAt);
+        return;
+      }
+      const requestId = decodeURIComponent(videoStatusMatch[1] || '');
+      if (!isValidRequestId(requestId)) {
+        sendJson(res, 400, { ok: false, error: 'gkvideo_request_id_invalid' }, '', startedAt, { route: 'grok_video_status' });
+        return;
+      }
+      grokVideoService.pollStatus(requestId, '').then(function (statusBody) {
+        sendJson(res, 200, statusBody, '', startedAt, { route: 'grok_video_status', requestId: requestId });
+      }).catch(function (err) {
+        sendGrokVideoError(res, err, '', startedAt, 'grok_video_status');
+      });
+      return;
+    }
+
+    if (cleanPath === '/v1/grok/video/generate' && req.method === 'POST') {
+      const gate = authoriseRequest(req, true);
+      if (!gate.ok) {
+        sendJson(res, gate.status, { error: gate.error }, '', startedAt);
+        return;
+      }
+      if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
+        sendJson(res, 415, { error: 'json_only' }, '', startedAt);
+        return;
+      }
+      if (inFlight >= cfg.maxInflight) {
+        sendJson(res, 429, { error: 'too_many_requests' }, '', startedAt);
+        return;
+      }
+      readJsonBody(req, cfg.maxBody).then(async function (bodyRes) {
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
+          return;
+        }
+        const parsed = bodyRes.parsed || {};
+        const hdrCid = req.headers['x-correlation-id'];
+        const correlationId = (typeof hdrCid === 'string' && hdrCid.trim())
+          ? hdrCid.trim()
+          : ((typeof parsed.correlationId === 'string' && parsed.correlationId) ? parsed.correlationId : ('gkvideo-' + cfg.nowFn()));
+        if (typeof correlationId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(correlationId)) {
+          sendJson(res, 400, { error: 'correlationId_invalid' }, '', startedAt);
+          return;
+        }
+        inFlight += 1;
+        try {
+          const submitted = await grokVideoService.generateVideo(Object.assign({}, parsed, { correlationId: correlationId }));
+          const branchWrap = [{
+            leg: 'grok_video:' + submitted.model,
+            ok: true,
+            status: submitted.status,
+            timeoutMs: cfg.grokVideoTimeoutMs,
+            durationMs: submitted.durationMs,
+            reply: submitted.requestId,
+            model: submitted.model
+          }];
+          let reef = { committed: false };
+          try {
+            reef = await commitD028Reef(
+              correlationId,
+              'grok_video',
+              'GROK VIDEO [' + submitted.model + ']: ' + String(parsed.prompt || '').slice(0, 1800),
+              branchWrap,
+              submitted.requestId,
+              [],
+              parsed.subjects
+            );
+          } catch (re) {
+            reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
+          }
+          emitSseEvent('grok.video.submitted', {
+            correlationId: correlationId,
+            requestId: submitted.requestId,
+            model: submitted.model,
+            status: submitted.status,
+            historyId: (reef && reef.historyId) || ''
+          });
+          sendJson(res, 200, {
+            ok: true,
+            correlationId: correlationId,
+            requestId: submitted.requestId,
+            status: submitted.status,
+            model: submitted.model,
+            appliedConfig: submitted.appliedConfig,
+            reef: reef
+          }, correlationId, startedAt, { route: 'grok_video_generate', model: submitted.model });
+        } catch (err) {
+          sendGrokVideoError(res, err, correlationId, startedAt, 'grok_video_generate');
+        } finally {
+          inFlight = Math.max(0, inFlight - 1);
+        }
+      });
       return;
     }
 
@@ -2510,21 +2828,34 @@ function createEdgeApp(overrides) {
             prompt: promptText,
             aspectRatio: parsed.aspectRatio !== undefined ? parsed.aspectRatio : parsed.aspect_ratio,
             resolution: parsed.resolution,
-            model: parsed.model
+            model: parsed.model,
+            n: parsed.n,
+            response_format: parsed.response_format !== undefined ? parsed.response_format : parsed.responseFormat,
+            quality: parsed.quality,
+            style: parsed.style,
+            saveToDrive: parsed.saveToDrive,
+            filenamePrefix: parsed.filenamePrefix
           });
-          const urlSha = sha256Hex(rendered.url);
-          const ptr = { sha256: urlSha, driveUri: rendered.url, mimeType: rendered.mimeType, sourceRoute: 'images_grok' };
+          const urlSha = sha256Hex(rendered.url || rendered.b64_json || '');
+          const ptr = { sha256: urlSha, driveUri: rendered.url || '', mimeType: rendered.mimeType, sourceRoute: 'images_grok' };
           const branchWrap = [{
             leg: 'grok_image:' + rendered.model,
             ok: true,
             status: 'ok',
             timeoutMs: cfg.grokImageTimeoutMs,
             durationMs: rendered.durationMs,
-            reply: rendered.url
+            reply: rendered.url || ('b64_json:' + String((rendered.b64_json || '').length)),
+            model: rendered.model
           }];
+          let driveAsset = null;
+          try {
+            driveAsset = await maybeSaveGrokImageToDrive(parsed, rendered, correlationId);
+          } catch (driveErr) {
+            driveAsset = { ok: false, error: String((driveErr && driveErr.message) || 'drive_upload_failed') };
+          }
           let reef = { committed: false };
           try {
-            reef = await commitD028Reef(correlationId, 'images_grok', 'GROK IMAGE [' + rendered.model + ']: ' + promptText, branchWrap, rendered.url, [ptr], parsed.subjects);
+            reef = await commitD028Reef(correlationId, 'images_grok', 'GROK IMAGE [' + rendered.model + ']: ' + promptText, branchWrap, rendered.url || 'b64_json', [ptr], parsed.subjects);
           } catch (re) {
             reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
           }
@@ -2535,7 +2866,7 @@ function createEdgeApp(overrides) {
             urlSha256: urlSha,
             historyId: (reef && reef.historyId) || ''
           });
-          sendJson(res, 200, Object.assign({ correlationId: correlationId }, rendered, { reef: reef }), correlationId, startedAt, {
+          sendJson(res, 200, Object.assign({ correlationId: correlationId }, rendered, { reef: reef, driveAsset: driveAsset }), correlationId, startedAt, {
             route: 'images_grok',
             model: rendered.model,
             reefCommitted: Boolean(reef && reef.committed)
@@ -2768,6 +3099,16 @@ function createEdgeApp(overrides) {
       const webSearch = resolveFanoutWebSearch(parsed, reqMode);
       const isFanout = cleanPath === '/fanout' || cleanPath === '/v1/fanout' || Array.isArray(parsed.legs) || Boolean(parsed.branches);
 
+      let fanoutModels = {};
+      if (isFanout) {
+        try {
+          fanoutModels = collectFanoutModelOverrides(parsed);
+        } catch (modelErr) {
+          sendJson(res, 400, { error: 'invalid_model_id' }, correlationId, startedAt);
+          return;
+        }
+      }
+
       inFlight += 1;
       try {
         if (isFanout) {
@@ -2784,7 +3125,8 @@ function createEdgeApp(overrides) {
             return runSingleLeg(leg, spec, correlationId, explicitTopMaxTokens, {
               mode: reqMode,
               rawBypass: rawBypass,
-              webSearch: webSearch
+              webSearch: webSearch,
+              models: fanoutModels
             });
           }));
           const stitched = branches.map(function (b) {
@@ -2946,6 +3288,7 @@ function createEdgeApp(overrides) {
     server: server,
     driveSink: driveSink,
     grokImageService: grokImageService,
+    grokVideoService: grokVideoService,
     surrealQuery: surrealQuery,
     ensureReefIndexes: ensureReefIndexes,
     emitSseEvent: emitSseEvent,
@@ -2965,7 +3308,7 @@ if (require.main === module) {
   app.server.listen(app.cfg.port, app.cfg.host, function () {
     console.log(JSON.stringify({
       ts: new Date().toISOString(),
-      msg: 'abby-edge listening (d066)',
+      msg: 'abby-edge listening (d067)',
       host: app.cfg.host,
       port: app.cfg.port,
       workflows: ['cr'],
@@ -2993,5 +3336,8 @@ module.exports = {
   validateJiraBaseUrl: validateJiraBaseUrl,
   textToAdfDoc: textToAdfDoc,
   DEFAULT_REEF_CHAT_SYSTEM_PROMPT: DEFAULT_REEF_CHAT_SYSTEM_PROMPT,
-  resolveFanoutWebSearch: resolveFanoutWebSearch
+  resolveFanoutWebSearch: resolveFanoutWebSearch,
+  isValidModelId: isValidModelId,
+  MODEL_ID_RE: MODEL_ID_RE,
+  MODEL_PRESETS: MODEL_PRESETS
 };
