@@ -16,6 +16,14 @@ const {
   buildManifest,
   buildConsoleHtml
 } = require('./console_ui.js');
+const {
+  JiraBridgeError,
+  validateJiraBaseUrl,
+  parseAllowedProjects,
+  parseIssueKey,
+  createJiraBridge,
+  textToAdfDoc
+} = require('./jira_bridge.js');
 
 const STOP_WORDS = new Set([
   'about', 'after', 'again', 'against', 'also', 'because', 'been', 'before', 'being', 'between', 'both',
@@ -337,6 +345,23 @@ function buildConfig(env, overrides) {
     driveApiBaseUrl: o.driveApiBaseUrl || e.ABBY_DRIVE_API_BASE_URL || 'https://www.googleapis.com/drive/v3',
     driveUploadBaseUrl: o.driveUploadBaseUrl || e.ABBY_DRIVE_UPLOAD_BASE_URL || 'https://www.googleapis.com/upload/drive/v3',
     driveStorageAdapter: o.driveStorageAdapter || null,
+    jiraBaseUrl: (function () {
+      const raw = o.jiraBaseUrl !== undefined ? o.jiraBaseUrl : (e.JIRA_BASE_URL || '');
+      const checked = validateJiraBaseUrl(raw);
+      return checked.ok ? checked.url : '';
+    })(),
+    jiraBaseUrlError: (function () {
+      const raw = o.jiraBaseUrl !== undefined ? o.jiraBaseUrl : (e.JIRA_BASE_URL || '');
+      const checked = validateJiraBaseUrl(raw);
+      return checked.ok ? '' : (checked.error || 'jira_base_url_invalid');
+    })(),
+    jiraEmail: o.jiraEmail !== undefined ? o.jiraEmail : (e.JIRA_EMAIL || ''),
+    jiraApiToken: o.jiraApiToken !== undefined ? o.jiraApiToken : (e.JIRA_API_TOKEN || ''),
+    jiraAllowedProjects: parseAllowedProjects(
+      o.jiraAllowedProjects !== undefined ? o.jiraAllowedProjects : (e.JIRA_ALLOWED_PROJECTS || 'GW')
+    ),
+    jiraTimeoutMs: o.jiraTimeoutMs || Number(e.ABBY_JIRA_TIMEOUT_MS || 15000),
+    jiraFetch: o.jiraFetch || null,
     nowFn: o.nowFn || Date.now,
     quietLogs: Boolean(o.quietLogs)
   };
@@ -711,9 +736,20 @@ function createEdgeApp(overrides) {
         cfg.browserToken,
         cfg.surrealPass,
         cfg.driveClientSecret,
-        cfg.driveRefreshToken
+        cfg.driveRefreshToken,
+        cfg.jiraApiToken
       ];
     }
+  });
+
+  const jiraBridge = (overrides && overrides.jiraBridge) || createJiraBridge({
+    baseUrl: cfg.jiraBaseUrl,
+    email: cfg.jiraEmail,
+    apiToken: cfg.jiraApiToken,
+    allowedProjects: cfg.jiraAllowedProjects,
+    timeoutMs: cfg.jiraTimeoutMs,
+    nowFn: cfg.nowFn,
+    fetchFn: cfg.jiraFetch || fetch
   });
 
   const grokImageService = (overrides && overrides.grokImageService) || createGrokImageService({
@@ -1174,8 +1210,12 @@ function createEdgeApp(overrides) {
     const now = cfg.nowFn();
     sendJson(res, 200, {
       status: 'ok',
-      version: 'd060',
+      version: 'd061',
       workflows: ['cr'],
+      jira: {
+        configured: Boolean(jiraBridge.isConfigured()),
+        allowedProjects: cfg.jiraAllowedProjects.slice()
+      },
       grokImage: {
         configured: grokImageService.isConfigured(),
         defaultModel: grokImageService.defaultModel
@@ -1236,6 +1276,142 @@ function createEdgeApp(overrides) {
       return;
     }
     sendJson(res, 502, { ok: false, error: 'gkimage_internal_error' }, correlationId, startedAt, { route: 'images_grok', error: 'gkimage_internal_error' });
+  }
+
+  function sendJiraError(res, err, correlationId, startedAt, routeName) {
+    if (err instanceof JiraBridgeError || (err && err.name === 'JiraBridgeError')) {
+      const payload = { ok: false, error: err.errorCode || 'jira_error' };
+      sendJson(res, err.httpStatus || 502, payload, correlationId, startedAt, {
+        route: routeName,
+        error: err.errorCode || 'jira_error'
+      });
+      return;
+    }
+    sendJson(res, 502, { ok: false, error: 'jira_internal_error' }, correlationId, startedAt, {
+      route: routeName,
+      error: 'jira_internal_error'
+    });
+  }
+
+  function parseGemVerdictJson(rawText) {
+    let candidate = String(rawText || '').trim();
+    if (candidate.indexOf('```') === 0) {
+      candidate = candidate.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+    }
+    const parsed = JSON.parse(candidate);
+    const verdict = String(parsed.verdict || '').toUpperCase();
+    if (verdict !== 'PASS' && verdict !== 'NEEDS_WORK' && verdict !== 'BLOCKED') {
+      throw new Error('gem_verdict_invalid');
+    }
+    const recommended = String(parsed.recommendedStatus || '');
+    const allowedStatus = ['In Progress', 'In Review', 'Done'];
+    return {
+      verdict: verdict,
+      tldr: String(parsed.tldr || '').trim().slice(0, 600),
+      findings: Array.isArray(parsed.findings) ? parsed.findings.map(function (x) { return String(x).trim(); }).filter(Boolean).slice(0, 16) : [],
+      missingCriteria: Array.isArray(parsed.missingCriteria) ? parsed.missingCriteria.map(function (x) { return String(x).trim(); }).filter(Boolean).slice(0, 16) : [],
+      recommendedStatus: allowedStatus.indexOf(recommended) !== -1 ? recommended : 'In Review'
+    };
+  }
+
+  function formatGemAuditComment(issueKey, correlationId, verdict) {
+    const lines = [
+      '[Gem • Abby Reef Architect Review | Verdict: ' + verdict.verdict + ' | Corr: ' + correlationId + ']',
+      '',
+      'TL;DR',
+      verdict.tldr || 'Gem returned a verdict without a summary.',
+      '',
+      'FINDINGS'
+    ];
+    (verdict.findings.length ? verdict.findings : ['No concrete findings were returned.']).forEach(function (item) {
+      lines.push('- ' + item);
+    });
+    lines.push('');
+    lines.push('MISSING CRITERIA');
+    (verdict.missingCriteria.length ? verdict.missingCriteria : ['None recorded.']).forEach(function (item) {
+      lines.push('- ' + item);
+    });
+    lines.push('');
+    lines.push('Recommended status: ' + verdict.recommendedStatus);
+    lines.push('Ticket: ' + issueKey);
+    return lines.join('\n');
+  }
+
+  function buildGemReviewPrompt(issue, extras) {
+    const comments = (issue.comments || []).slice(-5).map(function (c, idx) {
+      return String(idx + 1) + '. ' + (c.author || 'unknown') + ': ' + String(c.body || '').slice(0, 800);
+    }).join('\n');
+    return [
+      'You are Gem, the adversarial OKF v0.1 Architect reviewing a live Abby Reef Jira ticket.',
+      'Return STRICT JSON only. Never use tables, grids, ASCII art, or markdown table syntax.',
+      'JSON schema:',
+      '{"verdict":"PASS"|"NEEDS_WORK"|"BLOCKED","tldr":"2-line plain verdict summary","findings":["concrete bolt or verification point"],"missingCriteria":["unmet requirement or empty array"],"recommendedStatus":"In Progress"|"In Review"|"Done"}',
+      '',
+      'Ticket: ' + issue.key,
+      'Status: ' + (issue.status || ''),
+      'Summary: ' + (issue.summary || ''),
+      'Description:',
+      String(issue.description || '').slice(0, 6000),
+      '',
+      'Last comments:',
+      comments || '(none)',
+      '',
+      'Supplementary context:',
+      String((extras && extras.supplementaryContext) || '').slice(0, 4000),
+      '',
+      'Code or diff snippet:',
+      String((extras && extras.codeOrDiffSnippet) || '').slice(0, 8000)
+    ].join('\n');
+  }
+
+  async function commitJiraProvenance(correlationId, routeName, queryText, replyText, issueKey) {
+    const branchWrap = [{
+      leg: 'jira',
+      ok: true,
+      status: 'ok',
+      timeoutMs: cfg.jiraTimeoutMs,
+      durationMs: 0,
+      reply: replyText
+    }];
+    return commitD028Reef(correlationId, routeName, queryText, branchWrap, replyText, [], [issueKey]);
+  }
+
+  function matchJiraPath(cleanPath) {
+    const p = String(cleanPath || '');
+    if (p === '/v1/jira/issues') return { kind: 'collection' };
+    const m = p.match(/^\/v1\/jira\/issues\/([^/]+)(?:\/(comment|transition|gem-review))?$/);
+    if (!m) return null;
+    return { kind: m[2] || 'item', issueKey: decodeURIComponent(m[1]) };
+  }
+
+  async function postCrJiraReceipt(jiraIssueKey, wfResult, correlationId) {
+    const parsed = parseIssueKey(jiraIssueKey);
+    if (!parsed.ok) return { ok: false, error: parsed.error };
+    if (cfg.jiraAllowedProjects.indexOf(parsed.projectKey) === -1) {
+      return { ok: false, error: 'jira_project_forbidden' };
+    }
+    if (!jiraBridge.isConfigured()) return { ok: false, error: 'jira_unconfigured' };
+    const driveUri = wfResult && wfResult.driveAsset && wfResult.driveAsset.driveUri
+      ? String(wfResult.driveAsset.driveUri)
+      : '';
+    const historyId = wfResult && wfResult.reef && wfResult.reef.historyId
+      ? String(wfResult.reef.historyId)
+      : '';
+    const receipt = [
+      '[CR Gate Receipt | ' + parsed.issueKey + ']',
+      'workflowStatus: ' + String((wfResult && wfResult.workflowStatus) || 'STEP_FAILED'),
+      'correlationId: ' + correlationId,
+      'historyId: ' + (historyId || '(none)'),
+      driveUri ? ('driveUri: ' + driveUri) : 'driveUri: (none)'
+    ].join('\n');
+    const posted = await jiraBridge.addComment(parsed.issueKey, receipt);
+    emitSseEvent('jira.issue.commented', {
+      correlationId: correlationId,
+      issueKey: parsed.issueKey,
+      commentId: posted.commentId,
+      source: 'workflow_cr_receipt'
+    });
+    return { ok: true, issueKey: parsed.issueKey, commentId: posted.commentId };
   }
 
   const server = http.createServer(function (req, res) {
@@ -1319,6 +1495,285 @@ function createEdgeApp(overrides) {
         return;
       }
       handleSseEvents(req, res, url, startedAt);
+      return;
+    }
+
+    const jiraMatch = matchJiraPath(cleanPath);
+    if (jiraMatch && (req.method === 'GET' || req.method === 'POST')) {
+      const mutating = req.method === 'POST';
+      const gate = authoriseRequest(req, mutating);
+      if (!gate.ok) {
+        sendJson(res, gate.status, { error: gate.error }, '', startedAt);
+        return;
+      }
+      if (cfg.jiraBaseUrlError) {
+        sendJson(res, 400, { ok: false, error: 'jira_base_url_invalid' }, '', startedAt, { route: 'jira' });
+        return;
+      }
+      if (!jiraBridge.isConfigured()) {
+        sendJson(res, 503, { ok: false, error: 'jira_unconfigured' }, '', startedAt, { route: 'jira' });
+        return;
+      }
+
+      if (req.method === 'GET' && jiraMatch.kind === 'collection') {
+        const projectKey = url.searchParams.get('project') || cfg.jiraAllowedProjects[0] || 'GW';
+        const statusCategory = url.searchParams.get('statusCategory') || url.searchParams.get('category') || '';
+        const limit = url.searchParams.get('limit');
+        const nextPageToken = url.searchParams.get('nextPageToken') || '';
+        jiraBridge.listIssues({
+          projectKey: projectKey,
+          statusCategory: statusCategory,
+          limit: limit,
+          nextPageToken: nextPageToken
+        }).then(function (listed) {
+          sendJson(res, 200, listed, '', startedAt, { route: 'jira_list', projectKey: listed.projectKey });
+        }).catch(function (err) {
+          sendJiraError(res, err, '', startedAt, 'jira_list');
+        });
+        return;
+      }
+
+      if (req.method === 'GET' && jiraMatch.kind === 'item') {
+        jiraBridge.getIssue(jiraMatch.issueKey, 10).then(function (issue) {
+          sendJson(res, 200, issue, '', startedAt, { route: 'jira_get', issueKey: issue.key });
+        }).catch(function (err) {
+          sendJiraError(res, err, '', startedAt, 'jira_get');
+        });
+        return;
+      }
+
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' }, '', startedAt);
+        return;
+      }
+      if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
+        sendJson(res, 415, { error: 'json_only' }, '', startedAt);
+        return;
+      }
+      if (inFlight >= cfg.maxInflight) {
+        sendJson(res, 429, { error: 'too_many_requests' }, '', startedAt);
+        return;
+      }
+
+      readJsonBody(req, cfg.maxBody).then(async function (bodyRes) {
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
+          return;
+        }
+        const parsed = bodyRes.parsed || {};
+        const hdrCid = req.headers['x-correlation-id'];
+        const correlationId = (typeof hdrCid === 'string' && hdrCid.trim())
+          ? hdrCid.trim()
+          : ((typeof parsed.correlationId === 'string' && parsed.correlationId) ? parsed.correlationId : ('jira-' + cfg.nowFn()));
+        if (typeof correlationId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(correlationId)) {
+          sendJson(res, 400, { error: 'correlationId_invalid' }, '', startedAt);
+          return;
+        }
+
+        inFlight += 1;
+        try {
+          if (jiraMatch.kind === 'collection') {
+            const created = await jiraBridge.createIssue({
+              projectKey: parsed.projectKey || 'GW',
+              summary: parsed.summary,
+              description: parsed.description,
+              issueType: parsed.issueType || 'Task',
+              labels: parsed.labels
+            });
+            let reef = { committed: false };
+            try {
+              reef = await commitJiraProvenance(
+                correlationId,
+                'jira_issue_create',
+                'JIRA CREATE ' + created.key + ': ' + created.summary,
+                created.key,
+                created.key
+              );
+            } catch (re) {
+              reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
+            }
+            emitSseEvent('jira.issue.created', {
+              correlationId: correlationId,
+              issueKey: created.key,
+              summary: created.summary,
+              historyId: (reef && reef.historyId) || ''
+            });
+            sendJson(res, 200, Object.assign({}, created, { correlationId: correlationId, reef: reef }), correlationId, startedAt, {
+              route: 'jira_create',
+              issueKey: created.key
+            });
+            return;
+          }
+
+          if (jiraMatch.kind === 'comment') {
+            const commentText = typeof parsed.comment === 'string' ? parsed.comment
+              : (typeof parsed.body === 'string' ? parsed.body : '');
+            const commented = await jiraBridge.addComment(jiraMatch.issueKey, commentText);
+            let reef = { committed: false };
+            try {
+              reef = await commitJiraProvenance(
+                correlationId,
+                'jira_issue_comment',
+                'JIRA COMMENT ' + commented.issueKey,
+                commented.body,
+                commented.issueKey
+              );
+            } catch (re) {
+              reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
+            }
+            emitSseEvent('jira.issue.commented', {
+              correlationId: correlationId,
+              issueKey: commented.issueKey,
+              commentId: commented.commentId,
+              historyId: (reef && reef.historyId) || ''
+            });
+            sendJson(res, 200, Object.assign({}, commented, { correlationId: correlationId, reef: reef }), correlationId, startedAt, {
+              route: 'jira_comment',
+              issueKey: commented.issueKey
+            });
+            return;
+          }
+
+          if (jiraMatch.kind === 'transition') {
+            const moved = await jiraBridge.transitionIssue(jiraMatch.issueKey, {
+              transitionId: parsed.transitionId,
+              transition: parsed.transition,
+              transitionTo: parsed.transitionTo,
+              name: parsed.name,
+              comment: parsed.comment
+            });
+            let reef = { committed: false };
+            try {
+              reef = await commitJiraProvenance(
+                correlationId,
+                'jira_issue_transition',
+                'JIRA TRANSITION ' + moved.issueKey + ' -> ' + (moved.to || moved.transitionName),
+                moved.transitionId,
+                moved.issueKey
+              );
+            } catch (re) {
+              reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
+            }
+            if (moved.comment) {
+              emitSseEvent('jira.issue.commented', {
+                correlationId: correlationId,
+                issueKey: moved.issueKey,
+                commentId: moved.comment.commentId,
+                historyId: (reef && reef.historyId) || ''
+              });
+            }
+            emitSseEvent('jira.issue.transitioned', {
+              correlationId: correlationId,
+              issueKey: moved.issueKey,
+              transitionId: moved.transitionId,
+              to: moved.to,
+              historyId: (reef && reef.historyId) || ''
+            });
+            sendJson(res, 200, Object.assign({}, moved, { correlationId: correlationId, reef: reef }), correlationId, startedAt, {
+              route: 'jira_transition',
+              issueKey: moved.issueKey
+            });
+            return;
+          }
+
+          if (jiraMatch.kind === 'gem-review') {
+            const issue = await jiraBridge.getIssue(jiraMatch.issueKey, 10);
+            const gem = await invokeGeminiCall({
+              prompt: buildGemReviewPrompt(issue, {
+                supplementaryContext: parsed.supplementaryContext,
+                codeOrDiffSnippet: parsed.codeOrDiffSnippet
+              }),
+              maxTokens: 8192,
+              temperature: 0.1,
+              responseMimeType: 'application/json',
+              timeoutMs: 60000,
+              correlationId: correlationId
+            });
+            if (!gem || !gem.ok) {
+              sendJson(res, 502, { ok: false, error: (gem && gem.error) || 'gem_review_failed' }, correlationId, startedAt, {
+                route: 'jira_gem_review'
+              });
+              return;
+            }
+            let verdict;
+            try {
+              verdict = parseGemVerdictJson(gem.text);
+            } catch (parseErr) {
+              sendJson(res, 502, { ok: false, error: 'gem_verdict_invalid' }, correlationId, startedAt, {
+                route: 'jira_gem_review'
+              });
+              return;
+            }
+            const commentText = formatGemAuditComment(issue.key, correlationId, verdict);
+            const postToJira = parsed.postToJira === true;
+            let posted = null;
+            let transitioned = null;
+            if (postToJira) {
+              posted = await jiraBridge.addComment(issue.key, commentText);
+              emitSseEvent('jira.issue.commented', {
+                correlationId: correlationId,
+                issueKey: issue.key,
+                commentId: posted.commentId
+              });
+              if (typeof parsed.transitionTo === 'string' && parsed.transitionTo.trim()) {
+                transitioned = await jiraBridge.transitionIssue(issue.key, {
+                  transitionTo: parsed.transitionTo.trim()
+                });
+                emitSseEvent('jira.issue.transitioned', {
+                  correlationId: correlationId,
+                  issueKey: issue.key,
+                  transitionId: transitioned.transitionId,
+                  to: transitioned.to
+                });
+              }
+            }
+            let reef = { committed: false };
+            try {
+              reef = await commitJiraProvenance(
+                correlationId,
+                'jira_gem_review',
+                'JIRA GEM REVIEW ' + issue.key + ' verdict ' + verdict.verdict,
+                commentText,
+                issue.key
+              );
+            } catch (re) {
+              reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
+            }
+            if (postToJira) {
+              emitSseEvent('jira.gem.reviewed', {
+                correlationId: correlationId,
+                issueKey: issue.key,
+                verdict: verdict.verdict,
+                posted: true,
+                historyId: (reef && reef.historyId) || ''
+              });
+            }
+            sendJson(res, 200, {
+              ok: true,
+              correlationId: correlationId,
+              issueKey: issue.key,
+              postToJira: postToJira,
+              verdict: verdict.verdict,
+              tldr: verdict.tldr,
+              findings: verdict.findings,
+              missingCriteria: verdict.missingCriteria,
+              recommendedStatus: verdict.recommendedStatus,
+              commentText: commentText,
+              posted: Boolean(posted),
+              commentId: posted ? posted.commentId : '',
+              transition: transitioned,
+              reef: reef
+            }, correlationId, startedAt, { route: 'jira_gem_review', issueKey: issue.key, verdict: verdict.verdict });
+            return;
+          }
+
+          sendJson(res, 404, { error: 'not_found' }, correlationId, startedAt);
+        } catch (jErr) {
+          sendJiraError(res, jErr, correlationId, startedAt, 'jira');
+        } finally {
+          inFlight = Math.max(0, inFlight - 1);
+        }
+      });
       return;
     }
 
@@ -1586,6 +2041,19 @@ function createEdgeApp(overrides) {
           sendDriveSinkError(res, pathErr, correlationId, startedAt, 'workflow_cr');
           return;
         }
+        let crJiraIssueKey = '';
+        if (parsed.jiraIssueKey) {
+          const parsedKey = parseIssueKey(parsed.jiraIssueKey);
+          if (!parsedKey.ok) {
+            sendJson(res, 400, { error: parsedKey.error }, correlationId, startedAt);
+            return;
+          }
+          if (cfg.jiraAllowedProjects.indexOf(parsedKey.projectKey) === -1) {
+            sendJson(res, 403, { error: 'jira_project_forbidden' }, correlationId, startedAt);
+            return;
+          }
+          crJiraIssueKey = parsedKey.issueKey;
+        }
 
         const rawQwenLimit = parsed.qwenMaxTokens !== undefined ? parsed.qwenMaxTokens : parsed.codingMaxTokens;
         const qwenMaxTokens = (rawQwenLimit !== undefined && rawQwenLimit !== null && Number(rawQwenLimit) > 0)
@@ -1634,7 +2102,18 @@ function createEdgeApp(overrides) {
               );
             }
           });
-          sendJson(res, 200, wfResult, correlationId, startedAt, {
+          let jiraReceipt = null;
+          if (crJiraIssueKey && wfResult && wfResult.reef && (wfResult.reef.committed || wfResult.reef.historyCommitted)) {
+            try {
+              jiraReceipt = await postCrJiraReceipt(crJiraIssueKey, wfResult, correlationId);
+            } catch (jiraErr) {
+              jiraReceipt = {
+                ok: false,
+                error: (jiraErr && jiraErr.errorCode) || 'jira_receipt_failed'
+              };
+            }
+          }
+          sendJson(res, 200, Object.assign({}, wfResult, { jiraReceipt: jiraReceipt }), correlationId, startedAt, {
             route: 'workflow_cr',
             workflowStatus: wfResult.workflowStatus,
             failedStage: wfResult.failedStage,
@@ -1813,7 +2292,7 @@ if (require.main === module) {
   app.server.listen(app.cfg.port, app.cfg.host, function () {
     console.log(JSON.stringify({
       ts: new Date().toISOString(),
-      msg: 'abby-edge listening (d060)',
+      msg: 'abby-edge listening (d061)',
       host: app.cfg.host,
       port: app.cfg.port,
       workflows: ['cr'],
@@ -1832,5 +2311,7 @@ module.exports = {
   computeLlmTimeoutMs: computeLlmTimeoutMs,
   probeQwenHealth: probeQwenHealth,
   localShapeFallback: localShapeFallback,
-  originIsAllowed: originIsAllowed
+  originIsAllowed: originIsAllowed,
+  validateJiraBaseUrl: validateJiraBaseUrl,
+  textToAdfDoc: textToAdfDoc
 };

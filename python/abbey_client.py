@@ -55,6 +55,10 @@ class ParsedCliArgs:
     aspect_ratio: Optional[str] = None
     resolution: Optional[str] = None
     image_model: Optional[str] = None
+    jira_issue_key: Optional[str] = None
+    jira_list: bool = False
+    jira_post: bool = False
+    jira_note: Optional[str] = None
     query: str = ""
 
 
@@ -103,6 +107,10 @@ def parse_cli_args(raw_args: list[str], default_persona: str = "aiall") -> Parse
     aspect_ratio: Optional[str] = None
     resolution: Optional[str] = None
     image_model: Optional[str] = None
+    jira_issue_key: Optional[str] = None
+    jira_list = False
+    jira_post = False
+    jira_note: Optional[str] = None
     words: list[str] = []
 
     i = 0
@@ -208,6 +216,24 @@ def parse_cli_args(raw_args: list[str], default_persona: str = "aiall") -> Parse
             i += 1
         elif a.startswith("--model="):
             image_model = a.split("=", 1)[1].strip()
+        elif a == "--jira":
+            if i + 1 >= len(raw_args):
+                raise ValueError("--jira requires an issue key such as GW-6")
+            jira_issue_key = raw_args[i + 1].strip().upper()
+            i += 1
+        elif a.startswith("--jira="):
+            jira_issue_key = a.split("=", 1)[1].strip().upper()
+        elif a == "--jira-list":
+            jira_list = True
+        elif a == "--post":
+            jira_post = True
+        elif a == "--note":
+            if i + 1 >= len(raw_args):
+                raise ValueError("--note requires text")
+            jira_note = raw_args[i + 1]
+            i += 1
+        elif a.startswith("--note="):
+            jira_note = a.split("=", 1)[1]
         else:
             words.append(a)
         i += 1
@@ -223,8 +249,14 @@ def parse_cli_args(raw_args: list[str], default_persona: str = "aiall") -> Parse
     if save_asset_mode and persona != "aiall":
         raise ValueError("--save-asset belongs to aiall (Abbey talks strictly to Abby on OpenClaw)")
 
-    if persona == "Abbey" and (save_drive_path or with_browser or aspect_ratio or resolution or image_model):
+    if persona == "Abbey" and (save_drive_path or with_browser or aspect_ratio or resolution or image_model or jira_issue_key or jira_post or jira_note):
         raise ValueError("Abbey talks strictly to Abby on OpenClaw — use aiall, Qwen, Gem, GK, or GKimage for AI flags")
+    if jira_issue_key and persona != "Gem":
+        raise ValueError("--jira belongs to Gem")
+    if (jira_post or jira_note) and not jira_issue_key:
+        raise ValueError("--post and --note require Gem --jira GW-X")
+    if jira_list and persona != "Abbey":
+        raise ValueError("--jira-list belongs to Abbey")
 
     query = " ".join(words).strip()
     if persona == "Abbey" and query.lower() in DIALECT_TRIGGERS:
@@ -250,6 +282,10 @@ def parse_cli_args(raw_args: list[str], default_persona: str = "aiall") -> Parse
         aspect_ratio=aspect_ratio,
         resolution=resolution,
         image_model=image_model,
+        jira_issue_key=jira_issue_key,
+        jira_list=jira_list,
+        jira_post=jira_post,
+        jira_note=jira_note,
         query=query,
     )
 
@@ -298,6 +334,23 @@ def build_asset_upload_payload(local_or_text: str, drive_rel_path: str, correlat
     return payload
 
 
+def get_edge_json(url: str, token: str, timeout_sec: int) -> tuple[int, str]:
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "User-Agent": "abbyreef-cli/1.8-d061",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace")
+
+
 def post_edge_json(url: str, token: str, payload: dict[str, Any], timeout_sec: int) -> tuple[int, str]:
     req = urllib.request.Request(
         url,
@@ -306,7 +359,7 @@ def post_edge_json(url: str, token: str, payload: dict[str, Any], timeout_sec: i
         headers={
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
-            "User-Agent": "abbyreef-cli/1.7-d059",
+            "User-Agent": "abbyreef-cli/1.8-d061",
         },
     )
     try:
@@ -345,6 +398,7 @@ def run_cli(
     default_persona: str = "aiall",
     post_fn: Callable[[str, str, dict[str, Any], int], tuple[int, str]] = post_edge_json,
     dialect_file: Optional[str] = None,
+    get_fn: Callable[[str, str, int], tuple[int, str]] = get_edge_json,
 ) -> int:
     try:
         args = parse_cli_args(argv, default_persona=default_persona)
@@ -373,6 +427,29 @@ def run_cli(
 
     # 1. Abbey — Strictly OpenClaw Abby (/query), zero AI fan-out or fallback
     if args.persona == "Abbey":
+        if args.jira_list:
+            status, raw_body = get_fn(f"{base_url}/v1/jira/issues?project=GW&limit=25", token, 30)
+            try:
+                data = json.loads(raw_body)
+            except json.JSONDecodeError:
+                print(f"HTTP {status}: {raw_body}", file=sys.stderr)
+                return 1
+            if args.as_json:
+                print(json.dumps(data, indent=2))
+                return 0 if status == 200 else 1
+            if status != 200:
+                print(f"Jira list error (HTTP {status}): {data.get('error', raw_body)}", file=sys.stderr)
+                return 1
+            issues = data.get("issues") or []
+            if not issues:
+                print("- No active GW tickets.")
+                return 0
+            for issue in issues:
+                key = issue.get("key") or "GW-?"
+                status_name = issue.get("status") or "Unknown"
+                summary = issue.get("summary") or ""
+                print(f"- {key} [{status_name}] {summary}")
+            return 0
         if not args.query:
             print('Usage: Abbey "<message>"  (or: Abbey help)', file=sys.stderr)
             return 1
@@ -534,7 +611,37 @@ def run_cli(
             print(f"\nSaved STEP_FAILED dossier to: {written} (left {args.out_path} protected)")
         return 2
 
-    # 5. Single-leg (Qwen, Gem, GK) or multi-leg (aiall) /fanout
+    # 5. Gem --jira GW-X ticket audit
+    if args.persona == "Gem" and args.jira_issue_key:
+        gem_body: dict[str, Any] = {
+            "correlationId": f"gem-jira-{int(time.time())}",
+            "postToJira": bool(args.jira_post),
+        }
+        note = (args.jira_note or args.query or "").strip()
+        if note:
+            gem_body["supplementaryContext"] = note
+            gem_body["codeOrDiffSnippet"] = note
+        status, raw_body = post_fn(
+            f"{base_url}/v1/jira/issues/{args.jira_issue_key}/gem-review",
+            token,
+            gem_body,
+            75,
+        )
+        try:
+            data = json.loads(raw_body)
+        except json.JSONDecodeError:
+            print(f"HTTP {status}: {raw_body}", file=sys.stderr)
+            return 1
+        if args.as_json:
+            print(json.dumps(data, indent=2))
+            return 0 if status == 200 and data.get("ok") else 1
+        if status != 200 or not data.get("ok"):
+            print(f"Gem Jira audit error (HTTP {status}): {data.get('error', raw_body)}", file=sys.stderr)
+            return 1
+        print(data.get("commentText") or data.get("tldr") or "")
+        return 0
+
+    # 6. Single-leg (Qwen, Gem, GK) or multi-leg (aiall) /fanout
     if not args.query:
         print(f'Usage: {args.persona} "<prompt>"  (run "Abbey help" for full command dialect)', file=sys.stderr)
         return 1

@@ -170,6 +170,57 @@ class TestSixPersonasD059(unittest.TestCase):
         written_pass = persist_workflow_output(target_py, True, "def f(): return 1", "")
         self.assertIn("return 1", load_text_or_file(written_pass))
 
+    def test_gem_jira_audit_and_abbey_jira_list(self) -> None:
+        gem_calls: list[tuple[str, dict]] = []
+
+        def fake_gem_post(url: str, tok: str, body: dict, timeout: int) -> tuple[int, str]:
+            gem_calls.append((url, body))
+            return 200, json.dumps({
+                "ok": True,
+                "verdict": "NEEDS_WORK",
+                "commentText": "[Gem • Abby Reef Architect Review | Verdict: NEEDS_WORK | Corr: gem-jira-1]\nTL;DR\nNeeds a CSRF check.",
+            })
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = run_cli(
+                ["--persona", "Gem", "--jira", "GW-6", "--note", "Check CSRF on cookie POST"],
+                post_fn=fake_gem_post,
+            )
+        self.assertEqual(rc, 0)
+        self.assertTrue(gem_calls[0][0].endswith("/v1/jira/issues/GW-6/gem-review"))
+        self.assertEqual(gem_calls[0][1]["postToJira"], False)
+        self.assertIn("Check CSRF", gem_calls[0][1]["supplementaryContext"])
+        self.assertIn("NEEDS_WORK", buf.getvalue())
+
+        posted: list[dict] = []
+
+        def fake_gem_post_true(url: str, tok: str, body: dict, timeout: int) -> tuple[int, str]:
+            posted.append(body)
+            return 200, json.dumps({"ok": True, "commentText": "posted", "verdict": "PASS"})
+
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(run_cli(["--persona", "Gem", "--jira", "GW-6", "--post"], post_fn=fake_gem_post_true), 0)
+        self.assertEqual(posted[0]["postToJira"], True)
+
+        def fake_get(url: str, tok: str, timeout: int) -> tuple[int, str]:
+            self.assertIn("/v1/jira/issues?project=GW", url)
+            return 200, json.dumps({
+                "ok": True,
+                "issues": [
+                    {"key": "GW-7", "status": "In Progress", "summary": "Live Jira panel"},
+                    {"key": "GW-6", "status": "To Do", "summary": "Earlier ticket"},
+                ],
+            })
+
+        list_buf = io.StringIO()
+        with redirect_stdout(list_buf):
+            rc_list = run_cli(["--persona", "Abbey", "--jira-list"], get_fn=fake_get, dialect_file=self.dialect_path)
+        self.assertEqual(rc_list, 0)
+        self.assertIn("- GW-7 [In Progress] Live Jira panel", list_buf.getvalue())
+        self.assertIn("- GW-6 [To Do] Earlier ticket", list_buf.getvalue())
+        self.assertNotIn("|", list_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -120,6 +120,9 @@ def main() -> int:
             if not target_tests:
                 all_tests = sorted(glob.glob(os.path.join(edge_dir, "test_d*.js")))
                 target_tests = all_tests[-1:] if all_tests else []
+            jira_test = os.path.join(edge_dir, "test_jira_bridge.js")
+            if os.path.isfile(jira_test) and jira_test not in target_tests:
+                target_tests.append(jira_test)
             for tfile in target_tests:
                 trun = subprocess.run(["node", tfile], cwd=edge_dir)
                 if trun.returncode != 0:

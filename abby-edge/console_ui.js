@@ -80,6 +80,10 @@ function buildConsoleHtml(opts) {
     '.hidden{display:none !important}\n' +
     '.turn{border-top:1px solid var(--line);padding-top:10px;display:flex;flex-direction:column;gap:8px}\n' +
     '.caption{min-height:20px;font-size:13px;color:var(--muted)}\n' +
+    '.badge{display:inline-flex;align-items:center;min-height:32px;padding:4px 10px;border-radius:999px;border:1px solid var(--line);color:var(--cyan);font-size:13px}\n' +
+    '.issueCard{width:100%;text-align:left;display:flex;flex-direction:column;gap:8px;background:#182131;margin-top:8px}\n' +
+    '#jiraIssueList{display:flex;flex-direction:column;gap:8px}\n' +
+    '.issueMeta{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n' +
     'pre{white-space:pre-wrap;word-break:break-word;margin:0;font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;color:#D5DEE8}\n' +
     'img.preview{max-width:100%;border-radius:12px;border:1px solid var(--line)}\n' +
     'a{color:var(--cyan)}\n' +
@@ -104,6 +108,46 @@ function buildConsoleHtml(opts) {
     '</section>\n' +
     '<main class="hidden" id="consoleMain">\n' +
     '<section class="card">\n' +
+    '<h2>Surface</h2>\n' +
+    '<div class="row" id="surfacePills"></div>\n' +
+    '</section>\n' +
+    '<section class="card hidden" id="jiraBoardCard">\n' +
+    '<h2>JIRA (GW)</h2>\n' +
+    '<p class="muted" id="jiraHealthCaption">Jira status: checking</p>\n' +
+    '<div class="row" id="jiraFilterPills"></div>\n' +
+    '<div class="row">\n' +
+    '<button type="button" id="btnJiraRefresh">Refresh</button>\n' +
+    '<button type="button" class="primary" id="btnJiraNew">+ New GW Ticket</button>\n' +
+    '</div>\n' +
+    '<div class="hidden" id="jiraCreateSheet">\n' +
+    '<label>Summary<input id="jiraNewSummary" type="text" maxlength="255"></label>\n' +
+    '<label>Description<textarea id="jiraNewDescription"></textarea></label>\n' +
+    '<button type="button" class="primary" id="btnJiraCreate">Create GW ticket</button>\n' +
+    '</div>\n' +
+    '<div id="jiraIssueList"></div>\n' +
+    '<p class="status" id="jiraBoardStatus"></p>\n' +
+    '</section>\n' +
+    '<section class="card hidden" id="jiraTicketCard">\n' +
+    '<div class="row"><h2 class="grow" id="jiraTicketTitle">Ticket</h2><button type="button" id="btnJiraBack">Back to board</button></div>\n' +
+    '<p class="issueMeta" id="jiraTicketMeta"></p>\n' +
+    '<h3>Description</h3>\n' +
+    '<pre id="jiraTicketDescription"></pre>\n' +
+    '<details id="jiraCommentsWrap"><summary>Recent comments</summary><div id="jiraCommentList"></div></details>\n' +
+    '<h3>Live status</h3>\n' +
+    '<div class="row" id="jiraTransitionPills"></div>\n' +
+    '<label>Optional paste box for PR URL or diff notes<textarea id="jiraGemNotes"></textarea></label>\n' +
+    '<button type="button" class="primary" id="btnGemAudit">Gem Audit Ticket</button>\n' +
+    '<div class="card hidden" id="jiraGemCard">\n' +
+    '<h3 id="jiraGemVerdict">Gem verdict</h3>\n' +
+    '<pre id="jiraGemBody"></pre>\n' +
+    '<button type="button" class="primary hidden" id="btnGemPost">Post Gem Verdict to GW-X</button>\n' +
+    '</div>\n' +
+    '<button type="button" id="btnLoadCrGate">Load into CR Gate</button>\n' +
+    '<label>Quick comment<textarea id="jiraQuickComment"></textarea></label>\n' +
+    '<button type="button" id="btnJiraComment">Post [SK • /ARC01] comment</button>\n' +
+    '<p class="status" id="jiraTicketStatus"></p>\n' +
+    '</section>\n' +
+    '<section class="card" id="modeCard">\n' +
     '<h2>Mode</h2>\n' +
     '<div class="row" id="modePills"></div>\n' +
     '<h2>Route and engine</h2>\n' +
@@ -202,7 +246,13 @@ function buildConsoleHtml(opts) {
     '    shapeTimer: null,\n' +
     '    sse: null,\n' +
     '    lastHealthAt: 0,\n' +
-    '    stickyIds: null\n' +
+    '    stickyIds: null,\n' +
+    '    surface: "console",\n' +
+    '    jiraFilter: "All",\n' +
+    '    jiraIssueKey: "",\n' +
+    '    jiraIssue: null,\n' +
+    '    jiraGemPreview: null,\n' +
+    '    jiraConfigured: false\n' +
     '  };\n' +
     '  var MODES = ["CHAT", "DEV", "DOCS", "RESEARCH", "IMAGE / VIDEO"];\n' +
     '  var ROUTES = [\n' +
@@ -306,6 +356,13 @@ function buildConsoleHtml(opts) {
     '    $("circuitCaption").textContent = "Qwen circuit: " + (open ? "open" : "closed");\n' +
     '    var pools = (h && h.pools) || {};\n' +
     '    $("poolCaption").textContent = "In flight: " + String(pools.inFlight == null ? "?" : pools.inFlight);\n' +
+    '    var jira = (h && h.jira) || {};\n' +
+    '    state.jiraConfigured = Boolean(jira.configured);\n' +
+    '    if ($("jiraHealthCaption")) {\n' +
+    '      $("jiraHealthCaption").textContent = state.jiraConfigured\n' +
+    '        ? ("Jira status: configured for " + ((jira.allowedProjects || ["GW"]).join(", ")))\n' +
+    '        : "Jira status: not configured on claw-vm";\n' +
+    '    }\n' +
     '  }\n' +
     '  function markStale() {\n' +
     '    if (!state.lastHealthAt) {\n' +
@@ -334,6 +391,13 @@ function buildConsoleHtml(opts) {
     '      var data = {};\n' +
     '      try { data = JSON.parse(ev.data); } catch (e) {}\n' +
     '      setStatus("Drive asset saved: " + (data.relativePath || data.driveUri || ""));\n' +
+    '    });\n' +
+    '    ["jira.issue.created", "jira.issue.commented", "jira.issue.transitioned", "jira.gem.reviewed"].forEach(function (evtName) {\n' +
+    '      state.sse.addEventListener(evtName, function () {\n' +
+    '        if (state.surface !== "jira") return;\n' +
+    '        if (state.jiraIssueKey) openJiraTicket(state.jiraIssueKey);\n' +
+    '        else refreshJiraBoard();\n' +
+    '      });\n' +
     '    });\n' +
     '    state.sse.onerror = function () {\n' +
     '      $("connCaption").textContent = "Connection: Reconnecting";\n' +
@@ -365,7 +429,158 @@ function buildConsoleHtml(opts) {
     '    b.addEventListener("click", onClick);\n' +
     '    return b;\n' +
     '  }\n' +
+    '  function jiraErrorText(err) {\n' +
+    '    if (err === "jira_unconfigured") return "Jira is not configured on claw-vm.";\n' +
+    '    if (err === "jira_base_url_invalid") return "The Jira base URL was rejected.";\n' +
+    '    if (err === "jira_project_forbidden") return "That ticket is outside the allowed Jira projects.";\n' +
+    '    if (err === "csrf_rejected") return "The request was blocked by the console CSRF check.";\n' +
+    '    return err || "The Jira request failed.";\n' +
+    '  }\n' +
+    '  function relativeUpdated(iso) {\n' +
+    '    var t = Date.parse(iso || "");\n' +
+    '    if (!t) return "updated time unknown";\n' +
+    '    var delta = Math.max(0, Date.now() - t);\n' +
+    '    var mins = Math.round(delta / 60000);\n' +
+    '    if (mins < 1) return "updated just now";\n' +
+    '    if (mins < 60) return "updated " + mins + " min ago";\n' +
+    '    var hours = Math.round(mins / 60);\n' +
+    '    if (hours < 48) return "updated " + hours + " h ago";\n' +
+    '    return "updated " + Math.round(hours / 24) + " d ago";\n' +
+    '  }\n' +
+    '  async function getJson(path) {\n' +
+    '    var res = await fetch(api(path), { credentials: "same-origin" });\n' +
+    '    var text = await res.text();\n' +
+    '    var json = null;\n' +
+    '    try { json = text ? JSON.parse(text) : {}; } catch (e) { json = { raw: text }; }\n' +
+    '    return { ok: res.ok, status: res.status, json: json };\n' +
+    '  }\n' +
+    '  function applySurface() {\n' +
+    '    var jiraOn = state.surface === "jira";\n' +
+    '    $("jiraBoardCard").classList.toggle("hidden", !jiraOn || Boolean(state.jiraIssueKey));\n' +
+    '    $("jiraTicketCard").classList.toggle("hidden", !jiraOn || !state.jiraIssueKey);\n' +
+    '    $("modeCard").classList.toggle("hidden", jiraOn);\n' +
+    '    if (jiraOn) {\n' +
+    '      $("fanoutCard").classList.add("hidden");\n' +
+    '      $("crCard").classList.add("hidden");\n' +
+    '      $("imageCard").classList.add("hidden");\n' +
+    '      $("driveCard").classList.add("hidden");\n' +
+    '      $("composerCard").classList.add("hidden");\n' +
+    '    }\n' +
+    '  }\n' +
+    '  async function refreshJiraBoard() {\n' +
+    '    if (!state.jiraConfigured) {\n' +
+    '      $("jiraIssueList").innerHTML = "";\n' +
+    '      $("jiraBoardStatus").textContent = "Jira is not configured on claw-vm.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("jiraBoardStatus").textContent = "Loading GW tickets.";\n' +
+    '    var qs = "/v1/jira/issues?project=GW&limit=25";\n' +
+    '    if (state.jiraFilter && state.jiraFilter !== "All") qs += "&statusCategory=" + encodeURIComponent(state.jiraFilter);\n' +
+    '    var listed = await getJson(qs);\n' +
+    '    var host = $("jiraIssueList");\n' +
+    '    host.innerHTML = "";\n' +
+    '    if (!listed.ok) {\n' +
+    '      $("jiraBoardStatus").textContent = jiraErrorText(listed.json && listed.json.error) || "Could not load Jira tickets.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    ((listed.json && listed.json.issues) || []).forEach(function (issue) {\n' +
+    '      var btn = document.createElement("button");\n' +
+    '      btn.type = "button";\n' +
+    '      btn.className = "issueCard tap";\n' +
+    '      var meta = document.createElement("div");\n' +
+    '      meta.className = "issueMeta";\n' +
+    '      var badge = document.createElement("span");\n' +
+    '      badge.className = "badge";\n' +
+    '      badge.textContent = issue.key;\n' +
+    '      var status = document.createElement("span");\n' +
+    '      status.className = "badge";\n' +
+    '      status.textContent = issue.status || "Unknown";\n' +
+    '      meta.appendChild(badge);\n' +
+    '      meta.appendChild(status);\n' +
+    '      var summary = document.createElement("strong");\n' +
+    '      summary.textContent = issue.summary || "(no summary)";\n' +
+    '      var when = document.createElement("span");\n' +
+    '      when.className = "muted";\n' +
+    '      when.textContent = relativeUpdated(issue.updated);\n' +
+    '      btn.appendChild(meta);\n' +
+    '      btn.appendChild(summary);\n' +
+    '      btn.appendChild(when);\n' +
+    '      btn.addEventListener("click", function () { openJiraTicket(issue.key); });\n' +
+    '      host.appendChild(btn);\n' +
+    '    });\n' +
+    '    $("jiraBoardStatus").textContent = "GW board refreshed.";\n' +
+    '  }\n' +
+    '  function renderJiraTicket(issue) {\n' +
+    '    state.jiraIssue = issue;\n' +
+    '    state.jiraIssueKey = issue.key;\n' +
+    '    $("jiraTicketTitle").textContent = issue.key + " · " + (issue.summary || "");\n' +
+    '    $("jiraTicketMeta").textContent = (issue.status || "") + " · " + relativeUpdated(issue.updated);\n' +
+    '    $("jiraTicketDescription").textContent = issue.description || "(no description)";\n' +
+    '    var comments = $("jiraCommentList");\n' +
+    '    comments.innerHTML = "";\n' +
+    '    (issue.comments || []).forEach(function (c) {\n' +
+    '      var block = document.createElement("article");\n' +
+    '      block.className = "turn";\n' +
+    '      var h = document.createElement("h3");\n' +
+    '      h.textContent = (c.author || "Unknown") + " · " + (c.created || "");\n' +
+    '      var pre = document.createElement("pre");\n' +
+    '      pre.textContent = c.body || "";\n' +
+    '      block.appendChild(h);\n' +
+    '      block.appendChild(pre);\n' +
+    '      comments.appendChild(block);\n' +
+    '    });\n' +
+    '    var pills = $("jiraTransitionPills");\n' +
+    '    pills.innerHTML = "";\n' +
+    '    (issue.transitions || []).forEach(function (tr) {\n' +
+    '      pills.appendChild(pill(tr.name || tr.to || tr.id, false, function () { runJiraTransition(tr); }));\n' +
+    '    });\n' +
+    '    $("btnGemPost").textContent = "Post Gem Verdict to " + issue.key;\n' +
+    '    applySurface();\n' +
+    '  }\n' +
+    '  async function openJiraTicket(issueKey) {\n' +
+    '    $("jiraTicketStatus").textContent = "Loading " + issueKey + ".";\n' +
+    '    var got = await getJson("/v1/jira/issues/" + encodeURIComponent(issueKey));\n' +
+    '    if (!got.ok) {\n' +
+    '      $("jiraBoardStatus").textContent = jiraErrorText(got.json && got.json.error) || "Could not open ticket.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    renderJiraTicket(got.json);\n' +
+    '    $("jiraTicketStatus").textContent = "Ticket loaded.";\n' +
+    '  }\n' +
+    '  async function runJiraTransition(tr) {\n' +
+    '    $("jiraTicketStatus").textContent = "Moving ticket.";\n' +
+    '    var r = await postJson("/v1/jira/issues/" + encodeURIComponent(state.jiraIssueKey) + "/transition", {\n' +
+    '      transitionId: tr.id\n' +
+    '    }, true);\n' +
+    '    if (!r.ok) {\n' +
+    '      $("jiraTicketStatus").textContent = (r.json && r.json.error) || "Transition failed.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    await openJiraTicket(state.jiraIssueKey);\n' +
+    '  }\n' +
     '  function renderChrome() {\n' +
+    '    var surfaceHost = $("surfacePills");\n' +
+    '    surfaceHost.innerHTML = "";\n' +
+    '    surfaceHost.appendChild(pill("Console", state.surface === "console", function () {\n' +
+    '      state.surface = "console";\n' +
+    '      state.jiraIssueKey = "";\n' +
+    '      renderChrome();\n' +
+    '    }));\n' +
+    '    surfaceHost.appendChild(pill("JIRA (GW)", state.surface === "jira", function () {\n' +
+    '      state.surface = "jira";\n' +
+    '      state.jiraIssueKey = "";\n' +
+    '      renderChrome();\n' +
+    '      refreshJiraBoard();\n' +
+    '    }));\n' +
+    '    var filterHost = $("jiraFilterPills");\n' +
+    '    filterHost.innerHTML = "";\n' +
+    '    ["All", "To Do", "In Progress", "Done"].forEach(function (label) {\n' +
+    '      filterHost.appendChild(pill(label, state.jiraFilter === label, function () {\n' +
+    '        state.jiraFilter = label;\n' +
+    '        renderChrome();\n' +
+    '        refreshJiraBoard();\n' +
+    '      }));\n' +
+    '    });\n' +
     '    var modeHost = $("modePills");\n' +
     '    modeHost.innerHTML = "";\n' +
     '    MODES.forEach(function (m) {\n' +
@@ -387,7 +602,7 @@ function buildConsoleHtml(opts) {
     '    $("crCard").classList.toggle("hidden", state.route !== "cr");\n' +
     '    $("imageCard").classList.toggle("hidden", state.route !== "images");\n' +
     '    $("driveCard").classList.toggle("hidden", state.route !== "drive");\n' +
-    '    $("composerCard").classList.toggle("hidden", state.route === "drive" || state.route === "cr");\n' +
+    '    $("composerCard").classList.toggle("hidden", state.surface === "jira" || state.route === "drive" || state.route === "cr");\n' +
     '    var legHost = $("legPills");\n' +
     '    legHost.innerHTML = "";\n' +
     '    LEGS.forEach(function (leg) {\n' +
@@ -404,6 +619,7 @@ function buildConsoleHtml(opts) {
     '      presetHost.appendChild(pill(p.label, false, function () { state.legs = p.legs.slice(); renderChrome(); }));\n' +
     '    });\n' +
     '    $("browserFields").classList.toggle("hidden", state.legs.indexOf("browser") === -1);\n' +
+    '    applySurface();\n' +
     '    var perHost = $("perLegFields");\n' +
     '    perHost.innerHTML = "";\n' +
     '    if ($("perLegToggle").checked) {\n' +
@@ -565,6 +781,7 @@ function buildConsoleHtml(opts) {
     '      repair: $("crRepair").checked,\n' +
     '      subjects: parseSubjects($("crSubjects").value)\n' +
     '    };\n' +
+    '    if (state.jiraIssueKey) body.jiraIssueKey = state.jiraIssueKey;\n' +
     '    if ($("crQwenTokens").value) body.qwenMaxTokens = Number($("crQwenTokens").value);\n' +
     '    if ($("crSaveToggle").checked && $("crDrivePath").value.trim()) {\n' +
     '      body.saveToDrive = { relativePath: $("crDrivePath").value.trim(), mimeType: "text/plain" };\n' +
@@ -707,6 +924,100 @@ function buildConsoleHtml(opts) {
     '  });\n' +
     '  $("btnSendCr").addEventListener("click", function () { sendCr(); });\n' +
     '  $("btnSendDrive").addEventListener("click", function () { sendDrive(); });\n' +
+    '  $("btnJiraRefresh").addEventListener("click", function () { refreshJiraBoard(); });\n' +
+    '  $("btnJiraNew").addEventListener("click", function () {\n' +
+    '    $("jiraCreateSheet").classList.toggle("hidden");\n' +
+    '  });\n' +
+    '  $("btnJiraCreate").addEventListener("click", async function () {\n' +
+    '    $("jiraBoardStatus").textContent = "Creating GW ticket.";\n' +
+    '    var r = await postJson("/v1/jira/issues", {\n' +
+    '      projectKey: "GW",\n' +
+    '      summary: $("jiraNewSummary").value.trim(),\n' +
+    '      description: $("jiraNewDescription").value,\n' +
+    '      issueType: "Task"\n' +
+    '    }, true);\n' +
+    '    if (!r.ok) {\n' +
+    '      $("jiraBoardStatus").textContent = jiraErrorText(r.json && r.json.error) || "Could not create ticket.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("jiraNewSummary").value = "";\n' +
+    '    $("jiraNewDescription").value = "";\n' +
+    '    $("jiraCreateSheet").classList.add("hidden");\n' +
+    '    await refreshJiraBoard();\n' +
+    '  });\n' +
+    '  $("btnJiraBack").addEventListener("click", function () {\n' +
+    '    state.jiraIssueKey = "";\n' +
+    '    state.jiraIssue = null;\n' +
+    '    state.jiraGemPreview = null;\n' +
+    '    $("jiraGemCard").classList.add("hidden");\n' +
+    '    applySurface();\n' +
+    '    refreshJiraBoard();\n' +
+    '  });\n' +
+    '  $("btnGemAudit").addEventListener("click", async function () {\n' +
+    '    $("jiraTicketStatus").textContent = "Running Gem audit preview.";\n' +
+    '    var r = await postJson("/v1/jira/issues/" + encodeURIComponent(state.jiraIssueKey) + "/gem-review", {\n' +
+    '      postToJira: false,\n' +
+    '      supplementaryContext: $("jiraGemNotes").value.trim(),\n' +
+    '      codeOrDiffSnippet: $("jiraGemNotes").value.trim()\n' +
+    '    }, true);\n' +
+    '    if (!r.ok) {\n' +
+    '      $("jiraTicketStatus").textContent = (r.json && r.json.error) || "Gem audit failed.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    state.jiraGemPreview = r.json;\n' +
+    '    $("jiraGemCard").classList.remove("hidden");\n' +
+    '    $("jiraGemVerdict").textContent = "Gem verdict: " + (r.json.verdict || "");\n' +
+    '    $("jiraGemBody").textContent = r.json.commentText || "";\n' +
+    '    $("btnGemPost").classList.remove("hidden");\n' +
+    '    $("jiraTicketStatus").textContent = "Gem preview ready.";\n' +
+    '  });\n' +
+    '  $("btnGemPost").addEventListener("click", async function () {\n' +
+    '    $("jiraTicketStatus").textContent = "Posting Gem verdict.";\n' +
+    '    var r;\n' +
+    '    if (state.jiraGemPreview && state.jiraGemPreview.commentText) {\n' +
+    '      r = await postJson("/v1/jira/issues/" + encodeURIComponent(state.jiraIssueKey) + "/comment", {\n' +
+    '        comment: state.jiraGemPreview.commentText\n' +
+    '      }, true);\n' +
+    '    } else {\n' +
+    '      r = await postJson("/v1/jira/issues/" + encodeURIComponent(state.jiraIssueKey) + "/gem-review", {\n' +
+    '        postToJira: true,\n' +
+    '        supplementaryContext: $("jiraGemNotes").value.trim(),\n' +
+    '        codeOrDiffSnippet: $("jiraGemNotes").value.trim()\n' +
+    '      }, true);\n' +
+    '    }\n' +
+    '    if (!r.ok) {\n' +
+    '      $("jiraTicketStatus").textContent = (r.json && r.json.error) || "Could not post Gem verdict.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("jiraTicketStatus").textContent = "Gem verdict posted to " + state.jiraIssueKey + ".";\n' +
+    '    await openJiraTicket(state.jiraIssueKey);\n' +
+    '  });\n' +
+    '  $("btnLoadCrGate").addEventListener("click", function () {\n' +
+    '    var issue = state.jiraIssue || {};\n' +
+    '    state.surface = "console";\n' +
+    '    state.mode = "DEV";\n' +
+    '    state.route = "cr";\n' +
+    '    $("crText").value = (issue.key || state.jiraIssueKey) + ": " + (issue.summary || "");\n' +
+    '    $("crReq").value = issue.description || "";\n' +
+    '    applyModeDefaults();\n' +
+    '    setStatus("Loaded " + (issue.key || state.jiraIssueKey) + " into the CR Gate.");\n' +
+    '  });\n' +
+    '  $("btnJiraComment").addEventListener("click", async function () {\n' +
+    '    var text = $("jiraQuickComment").value.trim();\n' +
+    '    if (!text) {\n' +
+    '      $("jiraTicketStatus").textContent = "Write a comment first.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    var r = await postJson("/v1/jira/issues/" + encodeURIComponent(state.jiraIssueKey) + "/comment", {\n' +
+    '      comment: "[SK • /ARC01] " + text\n' +
+    '    }, true);\n' +
+    '    if (!r.ok) {\n' +
+    '      $("jiraTicketStatus").textContent = (r.json && r.json.error) || "Comment failed.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("jiraQuickComment").value = "";\n' +
+    '    await openJiraTicket(state.jiraIssueKey);\n' +
+    '  });\n' +
     '  setInterval(function () {\n' +
     '    markStale();\n' +
     '    if ($("consoleMain").classList.contains("hidden")) return;\n' +
