@@ -105,6 +105,8 @@ function buildConsoleHtml(opts) {
     '.factPill,.searchChip{display:inline-flex;align-items:center;min-height:var(--tap);padding:8px 12px;border-radius:999px;border:1px solid var(--line);color:var(--cyan);background:#182131;text-decoration:none;overflow-wrap:anywhere}\n' +
     '.factCard{display:flex;flex-direction:column;gap:8px;border:1px solid var(--line);border-radius:14px;padding:10px;background:#101722}\n' +
     '#networkNodeList{display:flex;flex-direction:column;gap:8px}\n' +
+    '#writerCard,#writerOutputCard{display:flex;flex-direction:column;gap:10px}\n' +
+    '#writerModePills,#writerThinkPills,#writerModelPills{display:flex;flex-wrap:wrap;gap:8px}\n' +
     '.composerRow{display:flex;flex-wrap:nowrap;gap:8px;align-items:stretch}\n' +
     '.composerRow label{flex:1 1 auto;min-width:0}\n' +
     '#btnVoice,#btnPbVoice{flex:0 0 auto;align-self:stretch}\n' +
@@ -333,6 +335,43 @@ function buildConsoleHtml(opts) {
     '<div id="networkNodeList"></div>\n' +
     '<p class="status" id="networkStatusLine"></p>\n' +
     '</section>\n' +
+    '<section class="card hidden" id="writerCard">\n' +
+    '<h2>Writer (Hemmingway-1.5)</h2>\n' +
+    '<p class="badge" id="writerStatusPill">Asleep</p>\n' +
+    '<p class="badge" id="writerLicenceBadge">Hemmingway-1.5 • Personal / Non-Commercial (CC BY-NC 4.0)</p>\n' +
+    '<div class="row" id="writerModelPills"></div>\n' +
+    '<p class="muted">Personal drafting, rewriting, humanising, and dialogue. Temperature 1.0 is recommended for natural prose.</p>\n' +
+    '<div class="row" id="writerModePills"></div>\n' +
+    '<div class="row" id="writerThinkPills"></div>\n' +
+    '<label>Temperature <span id="writerTempValue">1.0</span><input id="writerTemp" type="range" min="0.1" max="1.5" step="0.1" value="1.0"></label>\n' +
+    '<p class="caption">1.0 recommended for natural prose</p>\n' +
+    '<label class="hidden" id="writerSourceWrap">Source Text<textarea id="writerSource" maxlength="16000" placeholder="Paste the passage to rewrite or humanise"></textarea></label>\n' +
+    '<div class="composerRow">\n' +
+    '<label class="grow">Prompt / Direction<textarea id="writerPrompt" maxlength="8000" placeholder="What should Hemmingway write, rewrite, or humanise?"></textarea></label>\n' +
+    '<button type="button" class="tap" id="btnWriterVoice">Mic / Voice</button>\n' +
+    '</div>\n' +
+    '<label class="row"><input id="writerSaveToggle" type="checkbox" style="width:auto;min-width:24px;min-height:24px"> Save to Drive</label>\n' +
+    '<label class="hidden" id="writerDrivePathWrap">Drive relative path<input id="writerDrivePath" type="text" placeholder="writing/draft.md" autocomplete="off"></label>\n' +
+    '<div class="row">\n' +
+    '<button type="button" class="primary" id="btnWriterSend">Write with Hemmingway</button>\n' +
+    '<button type="button" id="btnWriterGpuSwitch">Switch GPU Mode (Hemmingway / ComfyUI)</button>\n' +
+    '</div>\n' +
+    '<p class="warnBanner hidden" id="writerBusyBanner">ComfyUI is rendering. Your draft is still here. Wait until the render finishes, or switch GPU mode with force if you mean to interrupt.</p>\n' +
+    '<p class="status" id="writerStatusLine"></p>\n' +
+    '<details id="writerThinkingWrap" class="hidden">\n' +
+    '<summary>Thinking Trace</summary>\n' +
+    '<pre id="writerThinkingOut"></pre>\n' +
+    '</details>\n' +
+    '<div class="legCard hidden" id="writerOutputCard">\n' +
+    '<h3>Prose</h3>\n' +
+    '<pre id="writerProseOut"></pre>\n' +
+    '<div class="row">\n' +
+    '<button type="button" id="btnWriterCopy">Copy Prose</button>\n' +
+    '<button type="button" id="btnWriterRewrite">Send Back to Rewrite</button>\n' +
+    '<button type="button" id="btnWriterSaveDrive">Save to Drive</button>\n' +
+    '</div>\n' +
+    '</div>\n' +
+    '</section>\n' +
 
     '<section class="card hidden" id="driveCard">\n' +
     '<h2>Direct Drive upload</h2>\n' +
@@ -434,7 +473,12 @@ function buildConsoleHtml(opts) {
     '    studioGenSeq: 0,\n' +
     '    studioHistory: [],\n' +
     '    studioImageData: "",\n' +
-    '    networkPollTimer: null\n' +
+    '    networkPollTimer: null,\n' +
+    '    writerMode: "draft",\n' +
+    '    writerThink: "xhigh",\n' +
+    '    writerModel: "hemmingway-1.5",\n' +
+    '    writerGpuMode: "idle",\n' +
+    '    writerProse: ""\n' +
     '  };\n' +
     '  var MODES = ["CHAT", "DEV", "DOCS", "RESEARCH", "STUDIO"];\n' +
     '  var ROUTES = [\n' +
@@ -880,6 +924,7 @@ function buildConsoleHtml(opts) {
     '    if ($("listenPill")) $("listenPill").classList.toggle("hidden", !state.listening);\n' +
     '    if ($("btnVoice")) $("btnVoice").textContent = state.listening && state.voiceTarget === "composer" ? "Stop Voice" : "Mic / Voice";\n' +
     '    if ($("btnPbVoice")) $("btnPbVoice").textContent = state.listening && state.voiceTarget === "pbBrief" ? "Stop Voice" : "Mic / Voice";\n' +
+    '    if ($("btnWriterVoice")) $("btnWriterVoice").textContent = state.listening && state.voiceTarget === "writerPrompt" ? "Stop Voice" : "Mic / Voice";\n' +
     '  }\n' +
     '  function stopVoice() {\n' +
     '    if (state.recognition) {\n' +
@@ -905,9 +950,9 @@ function buildConsoleHtml(opts) {
     '        }\n' +
     '        var base = String(state.voiceBase || "");\n' +
     '        var glue = base && spoken && !/\\s$/.test(base) ? " " : "";\n' +
-    '        var field = state.voiceTarget === "pbBrief" ? $("pbBrief") : $("composer");\n' +
+    '        var field = state.voiceTarget === "pbBrief" ? $("pbBrief") : (state.voiceTarget === "writerPrompt" ? $("writerPrompt") : $("composer"));\n' +
     '        if (field) field.value = (base + glue + spoken).trim();\n' +
-    '        if (state.voiceTarget !== "pbBrief") scheduleShape();\n' +
+    '        if (state.voiceTarget !== "pbBrief" && state.voiceTarget !== "writerPrompt") scheduleShape();\n' +
     '      };\n' +
     '      state.recognition.onerror = function (ev) {\n' +
     '        setListening(false);\n' +
@@ -923,7 +968,7 @@ function buildConsoleHtml(opts) {
     '        }\n' +
     '      };\n' +
     '    }\n' +
-    '    var voiceField = state.voiceTarget === "pbBrief" ? $("pbBrief") : $("composer");\n' +
+    '    var voiceField = state.voiceTarget === "pbBrief" ? $("pbBrief") : (state.voiceTarget === "writerPrompt" ? $("writerPrompt") : $("composer"));\n' +
     '    state.voiceBase = voiceField ? voiceField.value : "";\n' +
     '    try {\n' +
     '      state.recognition.start();\n' +
@@ -942,7 +987,7 @@ function buildConsoleHtml(opts) {
     '      stopVoice();\n' +
     '      return;\n' +
     '    }\n' +
-    '    state.voiceTarget = target === "pbBrief" ? "pbBrief" : "composer";\n' +
+    '    state.voiceTarget = target === "pbBrief" ? "pbBrief" : (target === "writerPrompt" ? "writerPrompt" : "composer");\n' +
     '    startVoice();\n' +
     '  }\n' +
     '  async function loadVideoConfig() {\n' +
@@ -1290,8 +1335,18 @@ function buildConsoleHtml(opts) {
     '      if ($("studioJobStatus") && state.route === "studio") $("studioJobStatus").textContent = msg;\n' +
     '      if ($("gpuPowerStatus")) $("gpuPowerStatus").textContent = msg;\n' +
     '      if ($("studioStatusBadge")) $("studioStatusBadge").textContent = "WAKING GPU";\n' +
+    '      if ($("writerStatusPill")) $("writerStatusPill").textContent = "Waking GPU...";\n' +
     '      refreshStudioStatus().catch(function () {});\n' +
     '      if (state.surface === "network") refreshNetworkStatus(false).catch(function () {});\n' +
+    '    });\n' +
+    '    state.sse.addEventListener("SWITCHING_GPU_MODE", function (ev) {\n' +
+    '      var data = {};\n' +
+    '      try { data = JSON.parse(ev.data); } catch (e) {}\n' +
+    '      var toMode = data.to || data.gpuMode || "";\n' +
+    '      if ($("writerStatusPill")) {\n' +
+    '        $("writerStatusPill").textContent = toMode === "comfyui" ? "Switching to ComfyUI..." : "Switching to Hemmingway...";\n' +
+    '      }\n' +
+    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = "Switching GPU mode" + (toMode ? (" to " + toMode) : "") + ".";\n' +
     '    });\n' +
 
     '    ["jira.issue.created", "jira.issue.commented", "jira.issue.transitioned", "jira.gem.reviewed"].forEach(function (evtName) {\n' +
@@ -1370,14 +1425,17 @@ function buildConsoleHtml(opts) {
     '    if ($("promptBuilderCard")) $("promptBuilderCard").classList.toggle("hidden", !pbOn);\n' +
     '    var jiraOn = state.surface === "jira" && !pbOn;\n' +
     '    var netOn = state.surface === "network" && !pbOn;\n' +
+    '    var writerOn = state.surface === "writer" && !pbOn;\n' +
     '    $("jiraBoardCard").classList.toggle("hidden", !jiraOn || Boolean(state.jiraIssueKey));\n' +
     '    $("jiraTicketCard").classList.toggle("hidden", !jiraOn || !state.jiraIssueKey);\n' +
     '    if ($("networkCard")) $("networkCard").classList.toggle("hidden", !netOn);\n' +
-    '    $("modeCard").classList.toggle("hidden", jiraOn || pbOn || netOn);\n' +
-    '    if (jiraOn || pbOn || netOn) {\n' +
+    '    if ($("writerCard")) $("writerCard").classList.toggle("hidden", !writerOn);\n' +
+    '    $("modeCard").classList.toggle("hidden", jiraOn || pbOn || netOn || writerOn);\n' +
+    '    if (jiraOn || pbOn || netOn || writerOn) {\n' +
     '      $("fanoutCard").classList.add("hidden");\n' +
     '      $("crCard").classList.add("hidden");\n' +
     '      if ($("studioCard")) $("studioCard").classList.add("hidden");\n' +
+    '      if ($("writerCard") && !writerOn) $("writerCard").classList.add("hidden");\n' +
     '      $("driveCard").classList.add("hidden");\n' +
     '      $("composerCard").classList.add("hidden");\n' +
     '      if ($("ledgerCard")) $("ledgerCard").classList.toggle("hidden", pbOn);\n' +
@@ -1501,6 +1559,13 @@ function buildConsoleHtml(opts) {
     '      refreshNetworkStatus(false).catch(function () {});\n' +
     '      refreshGpuPower().catch(function () {});\n' +
     '    }));\n' +
+    '    surfaceHost.appendChild(pill("Writer (Hemmingway-1.5)", state.surface === "writer" && !state.promptBuilderOpen, function () {\n' +
+    '      state.surface = "writer";\n' +
+    '      state.promptBuilderOpen = false;\n' +
+    '      state.jiraIssueKey = "";\n' +
+    '      renderChrome();\n' +
+    '      refreshWriterStatus().catch(function () {});\n' +
+    '    }));\n' +
 
     '    surfaceHost.appendChild(pill("Prompt Builder", state.promptBuilderOpen === true, function () {\n' +
     '      openPromptBuilder();\n' +
@@ -1541,10 +1606,15 @@ function buildConsoleHtml(opts) {
     '    if ($("studioCard")) $("studioCard").classList.toggle("hidden", !showStudio);\n' +
     '    if (showStudio) renderStudioChrome();\n' +
     '    $("driveCard").classList.toggle("hidden", state.route !== "drive");\n' +
-    '    $("composerCard").classList.toggle("hidden", state.surface === "jira" || state.surface === "network" || state.route === "drive" || state.route === "cr" || state.route === "studio");\n' +
+    '    $("composerCard").classList.toggle("hidden", state.surface === "jira" || state.surface === "network" || state.surface === "writer" || state.route === "drive" || state.route === "cr" || state.route === "studio");\n' +
     '    if (state.surface === "network") {\n' +
     '      if ($("studioCard")) $("studioCard").classList.add("hidden");\n' +
     '      if ($("networkCard")) $("networkCard").classList.remove("hidden");\n' +
+    '    }\n' +
+    '    if (state.surface === "writer") {\n' +
+    '      if ($("studioCard")) $("studioCard").classList.add("hidden");\n' +
+    '      if ($("writerCard")) $("writerCard").classList.remove("hidden");\n' +
+    '      renderWriterChrome();\n' +
     '    }\n' +
 
     '    var legHost = $("legPills");\n' +
@@ -2195,12 +2265,145 @@ function buildConsoleHtml(opts) {
     '    if ($("gpuLifecycleCaption")) $("gpuLifecycleCaption").textContent = "Lifecycle: " + (data.lifecycle_state || "UNKNOWN");\n' +
     '    if ($("gpuCooldownCaption")) {\n' +
     '      var cool = Number(data.cooldown_remaining_sec || 0);\n' +
-    '      $("gpuCooldownCaption").textContent = cool > 0 ? ("Idle cooldown: " + cool + " s remaining") : "Idle cooldown: idle";\n' +
+    '      var mode = data.gpuMode || data.gpu_mode || "";\n' +
+    '      var coolText = cool > 0 ? ("Idle cooldown: " + cool + " s remaining") : "Idle cooldown: idle";\n' +
+    '      $("gpuCooldownCaption").textContent = (mode ? ("GPU mode: " + mode + " · ") : "") + coolText;\n' +
     '    }\n' +
     '  }\n' +
     '  async function refreshGpuPower() {\n' +
     '    var r = await getJson("/api/render/status");\n' +
     '    renderGpuPower(r.json || {});\n' +
+    '  }\n' +
+    '  function writerStatusLabel(data) {\n' +
+    '    var d = data || {};\n' +
+    '    if (d.queue_running > 0) return "Busy: ComfyUI Rendering";\n' +
+    '    if (d.lifecycle_state === "STARTING") return "Waking GPU...";\n' +
+    '    if (d.hemmingwayHealthy || d.gpuMode === "hemmingway") return "Hemmingway Ready";\n' +
+    '    if (d.lifecycle_state === "STOPPED" || d.gpuMode === "idle" || !d.gpuMode || d.gpuMode === "unknown") return "Asleep";\n' +
+    '    return "Asleep";\n' +
+    '  }\n' +
+    '  function renderWriterChrome() {\n' +
+    '    var modeHost = $("writerModePills");\n' +
+    '    if (modeHost) {\n' +
+    '      modeHost.innerHTML = "";\n' +
+    '      [["draft", "Draft"], ["rewrite", "Rewrite"], ["humanize", "Humanize"], ["dialogue", "Dialogue"]].forEach(function (pair) {\n' +
+    '        modeHost.appendChild(pill(pair[1], state.writerMode === pair[0], function () {\n' +
+    '          state.writerMode = pair[0];\n' +
+    '          renderWriterChrome();\n' +
+    '        }));\n' +
+    '      });\n' +
+    '    }\n' +
+    '    var thinkHost = $("writerThinkPills");\n' +
+    '    if (thinkHost) {\n' +
+    '      thinkHost.innerHTML = "";\n' +
+    '      [["off", "Off"], ["low", "Low"], ["medium", "Medium"], ["xhigh", "Extra High (Default)"]].forEach(function (pair) {\n' +
+    '        thinkHost.appendChild(pill(pair[1], state.writerThink === pair[0], function () {\n' +
+    '          state.writerThink = pair[0];\n' +
+    '          renderWriterChrome();\n' +
+    '        }));\n' +
+    '      });\n' +
+    '    }\n' +
+    '    var modelHost = $("writerModelPills");\n' +
+    '    if (modelHost) {\n' +
+    '      modelHost.innerHTML = "";\n' +
+    '      modelHost.appendChild(pill("Hemmingway-1.5", state.writerModel === "hemmingway-1.5", function () {\n' +
+    '        state.writerModel = "hemmingway-1.5";\n' +
+    '        if ($("writerLicenceBadge")) $("writerLicenceBadge").textContent = "Hemmingway-1.5 • Personal / Non-Commercial (CC BY-NC 4.0)";\n' +
+    '        renderWriterChrome();\n' +
+    '      }));\n' +
+    '      modelHost.appendChild(pill("Gemma 4 31B", state.writerModel === "gemma-4-31b", function () {\n' +
+    '        state.writerModel = "gemma-4-31b";\n' +
+    '        if ($("writerLicenceBadge")) $("writerLicenceBadge").textContent = "Gemma 4 31B • Commercial-safe seam";\n' +
+    '        renderWriterChrome();\n' +
+    '      }));\n' +
+    '    }\n' +
+    '    var needsSource = state.writerMode === "rewrite" || state.writerMode === "humanize";\n' +
+    '    if ($("writerSourceWrap")) $("writerSourceWrap").classList.toggle("hidden", !needsSource);\n' +
+    '  }\n' +
+    '  async function refreshWriterStatus() {\n' +
+    '    var r = await getJson("/v1/writer/status");\n' +
+    '    if (!r.ok) {\n' +
+    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = (r.json && r.json.error) || "Writer status failed.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    var data = r.json || {};\n' +
+    '    state.writerGpuMode = data.gpuMode || "idle";\n' +
+    '    if ($("writerStatusPill")) $("writerStatusPill").textContent = writerStatusLabel(data);\n' +
+    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "GPU mode: " + (data.gpuMode || "unknown") + (data.hemmingwayConfigured ? "" : " · Hemmingway is not configured on claw-vm.");\n' +
+    '  }\n' +
+    '  async function sendWriterRequest() {\n' +
+    '    if ($("writerBusyBanner")) $("writerBusyBanner").classList.add("hidden");\n' +
+    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "Sending the writing request.";\n' +
+    '    var body = {\n' +
+    '      mode: state.writerMode,\n' +
+    '      prompt: $("writerPrompt") ? $("writerPrompt").value : "",\n' +
+    '      sourceText: $("writerSource") ? $("writerSource").value : "",\n' +
+    '      thinkingLevel: state.writerThink,\n' +
+    '      temperature: Number(($("writerTemp") && $("writerTemp").value) || 1.0),\n' +
+    '      modelTarget: state.writerModel\n' +
+    '    };\n' +
+    '    if ($("writerSaveToggle") && $("writerSaveToggle").checked) {\n' +
+    '      body.saveToDrive = { relativePath: ($("writerDrivePath") && $("writerDrivePath").value) || "writing/hemmingway-draft.md" };\n' +
+    '    }\n' +
+    '    var r = await postJson("/v1/writer/hemmingway", body, false);\n' +
+    '    if (r.status === 409) {\n' +
+    '      if ($("writerBusyBanner")) $("writerBusyBanner").classList.remove("hidden");\n' +
+    '      if ($("writerStatusPill")) $("writerStatusPill").textContent = "Busy: ComfyUI Rendering";\n' +
+    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = (r.json && r.json.message) || "ComfyUI is rendering. Your draft is still here.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    if (!r.ok) {\n' +
+    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = (r.json && (r.json.message || r.json.error)) || "Writer request failed.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    var data = r.json || {};\n' +
+    '    state.writerProse = data.text || "";\n' +
+    '    if ($("writerProseOut")) $("writerProseOut").textContent = state.writerProse;\n' +
+    '    if ($("writerOutputCard")) $("writerOutputCard").classList.remove("hidden");\n' +
+    '    if (data.thinking) {\n' +
+    '      if ($("writerThinkingOut")) $("writerThinkingOut").textContent = data.thinking;\n' +
+    '      if ($("writerThinkingWrap")) {\n' +
+    '        $("writerThinkingWrap").classList.remove("hidden");\n' +
+    '        $("writerThinkingWrap").open = false;\n' +
+    '      }\n' +
+    '    }\n' +
+    '    if ($("writerStatusPill")) $("writerStatusPill").textContent = "Hemmingway Ready";\n' +
+    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "Prose ready. Licence " + (data.license || "CC-BY-NC-4.0") + ".";\n' +
+    '  }\n' +
+    '  async function switchWriterGpuMode() {\n' +
+    '    var next = state.writerGpuMode === "hemmingway" ? "comfyui" : "hemmingway";\n' +
+    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "Switching GPU mode to " + next + ".";\n' +
+    '    var r = await postJson("/v1/gpu/mode", { mode: next, force: false }, false);\n' +
+    '    if (r.status === 409) {\n' +
+    '      if ($("writerBusyBanner")) $("writerBusyBanner").classList.remove("hidden");\n' +
+    '      if ($("writerStatusPill")) $("writerStatusPill").textContent = "Busy: ComfyUI Rendering";\n' +
+    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = (r.json && r.json.message) || "ComfyUI is rendering. GPU mode was left unchanged.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    if (!r.ok) {\n' +
+    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = (r.json && r.json.error) || "GPU mode switch failed.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    state.writerGpuMode = (r.json && r.json.gpuMode) || next;\n' +
+    '    refreshWriterStatus().catch(function () {});\n' +
+    '  }\n' +
+    '  function copyWriterProse() {\n' +
+    '    var text = state.writerProse || (($("writerProseOut") && $("writerProseOut").textContent) || "");\n' +
+    '    if (navigator.clipboard && navigator.clipboard.writeText) {\n' +
+    '      navigator.clipboard.writeText(text).catch(function () {});\n' +
+    '    }\n' +
+    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "Prose copied.";\n' +
+    '  }\n' +
+    '  function sendWriterBackToRewrite() {\n' +
+    '    state.writerMode = "rewrite";\n' +
+    '    if ($("writerSource")) $("writerSource").value = state.writerProse || "";\n' +
+    '    renderWriterChrome();\n' +
+    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "Prose copied into Source Text for rewrite.";\n' +
+    '  }\n' +
+    '  async function saveWriterProseToDrive() {\n' +
+    '    if ($("writerSaveToggle")) $("writerSaveToggle").checked = true;\n' +
+    '    if ($("writerDrivePathWrap")) $("writerDrivePathWrap").classList.remove("hidden");\n' +
+    '    await sendWriterRequest();\n' +
     '  }\n' +
     '  function renderNetworkCards(payload) {\n' +
     '    var data = payload || {};\n' +
@@ -2234,6 +2437,13 @@ function buildConsoleHtml(opts) {
     '        seen.className = "caption";\n' +
     '        seen.textContent = "LastSeen: " + node.last_seen;\n' +
     '        card.appendChild(seen);\n' +
+    '      }\n' +
+    '      if (node.hostname === "comfy-render-1" || node.gpuMode) {\n' +
+    '        var gpuLine = document.createElement("p");\n' +
+    '        gpuLine.className = "caption";\n' +
+    '        var coolSec = Number(node.cooldown_remaining_sec || 0);\n' +
+    '        gpuLine.textContent = "GPU mode: " + (node.gpuMode || "unknown") + " · idle watchdog: " + (coolSec > 0 ? (coolSec + " s remaining") : "idle");\n' +
+    '        card.appendChild(gpuLine);\n' +
     '      }\n' +
     '      if (node.services) {\n' +
     '        var svc = document.createElement("div");\n' +
@@ -2693,6 +2903,18 @@ function buildConsoleHtml(opts) {
     '    renderChrome();\n' +
     '    $("sendStatus").textContent = "Prompt copied into Studio / Render. Tap Send to Render Box when you are ready.";\n' +
     '  }\n' +
+    '  if ($("btnWriterVoice")) $("btnWriterVoice").addEventListener("click", function () { toggleVoice("writerPrompt"); });\n' +
+    '  if ($("btnWriterSend")) $("btnWriterSend").addEventListener("click", function () { sendWriterRequest(); });\n' +
+    '  if ($("btnWriterGpuSwitch")) $("btnWriterGpuSwitch").addEventListener("click", function () { switchWriterGpuMode(); });\n' +
+    '  if ($("btnWriterCopy")) $("btnWriterCopy").addEventListener("click", function () { copyWriterProse(); });\n' +
+    '  if ($("btnWriterRewrite")) $("btnWriterRewrite").addEventListener("click", function () { sendWriterBackToRewrite(); });\n' +
+    '  if ($("btnWriterSaveDrive")) $("btnWriterSaveDrive").addEventListener("click", function () { saveWriterProseToDrive(); });\n' +
+    '  if ($("writerTemp")) $("writerTemp").addEventListener("input", function () {\n' +
+    '    if ($("writerTempValue")) $("writerTempValue").textContent = String($("writerTemp").value || "1.0");\n' +
+    '  });\n' +
+    '  if ($("writerSaveToggle")) $("writerSaveToggle").addEventListener("change", function () {\n' +
+    '    if ($("writerDrivePathWrap")) $("writerDrivePathWrap").classList.toggle("hidden", !$("writerSaveToggle").checked);\n' +
+    '  });\n' +
     '  if ($("btnVoice")) $("btnVoice").addEventListener("click", function () { toggleVoice("composer"); });\n' +
     '  if ($("btnPbVoice")) $("btnPbVoice").addEventListener("click", function () { toggleVoice("pbBrief"); });\n' +
     '  if ($("btnPromptBuilder")) $("btnPromptBuilder").addEventListener("click", function () { openPromptBuilder(); });\n' +

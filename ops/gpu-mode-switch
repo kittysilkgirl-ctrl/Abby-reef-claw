@@ -1,0 +1,68 @@
+#!/bin/bash
+# Atomic, lockfile-guarded GPU mode switcher for comfy-render-1.
+# Installed to /usr/local/bin/gpu-mode-switch
+# Modes: comfyui | hemmingway | status
+set -euo pipefail
+
+LOCK_DIR="/run/abby-reef"
+LOCK_FILE="${LOCK_DIR}/gpu-mode.lock"
+mkdir -p "${LOCK_DIR}"
+
+CORE=""
+for candidate in \
+  "/usr/local/lib/abby-reef/gpu_mode_core.js" \
+  "$(cd "$(dirname "$0")" && pwd)/gpu_mode_core.js"
+do
+  if [ -f "${candidate}" ]; then
+    CORE="${candidate}"
+    break
+  fi
+done
+
+if [ -z "${CORE}" ]; then
+  echo "gpu-mode-switch: gpu_mode_core.js not found" >&2
+  exit 1
+fi
+
+MODE="${1:-status}"
+FORCE_FLAG=""
+if [ "${2:-}" = "--force" ] || [ "${1:-}" = "--force" ]; then
+  FORCE_FLAG="--force"
+fi
+if [ "${MODE}" = "--force" ]; then
+  MODE="${2:-status}"
+fi
+
+# Status is read-only and does not need the exclusive lock.
+if [ "${MODE}" = "status" ]; then
+  exec /usr/bin/env node -e '
+    const core = require(process.argv[1]);
+    const ctl = core.createGpuModeController({ skipLock: true });
+    ctl.status().then(function (body) {
+      process.stdout.write(JSON.stringify(body) + "\n");
+    }).catch(function (err) {
+      process.stderr.write(String((err && err.message) || err) + "\n");
+      process.exit(err && err.status === 409 ? 9 : 1);
+    });
+  ' "${CORE}"
+fi
+
+exec 9>"${LOCK_FILE}"
+if ! flock -w 180 9; then
+  echo "gpu-mode-switch: could not acquire ${LOCK_FILE}" >&2
+  exit 9
+fi
+
+/usr/bin/env node -e '
+  const core = require(process.argv[1]);
+  const mode = process.argv[2];
+  const force = process.argv[3] === "--force";
+  const ctl = core.createGpuModeController({ skipLock: true });
+  ctl.switchMode(mode, { force: force }).then(function (body) {
+    process.stdout.write(JSON.stringify(body) + "\n");
+  }).catch(function (err) {
+    const payload = (err && err.body) ? err.body : { ok: false, error: String((err && err.message) || err) };
+    process.stdout.write(JSON.stringify(payload) + "\n");
+    process.exit(err && err.status === 409 ? 9 : 1);
+  });
+' "${CORE}" "${MODE}" "${FORCE_FLAG}"

@@ -1,0 +1,18 @@
+[Unit]
+Description=Abby Reef GPU mode control daemon on comfy-render-1
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=-/etc/abby-reef/hemmingway.env
+Environment=GPU_MODE_DAEMON_HOST=0.0.0.0
+Environment=GPU_MODE_DAEMON_PORT=8199
+ExecStart=/usr/bin/node /usr/local/lib/abby-reef/gpu-mode-daemon.js
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -268,7 +268,10 @@ function createNetworkStatus(deps) {
 
     const comfyServices = await probeComfyServices();
     const clawServices = await probeClawServices();
-    const life = gpuLifecycle && typeof gpuLifecycle.snapshot === 'function' ? gpuLifecycle.snapshot() : {};
+    let life = gpuLifecycle && typeof gpuLifecycle.snapshot === 'function' ? gpuLifecycle.snapshot() : {};
+    if (gpuLifecycle && typeof gpuLifecycle.getGpuModeSnapshot === 'function' && (cfg.gpuModeDaemonUrl || cfg.hemmingwayHealthUrl)) {
+      try { life = await gpuLifecycle.getGpuModeSnapshot(); } catch (e) {}
+    }
 
     nodes.forEach(function (node) {
       const key = hostnameKey(node.hostname);
@@ -276,6 +279,9 @@ function createNetworkStatus(deps) {
         node.services = comfyServices;
         node.gcp_status = comfyServices.gcp_status;
         node.lifecycle_state = life.lifecycle_state;
+        node.gpuMode = life.gpuMode || 'unknown';
+        node.hemmingwayHealthy = Boolean(life.hemmingwayHealthy);
+        node.cooldown_remaining_sec = life.cooldown_remaining_sec || 0;
       } else if (key === 'claw-vm' || node.is_self) {
         node.services = clawServices;
       }

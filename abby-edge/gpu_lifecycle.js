@@ -59,6 +59,10 @@ function createGpuLifecycle(deps) {
   const idlePollMs = Number(cfg.gpuIdlePollMs) > 0 ? Number(cfg.gpuIdlePollMs) : 15000;
   const gcpTimeoutMs = Number(cfg.gcpTimeoutMs) > 0 ? Number(cfg.gcpTimeoutMs) : 4000;
   const comfyUrl = String(cfg.comfyRenderUrl || '').replace(/\/+$/, '');
+  const gpuModeUrl = String(cfg.gpuModeDaemonUrl || '').replace(/\/+$/, '');
+  const hemmingwayHealthUrl = String(cfg.hemmingwayHealthUrl || '').replace(/\/+$/, '');
+  const hemmingwayApiKey = String(cfg.hemmingwayApiKey || '');
+  const gpuFetchFn = typeof d.gpuFetch === 'function' ? d.gpuFetch : fetchFn;
 
   let tokenCache = { accessToken: '', expiresAt: 0 };
   let lifecycleState = LIFECYCLE_STATES.UNKNOWN;
@@ -81,6 +85,10 @@ function createGpuLifecycle(deps) {
       + (suffix || '');
   }
 
+  let cachedGpuMode = 'unknown';
+  let cachedHemmingwayHealthy = false;
+  let cachedHemmingwayConfigured = Boolean(hemmingwayHealthUrl || cfg.hemmingwayVllmUrl);
+
   function snapshot() {
     const remainingMs = cooldownDeadline > nowFn() ? (cooldownDeadline - nowFn()) : 0;
     return {
@@ -88,7 +96,10 @@ function createGpuLifecycle(deps) {
       lifecycle_state: lifecycleState,
       cooldown_remaining_sec: remainingMs > 0 ? Math.ceil(remainingMs / 1000) : 0,
       pending_wake_jobs: pendingWakeJobs.length,
-      last_error: lastError || undefined
+      last_error: lastError || undefined,
+      gpuMode: cachedGpuMode,
+      hemmingwayConfigured: cachedHemmingwayConfigured,
+      hemmingwayHealthy: cachedHemmingwayHealthy
     };
   }
 
@@ -197,6 +208,55 @@ function createGpuLifecycle(deps) {
     }
   }
 
+  function gpuAuthHeaders() {
+    const headers = { Accept: 'application/json' };
+    if (hemmingwayApiKey) headers.Authorization = 'Bearer ' + hemmingwayApiKey;
+    return headers;
+  }
+
+  async function probeHemmingway() {
+    if (!hemmingwayHealthUrl) return { online: false };
+    try {
+      const res = await gpuFetchFn(hemmingwayHealthUrl, {
+        method: 'GET',
+        headers: gpuAuthHeaders(),
+        signal: AbortSignal.timeout(3000)
+      });
+      return { online: Boolean(res && res.ok) };
+    } catch (e) {
+      return { online: false };
+    }
+  }
+
+  async function probeGpuModeDaemon() {
+    if (!gpuModeUrl) return { online: false, status: null };
+    try {
+      const res = await gpuFetchFn(gpuModeUrl + '/status', {
+        method: 'GET',
+        headers: gpuAuthHeaders(),
+        signal: AbortSignal.timeout(3000)
+      });
+      if (!res || !res.ok) return { online: false, status: null };
+      let body = null;
+      try { body = await res.json(); } catch (e) { body = null; }
+      return { online: true, status: body };
+    } catch (e) {
+      return { online: false, status: null };
+    }
+  }
+
+  async function probeGpuBox() {
+    const comfy = await probeComfy();
+    const hemmingway = await probeHemmingway();
+    const daemon = await probeGpuModeDaemon();
+    return {
+      online: Boolean(comfy.online || hemmingway.online || daemon.online),
+      comfy: comfy,
+      hemmingway: hemmingway,
+      daemon: daemon
+    };
+  }
+
   async function probeComfy() {
     if (!comfyUrl) return { online: false, queue_running: 0, queue_pending: 0 };
     try {
@@ -302,6 +362,22 @@ function createGpuLifecycle(deps) {
     setState(LIFECYCLE_STATES.ERROR);
     lastError = 'wake_timeout';
     return false;
+  }
+
+  async function waitForGpuBoxOnline() {
+    const deadline = nowFn() + wakeTimeoutMs;
+    while (nowFn() < deadline) {
+      const box = await probeGpuBox();
+      if (box.online) {
+        setState(LIFECYCLE_STATES.ONLINE);
+        gcpStatus = gcpStatus === 'UNKNOWN' ? 'RUNNING' : gcpStatus;
+        return box;
+      }
+      await new Promise(function (resolve) { setTimeout(resolve, wakePollMs); });
+    }
+    setState(LIFECYCLE_STATES.ERROR);
+    lastError = 'wake_timeout';
+    return { online: false };
   }
 
   async function dispatchPendingJobs() {
@@ -583,9 +659,165 @@ function createGpuLifecycle(deps) {
     };
   }
 
+  async function refreshGpuModeCache() {
+    const daemon = await probeGpuModeDaemon();
+    const hemmingway = await probeHemmingway();
+    const comfy = await probeComfy();
+    cachedHemmingwayHealthy = Boolean(hemmingway.online || (daemon.status && daemon.status.hemmingwayHealthy));
+    cachedHemmingwayConfigured = Boolean(hemmingwayHealthUrl || cfg.hemmingwayVllmUrl || gpuModeUrl);
+    if (daemon.status && daemon.status.activeMode) {
+      cachedGpuMode = String(daemon.status.activeMode);
+    } else if (hemmingway.online) {
+      cachedGpuMode = 'hemmingway';
+    } else if (comfy.online) {
+      cachedGpuMode = 'comfyui';
+    } else if (GCP_STOPPED[gcpStatus] || lifecycleState === LIFECYCLE_STATES.STOPPED) {
+      cachedGpuMode = 'idle';
+    }
+    return snapshot();
+  }
+
+  async function getGpuModeSnapshot() {
+    await syncStateFromReality();
+    await refreshGpuModeCache();
+    return snapshot();
+  }
+
+  async function noteHemmingwayActivity() {
+    noteActivity();
+    if (!gpuModeUrl) return;
+    try {
+      await gpuFetchFn(gpuModeUrl + '/activity', {
+        method: 'POST',
+        headers: Object.assign({ 'Content-Type': 'application/json' }, gpuAuthHeaders()),
+        body: '{}',
+        signal: AbortSignal.timeout(3000)
+      });
+    } catch (e) {}
+  }
+
+  async function ensureGpuMode(targetMode, opts) {
+    const target = String(targetMode || '').trim().toLowerCase();
+    if (target !== 'comfyui' && target !== 'hemmingway') {
+      const err = new Error('invalid_mode');
+      err.status = 400;
+      throw err;
+    }
+    const force = Boolean(opts && (opts.forceModeSwitch || opts.force));
+    clearCooldown();
+    await refreshGcpStatus();
+    let box = await probeGpuBox();
+    if (!box.online) {
+      emitSseEvent('WAKING_GPU', {
+        phase: 'starting',
+        target_mode: target,
+        lifecycle_state: LIFECYCLE_STATES.STARTING
+      });
+      await startVmIdempotent();
+      box = await waitForGpuBoxOnline();
+      if (!box.online) {
+        const err = new Error('wake_timeout');
+        err.status = 504;
+        throw err;
+      }
+      emitSseEvent('WAKING_GPU', {
+        phase: 'online',
+        target_mode: target,
+        lifecycle_state: LIFECYCLE_STATES.ONLINE
+      });
+    }
+
+    await refreshGpuModeCache();
+    const currentMode = cachedGpuMode;
+    const alreadyReady = (target === 'hemmingway' && (currentMode === 'hemmingway' || box.hemmingway.online))
+      || (target === 'comfyui' && (currentMode === 'comfyui' || box.comfy.online) && !box.hemmingway.online);
+    if (alreadyReady && currentMode === target) {
+      noteActivity();
+      return Object.assign({ ok: true, switched: false, gpuMode: target }, snapshot());
+    }
+
+    emitSseEvent('SWITCHING_GPU_MODE', {
+      phase: 'starting',
+      from: currentMode,
+      to: target,
+      force: force
+    });
+
+    if (gpuModeUrl) {
+      let res;
+      try {
+        res = await gpuFetchFn(gpuModeUrl + '/mode', {
+          method: 'POST',
+          headers: Object.assign({ 'Content-Type': 'application/json' }, gpuAuthHeaders()),
+          body: JSON.stringify({ mode: target, force: force }),
+          signal: AbortSignal.timeout(Math.max(wakeTimeoutMs, 180000))
+        });
+      } catch (e) {
+        const err = new Error('gpu_mode_daemon_unreachable');
+        err.status = 503;
+        throw err;
+      }
+      let body = {};
+      try { body = await res.json(); } catch (e) { body = {}; }
+      if (res.status === 409 && !force) {
+        const err = new Error('comfy_busy');
+        err.status = 409;
+        err.queue_running = body && body.queue_running;
+        emitSseEvent('SWITCHING_GPU_MODE', { phase: 'busy', to: target, status: 409 });
+        throw err;
+      }
+      if (!res.ok) {
+        const err = new Error((body && body.error) || ('gpu_mode_http_' + res.status));
+        err.status = res.status >= 400 && res.status < 600 ? res.status : 502;
+        throw err;
+      }
+    } else if (target === 'comfyui') {
+      const ready = await waitForComfyOnline();
+      if (!ready) {
+        const err = new Error('comfy_wake_timeout');
+        err.status = 504;
+        throw err;
+      }
+    } else {
+      const deadline = nowFn() + wakeTimeoutMs;
+      let healthy = false;
+      while (nowFn() < deadline) {
+        const probe = await probeHemmingway();
+        if (probe.online) {
+          healthy = true;
+          break;
+        }
+        await new Promise(function (resolve) { setTimeout(resolve, wakePollMs); });
+      }
+      if (!healthy) {
+        const err = new Error('hemmingway_health_timeout');
+        err.status = 504;
+        throw err;
+      }
+    }
+
+    cachedGpuMode = target;
+    if (target === 'hemmingway') cachedHemmingwayHealthy = true;
+    noteActivity();
+    emitSseEvent('SWITCHING_GPU_MODE', {
+      phase: 'ready',
+      to: target,
+      gpuMode: target
+    });
+    await refreshGpuModeCache();
+    return Object.assign({ ok: true, switched: true, gpuMode: cachedGpuMode }, snapshot());
+  }
+
   async function getPublicSnapshot() {
     await syncStateFromReality();
+    await refreshGpuModeCache();
     const comfy = await probeComfy();
+    const hemmingway = await probeHemmingway();
+    if (hemmingway.online) {
+      noteActivity();
+      if (lifecycleState !== LIFECYCLE_STATES.STARTING) setState(LIFECYCLE_STATES.ONLINE);
+      return snapshot();
+    }
     if (comfy.online && comfy.queue_running === 0 && comfy.queue_pending === 0 && pendingWakeJobs.length === 0) {
       if (lifecycleState === LIFECYCLE_STATES.ONLINE) await maybeStartCooldown();
     } else if (comfy.online && (comfy.queue_running > 0 || comfy.queue_pending > 0 || pendingWakeJobs.length > 0)) {
@@ -616,8 +848,13 @@ function createGpuLifecycle(deps) {
   return {
     snapshot: snapshot,
     getPublicSnapshot: getPublicSnapshot,
+    getGpuModeSnapshot: getGpuModeSnapshot,
     refreshGcpStatus: refreshGcpStatus,
     probeComfy: probeComfy,
+    probeHemmingway: probeHemmingway,
+    probeGpuBox: probeGpuBox,
+    ensureGpuMode: ensureGpuMode,
+    noteHemmingwayActivity: noteHemmingwayActivity,
     wake: wake,
     sleep: sleep,
     parkAndWake: parkAndWake,
