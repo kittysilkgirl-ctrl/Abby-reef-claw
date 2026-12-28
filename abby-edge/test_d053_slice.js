@@ -185,9 +185,18 @@ async function runTests() {
       const sql = String((c.body && c.body.params && c.body.params[0]) || '');
       return sql.indexOf('CREATE adhesive_token CONTENT') !== -1;
     });
-    assert.strictEqual(commitRpcs.length, 2, 'Commit must execute sequence=1 history RPC before batch cache+subject_fact RPC');
-    const histRpc = commitRpcs[0].body;
-    const batchRpc = commitRpcs[1].body;
+    const histRpcWrap = commitRpcs.find(function (c) {
+      const vars = (c.body && c.body.params && c.body.params[1]) || {};
+      return vars.doc && vars.doc.facet === 'history';
+    });
+    const batchRpcWrap = commitRpcs.find(function (c) {
+      const vars = (c.body && c.body.params && c.body.params[1]) || {};
+      return vars.doc0 && vars.doc0.facet === 'cache';
+    });
+    assert.ok(histRpcWrap && batchRpcWrap, 'Commit must execute sequence=1 history RPC before cache RPC');
+    assert.ok(commitRpcs.indexOf(histRpcWrap) < commitRpcs.indexOf(batchRpcWrap), 'D-028 History must commit before Cache');
+    const histRpc = histRpcWrap.body;
+    const batchRpc = batchRpcWrap.body;
     assert.ok(histRpc.params[0].indexOf('CREATE adhesive_token CONTENT $doc;') !== -1, 'History must bind $doc');
     assert.strictEqual(histRpc.params[0].indexOf('inject_attempt'), -1, 'User query text must never be interpolated into raw SurrealQL');
     assert.strictEqual(histRpc.params[1].doc.facet, 'history');
@@ -197,8 +206,7 @@ async function runTests() {
     assert.strictEqual(batchRpc.params[1].doc0.portRole, 8811);
     assert.strictEqual(batchRpc.params[1].doc0.sequence, 2);
     assert.strictEqual(batchRpc.params[1].doc0.historyId, 'adhesive_token:hist_test_001');
-    assert.strictEqual(batchRpc.params[1].doc1.facet, 'subject_fact');
-    assert.strictEqual(batchRpc.params[1].doc1.sequence, 3);
+    assert.strictEqual(batchRpc.params[1].doc1, undefined, 'Regex subject_fact clusters must not write in the D-028 cache batch');
 
     // Scenario 4: D-064 fast-trips Qwen on ECONNREFUSED; the next call hits the open circuit
     const qwenB1 = fan1Body.branches.find(function (b) { return b.leg === 'qwen'; });

@@ -84,6 +84,14 @@ async function runTests() {
           'application/json',
           'Workflow Gemini calls must enforce responseMimeType=application/json'
         );
+        const gemPrompt = ((((body.contents || [])[0] || {}).parts || [])[0] || {}).text || '';
+        if (String(gemPrompt).indexOf('Extract confirmed subject facts') !== -1) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"facts":[]}' }] } }]
+          }));
+          return;
+        }
         const nextGem = geminiQueue.shift();
         if (!nextGem) {
           res.writeHead(500);
