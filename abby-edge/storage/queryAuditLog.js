@@ -88,6 +88,24 @@ function clampLimit(limit) {
   return floored;
 }
 
+function clampOffset(offset) {
+  const n = Number(offset);
+  if (!Number.isFinite(n)) return 0;
+  const floored = Math.floor(n);
+  if (floored < 0) return 0;
+  if (floored > 100000) return 100000;
+  return floored;
+}
+
+function normaliseStatusFilter(status) {
+  if (status == null || status === '') return null;
+  const value = String(status);
+  if (!STATUS_SET[value]) {
+    throw new Error('invalid_status');
+  }
+  return value;
+}
+
 function createQueryAuditLog(options) {
   const opts = options || {};
   const dbPath = opts.dbPath;
@@ -215,6 +233,38 @@ function createQueryAuditLog(options) {
     return (Array.isArray(rows) ? rows : []).map(asPlainRow);
   }
 
+  function listPage(options) {
+    const opts = options && typeof options === 'object' ? options : { limit: options };
+    const limit = clampLimit(opts.limit);
+    const offset = clampOffset(opts.offset);
+    const status = normaliseStatusFilter(opts.status);
+    let sql = 'SELECT server_id, client_id, status, full_request, full_response FROM query_audit_log';
+    const params = [];
+    if (status) {
+      sql += ' WHERE status = ?';
+      params.push(status);
+    }
+    sql += ' ORDER BY rowid DESC LIMIT ? OFFSET ?';
+    params.push(limit, offset);
+    const rows = db.prepare(sql).all(...params);
+    return {
+      rows: (Array.isArray(rows) ? rows : []).map(asPlainRow),
+      limit: limit,
+      offset: offset,
+      status: status
+    };
+  }
+
+  function countRows(status) {
+    const filter = normaliseStatusFilter(status);
+    if (filter) {
+      const row = db.prepare('SELECT COUNT(*) AS total FROM query_audit_log WHERE status = ?').get(filter);
+      return Number(row && row.total) || 0;
+    }
+    const row = db.prepare('SELECT COUNT(*) AS total FROM query_audit_log').get();
+    return Number(row && row.total) || 0;
+  }
+
   function close() {
     if (db && typeof db.close === 'function' && db.isOpen !== false) {
       db.close();
@@ -228,6 +278,8 @@ function createQueryAuditLog(options) {
     findByServerId: findByServerId,
     findByClientId: findByClientId,
     listRecent: listRecent,
+    listPage: listPage,
+    countRows: countRows,
     close: close
   };
 }

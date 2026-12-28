@@ -119,6 +119,17 @@ const {
   createWriterRoutes
 } = require('./writer_routes.js');
 const {
+  createQueryAuditLog
+} = require('./storage/queryAuditLog.js');
+const {
+  createAuditLogRoutes
+} = require('./routes/auditLogRoutes.js');
+const {
+  isRawIntakeV2Enabled,
+  loadLatestTokenIsland,
+  createRawIntakePipeline
+} = require('./orchestrator/rawIntakePipeline.js');
+const {
   createQwenProvisioner
 } = require('./qwen_provisioner.js');
 const {
@@ -946,7 +957,13 @@ function buildConfig(env, overrides) {
     jiraTimeoutMs: o.jiraTimeoutMs || Number(e.ABBY_JIRA_TIMEOUT_MS || 15000),
     jiraFetch: o.jiraFetch || null,
     nowFn: o.nowFn || Date.now,
-    quietLogs: Boolean(o.quietLogs)
+    quietLogs: Boolean(o.quietLogs),
+    reefRawIntakeV2Enabled: o.reefRawIntakeV2Enabled !== undefined
+      ? Boolean(o.reefRawIntakeV2Enabled)
+      : isRawIntakeV2Enabled(e.REEF_RAW_INTAKE_V2_ENABLED),
+    queryAuditLogPath: o.queryAuditLogPath !== undefined
+      ? o.queryAuditLogPath
+      : (e.ABBY_QUERY_AUDIT_DB || '/var/lib/abby-reef/query-audit.sqlite')
   };
 }
 
@@ -2698,6 +2715,70 @@ function createEdgeApp(overrides) {
     invokeGeminiCall: invokeGeminiCall
   });
 
+  let queryAuditLog = (overrides && overrides.queryAuditLog) || null;
+  let rawIntakePipeline = (overrides && overrides.rawIntakePipeline) || null;
+
+  function getQueryAuditLog() {
+    if (queryAuditLog) return queryAuditLog;
+    try {
+      queryAuditLog = createQueryAuditLog({
+        dbPath: cfg.queryAuditLogPath,
+        nowFn: cfg.nowFn
+      });
+    } catch (err) {
+      queryAuditLog = null;
+    }
+    return queryAuditLog;
+  }
+
+  function getRawIntakePipeline() {
+    if (rawIntakePipeline) return rawIntakePipeline;
+    const auditLog = getQueryAuditLog();
+    if (!auditLog) return null;
+    rawIntakePipeline = createRawIntakePipeline({
+      enabled: cfg.reefRawIntakeV2Enabled === true,
+      auditLog: auditLog,
+      surrealQuery: surrealQuery,
+      nowFn: cfg.nowFn,
+      llmExecutor: (overrides && overrides.rawIntakeLlmExecutor) || async function (request) {
+        const prompt = request && (request.text || request.query || request.prompt) || '';
+        const gw = await callOpenClawWithFallback(String(prompt), request.server_id || request.serverId, {
+          mode: 'CHAT',
+          rawBypass: true,
+          allowGeminiFallback: true
+        });
+        return {
+          text: gw && gw.reply ? gw.reply : '',
+          server_id: request.server_id,
+          client_id: request.client_id
+        };
+      },
+      browserExecutor: (overrides && overrides.rawIntakeBrowserExecutor) || async function (request) {
+        const prompt = request && (request.text || request.query || request.prompt) || '';
+        const branch = await runSingleLeg('browser', String(prompt), request.server_id || request.serverId, null, {
+          mode: 'CHAT',
+          rawBypass: true
+        });
+        return {
+          text: branch && branch.reply ? branch.reply : '',
+          server_id: request.server_id,
+          client_id: request.client_id,
+          ok: Boolean(branch && branch.ok)
+        };
+      }
+    });
+    return rawIntakePipeline;
+  }
+
+  const auditLogRoutes = createAuditLogRoutes({
+    getAuditLog: getQueryAuditLog,
+    loadTokenIsland: (overrides && overrides.loadTokenIsland) || function (serverId) {
+      return loadLatestTokenIsland(surrealQuery, serverId);
+    },
+    authoriseRequest: authoriseRequest,
+    sendJson: sendJson
+  });
+
   function sendUnknownOutcome(res, err, correlationId, startedAt, routeName) {
     sendJson(res, (err && err.status) || 502, {
       ok: false,
@@ -3679,6 +3760,13 @@ function createEdgeApp(overrides) {
       return;
     }
 
+    if (cleanPath === '/v1/audit/queries' || cleanPath.indexOf('/v1/audit/queries/') === 0) {
+      auditLogRoutes.handle(req, res, cleanPath, startedAt, url).catch(function (err) {
+        sendJson(res, 500, { error: String((err && err.message) || 'audit_route_failed') }, '', startedAt);
+      });
+      return;
+    }
+
     if (cleanPath === '/api/network/status') {
       const gate = authoriseRequest(req, false);
       if (!gate.ok) {
@@ -4312,7 +4400,8 @@ function createEdgeApp(overrides) {
       }
       const hdrCid = req.headers['x-correlation-id'];
       const correlationId = (typeof hdrCid === 'string' && hdrCid.trim()) ? hdrCid.trim() : (parsed && parsed.correlationId);
-      if (typeof correlationId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(correlationId)) {
+      const isV2QueryPath = cfg.reefRawIntakeV2Enabled === true && (cleanPath === '/query' || cleanPath === '/v1/query');
+      if (!isV2QueryPath && (typeof correlationId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(correlationId))) {
         sendJson(res, 400, { error: 'correlationId_invalid' }, '', startedAt);
         return;
       }
@@ -4575,6 +4664,49 @@ function createEdgeApp(overrides) {
       const query = parsed && parsed.query;
       if (typeof query !== 'string' || !query.trim() || query.length > cfg.maxQuery) {
         sendJson(res, 400, { error: 'query_invalid' }, correlationId, startedAt);
+        return;
+      }
+
+      if (isV2QueryPath) {
+        const pipeline = getRawIntakePipeline();
+        if (!pipeline) {
+          sendJson(res, 503, { error: 'raw_intake_v2_unavailable' }, '', startedAt, { route: 'query_v2' });
+          return;
+        }
+        const clientIdHeader = req.headers['x-client-request-id'];
+        const clientId = (typeof clientIdHeader === 'string' && clientIdHeader.trim())
+          ? clientIdHeader.trim()
+          : (parsed && (parsed.clientId || parsed.client_id));
+        inFlight += 1;
+        try {
+          const result = await pipeline.run({
+            clientId: clientId,
+            rawQuery: query
+          });
+          const serverId = result && result.serverId ? result.serverId : '';
+          sendJson(res, result.httpStatus || (result.ok ? 200 : 502), {
+            ok: result.ok === true,
+            correlationId: serverId,
+            clientId: result.clientId || clientId || '',
+            reply: result.fullResponse == null ? '' : result.fullResponse,
+            status: result.status || null,
+            code: result.code || null,
+            replayed: result.replayed === true,
+            rawIntakeV2: true,
+            reef: {
+              committed: result.historyCommitted === true && result.cacheCommitted === true,
+              historyCommitted: result.historyCommitted === true,
+              cacheCommitted: result.cacheCommitted === true
+            }
+          }, serverId, startedAt, { route: 'query_v2', status: result.status || '' });
+        } catch (v2Err) {
+          sendJson(res, 502, {
+            error: 'raw_intake_v2_failed',
+            rawIntakeV2: true
+          }, '', startedAt, { route: 'query_v2' });
+        } finally {
+          inFlight = Math.max(0, inFlight - 1);
+        }
         return;
       }
 
@@ -5075,6 +5207,8 @@ function createEdgeApp(overrides) {
     surrealQuery: surrealQuery,
     ensureReefIndexes: ensureReefIndexes,
     emitSseEvent: emitSseEvent,
+    getQueryAuditLog: getQueryAuditLog,
+    getRawIntakePipeline: getRawIntakePipeline,
     getState: function () {
       return {
         inFlight: inFlight,
@@ -5111,6 +5245,7 @@ if (require.main === module) {
 module.exports = {
   createEdgeApp: createEdgeApp,
   buildConfig: buildConfig,
+  isRawIntakeV2Enabled: isRawIntakeV2Enabled,
   extractSubjectFacts: extractSubjectFacts,
   normalizeReefDomainTerms: normalizeReefDomainTerms,
   resolveBrowserTargetUrl: resolveBrowserTargetUrl,
