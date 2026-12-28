@@ -210,6 +210,12 @@ describe('D-078 live edge integration', function () {
           const prompt = ((((body.contents || [])[0] || {}).parts || [])[0] || {}).text || '';
           const mime = body.generationConfig && body.generationConfig.responseMimeType;
           res.writeHead(200, { 'Content-Type': 'application/json' });
+          if (String(prompt).indexOf('Extract confirmed subject facts') !== -1) {
+            res.end(JSON.stringify({
+              candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"facts":[]}' }] } }]
+            }));
+            return;
+          }
           if (mime === 'application/json') {
             const next = geminiJsonQueue.shift() || {
               prepassDecision: 'READY',

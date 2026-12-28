@@ -67,10 +67,10 @@ async function runTests() {
       if (req.url.indexOf(':generateContent') !== -1) {
         geminiBodies.push(body);
         const gemPrompt = ((((body.contents || [])[0] || {}).parts || [])[0] || {}).text || '';
-        if (String(gemPrompt).indexOf('Extract a strict JSON object') !== -1 || String(gemPrompt).indexOf('Manufacture 8 to 16 targeted research queries') !== -1) {
+        if (String(gemPrompt).indexOf('Extract a strict JSON object') !== -1 || String(gemPrompt).indexOf('Manufacture 8 to 16 targeted research queries') !== -1 || String(gemPrompt).indexOf('Extract confirmed subject facts') !== -1) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
-            candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"userFacts":[],"entities":[],"claimsToVerify":[],"searchHints":[],"queries":[]}' }] } }]
+            candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"facts":[],"userFacts":[],"entities":[],"claimsToVerify":[],"searchHints":[],"queries":[]}' }] } }]
           }));
           return;
         }

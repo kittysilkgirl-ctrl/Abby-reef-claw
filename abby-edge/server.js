@@ -76,6 +76,15 @@ const {
   formatTodayLedgerBlock
 } = require('./runtime_awareness.js');
 const {
+  createReefSlicer,
+  typedSubjectFactDoc,
+  quarantineTurn,
+  REEF_D084_INDEX_STATEMENTS
+} = require('./reef_slicer.js');
+const {
+  createReefHydrator
+} = require('./reef_hydrator.js');
+const {
   createPromptBuilder
 } = require('./prompt_builder.js');
 const {
@@ -148,7 +157,7 @@ const REEF_INDEX_STATEMENTS_V3 = [
   'DEFINE INDEX IF NOT EXISTS idx_asset_keys ON TABLE adhesive_token FIELDS assetKeys;',
   'DEFINE ANALYZER IF NOT EXISTS reef_analyzer TOKENIZERS blank, class, camel, punct FILTERS lowercase, snowball(english);',
   'DEFINE INDEX IF NOT EXISTS idx_reef_ft ON TABLE adhesive_token FIELDS searchText FULLTEXT ANALYZER reef_analyzer BM25;'
-];
+].concat(REEF_D084_INDEX_STATEMENTS);
 
 const REEF_FT_FALLBACK_V2 =
   'DEFINE INDEX IF NOT EXISTS idx_reef_ft ON TABLE adhesive_token FIELDS searchText SEARCH ANALYZER reef_analyzer BM25;';
@@ -756,6 +765,10 @@ function buildConfig(env, overrides) {
     prequeryModel: o.prequeryModel || e.ABBY_PREQUERY_MODEL || 'gemini-2.5-flash-lite',
     prequeryGrokModel: o.prequeryGrokModel || e.ABBY_PREQUERY_GROK_MODEL || 'grok-3-mini',
     prequeryTimeoutMs: o.prequeryTimeoutMs || Number(e.ABBY_PREQUERY_TIMEOUT_MS || 5000),
+    slicerTimeoutMs: o.slicerTimeoutMs || Number(e.ABBY_SLICER_TIMEOUT_MS || 4000),
+    slicerGeminiModel: o.slicerGeminiModel || e.ABBY_SLICER_GEMINI_MODEL || e.ABBY_PREQUERY_MODEL || 'gemini-2.5-flash-lite',
+    slicerGrokModel: o.slicerGrokModel || e.ABBY_SLICER_GROK_MODEL || e.ABBY_PREQUERY_GROK_MODEL || 'grok-3-mini',
+    hydratorTokenBudget: o.hydratorTokenBudget || Number(e.ABBY_HYDRATOR_TOKEN_BUDGET || 1200),
     promptBuilderGrokModel: o.promptBuilderGrokModel || e.ABBY_PROMPT_BUILDER_GROK_MODEL || 'grok-3-mini',
     promptBuilderGeminiModel: o.promptBuilderGeminiModel || e.ABBY_PROMPT_BUILDER_GEMINI_MODEL || 'gemini-2.5-flash-lite',
     promptBuilderGeminiFallbackModel: o.promptBuilderGeminiFallbackModel || e.ABBY_PROMPT_BUILDER_GEMINI_FALLBACK_MODEL || 'gemini-2.5-flash',
@@ -1561,9 +1574,9 @@ function createEdgeApp(overrides) {
         ? okBranches.map(function (r) { return '[' + r.leg + '] ' + r.reply.trim(); }).join('\n')
         : String(stitchedReply || ''));
     const skipCache = Boolean(persist.fanoutHygiene && okBranches.length === 0);
-    const clusters = skipCache ? [] : extractSubjectFacts(queryText, persist.fanoutHygiene ? cleanCacheReply : branchList, explicitSubjects);
+    const clusters = [];
     const committedIso = new Date(cfg.nowFn()).toISOString();
-    const subjectNames = clusters.map(function (c) { return c.subject; });
+    const subjectNames = Array.isArray(explicitSubjects) ? explicitSubjects.slice(0, 6) : [];
     const assetKeys = (Array.isArray(mediaPointers) ? mediaPointers : [])
       .filter(function (m) { return m && m.relativePath && m.sha256; })
       .map(function (m) { return m.relativePath + ':' + m.sha256; });
@@ -1686,23 +1699,25 @@ function createEdgeApp(overrides) {
     userFacts.forEach(function (fact, idx) {
       const clean = String(fact || '').trim().slice(0, 280);
       if (!clean) return;
+      if (quarantineTurn({ query: clean, reply: clean }).skip) return;
       const varName = 'docUserFact' + idx;
-      batchVars[varName] = {
-        facet: 'subject_fact',
-        portRole: 8811,
+      batchVars[varName] = typedSubjectFactDoc({
+        subject: persist.factSource === 'facts_seed' ? 'user stated fact' : 'user stated fact',
+        subjectKey: 'user_stated_fact',
+        facts: [clean],
+        canonicalKeywords: clean.toLowerCase().split(/\s+/).slice(0, 8),
+        gravity: persist.factSource === 'facts_seed' ? 'PINNED' : 'DURABLE'
+      }, {
         sequence: 3 + clusters.length + idx,
         correlationId: correlationId,
         historyId: historyId,
+        sessionId: persist.sessionId || '',
         querySha256: qHash,
-        subject: 'user_stated_fact',
-        keywords: [],
         assetKeys: assetKeys,
-        facts: [clean],
-        searchText: clean.slice(0, 2000),
         mediaPointers: mediaPointers,
         committedAt: committedIso,
         source: persist.factSource || 'prequery_user_fact'
-      };
+      });
       batchSql += 'CREATE adhesive_token CONTENT $' + varName + ';\n';
     });
 
@@ -1718,14 +1733,27 @@ function createEdgeApp(overrides) {
       correlationId: correlationId,
       route: routeName,
       historyId: historyId,
-      subjectCount: clusters.length,
+      subjectCount: userFacts.length,
       committedAt: committedIso
     });
+    if (routeName === 'query' || routeName === 'fanout') {
+      reefSlicer.scheduleSliceAfterTurn({
+        query: queryText,
+        reply: cleanCacheReply || stitchedReply,
+        sessionId: persist.sessionId || '',
+        historyId: historyId,
+        correlationId: correlationId,
+        querySha256: qHash,
+        assetKeys: assetKeys,
+        mediaPointers: mediaPointers,
+        committedAt: committedIso
+      });
+    }
     return {
       committed: true,
       historyCommitted: true,
       historyId: historyId,
-      subjectCount: clusters.length,
+      subjectCount: userFacts.length,
       cacheCommitted: true
     };
   }
@@ -2177,6 +2205,9 @@ function createEdgeApp(overrides) {
         explicitSystemPrompt: branchOpts.systemInstruction
       });
     let promptWithFacts = injectShapedFactsIntoPrompt(prompt, branchOpts.shapedFactList);
+    if (branchOpts.reefHydration) {
+      promptWithFacts = String(branchOpts.reefHydration) + '\n\n' + promptWithFacts;
+    }
     if (branchOpts.webSearch === true && branchOpts.queryPlan) {
       promptWithFacts = [
         promptWithFacts,
@@ -2571,6 +2602,28 @@ function createEdgeApp(overrides) {
     gpuLifecycle: gpuLifecycle
   });
   comfyRenderRef = comfyRender;
+
+  const reefSlicer = (overrides && overrides.reefSlicer) || createReefSlicer({
+    cfg: cfg,
+    nowFn: cfg.nowFn,
+    surrealQuery: surrealQuery,
+    invokeGeminiCall: invokeGeminiCall,
+    invokeGrokCall: invokeGrokCall,
+    emitSseEvent: emitSseEvent,
+    logFn: function (entry) {
+      if (cfg.quietLogs) return;
+      console.log(JSON.stringify(Object.assign({ ts: new Date(cfg.nowFn()).toISOString() }, entry || {})));
+    }
+  });
+
+  const reefHydrator = (overrides && overrides.reefHydrator) || createReefHydrator({
+    cfg: cfg,
+    surrealQuery: surrealQuery,
+    logFn: function (entry) {
+      if (cfg.quietLogs) return;
+      console.log(JSON.stringify(Object.assign({ ts: new Date(cfg.nowFn()).toISOString() }, entry || {})));
+    }
+  });
 
   const runtimeAwareness = createRuntimeAwareness({
     cfg: cfg,
@@ -4612,6 +4665,15 @@ function createEdgeApp(overrides) {
             }
           }
 
+          let fanoutHydration = { block: '', retrievalMode: 'matched' };
+          try {
+            fanoutHydration = await reefHydrator.hydrateTurn({
+              query: query,
+              sessionId: parsed.sessionId || '',
+              tokenBudget: cfg.hydratorTokenBudget
+            });
+          } catch (hydErr) {}
+
           const legCallOpts = {
             mode: reqMode,
             rawBypass: rawBypass,
@@ -4620,7 +4682,8 @@ function createEdgeApp(overrides) {
             shapedFactList: preQuery.shapedFactList || [],
             geminiApiMode: geminiApiMode,
             geminiUseAntigravity: geminiUseAntigravity,
-            queryPlan: queryPlan
+            queryPlan: queryPlan,
+            reefHydration: fanoutHydration.block || ''
           };
 
           async function runLegNamed(leg, extra) {
@@ -4768,7 +4831,8 @@ function createEdgeApp(overrides) {
               researchAugmentation: researchAugmentation,
               preQuery: preQuery,
               userFacts: (preQuery && preQuery.ran === true) ? (preQuery.extractedFacts || []) : [],
-              factSource: 'prequery_user_fact'
+              factSource: 'prequery_user_fact',
+              sessionId: parsed.sessionId || ''
             });
             if (uploadedFanoutAsset && reef.committed) {
               emitSseEvent('drive.asset.saved', {
@@ -4892,13 +4956,21 @@ function createEdgeApp(overrides) {
         const sessionRec = sessionId ? chatSessions.get(sessionId) : { turns: [], facts: {} };
         const sessionHistoryBlock = formatSessionHistoryBlock(sessionRec.turns);
         const latestFactsBlock = formatLatestFactsBlock(sessionRec.facts);
+        let hydrationPack = { block: '', retrievalMode: 'matched' };
+        try {
+          hydrationPack = await reefHydrator.hydrateTurn({
+            query: query,
+            sessionId: sessionId,
+            tokenBudget: cfg.hydratorTokenBudget
+          });
+        } catch (hydErr) {}
         const preparedQuery = injectRuntimeContext(query, {
           runtimeState: turnCtx.runtimeBlock,
           todayLedger: turnCtx.ledgerBlock,
           sessionHistory: sessionHistoryBlock,
           latestSessionFacts: latestFactsBlock,
           shapedFacts: factBlock
-        });
+        }) + (hydrationPack.block ? ('\n\n' + hydrationPack.block) : '');
         const gw = await callOpenClawWithFallback(preparedQuery, correlationId, {
           mode: reqMode || 'CHAT',
           rawBypass: Boolean(rawBypass),
@@ -4966,6 +5038,12 @@ function createEdgeApp(overrides) {
           sessionId: sessionId || '',
           sessionTurnCount: sessionId ? chatSessions.get(sessionId).turns.length : 0,
           latestSessionFacts: sessionId ? chatSessions.get(sessionId).facts : {},
+          reefHydration: {
+            retrievalMode: hydrationPack.retrievalMode || 'matched',
+            factCount: Array.isArray(hydrationPack.facts) ? hydrationPack.facts.length : 0,
+            connectedTopicCount: Array.isArray(hydrationPack.connectedTopics) ? hydrationPack.connectedTopics.length : 0,
+            connectedHistoryCount: Array.isArray(hydrationPack.connectedHistory) ? hydrationPack.connectedHistory.length : 0
+          },
           researchAugmentation: researchAugmentation,
           qwenCircuit: snapshotQwenCircuit(qwenCircuit, cfg.nowFn())
         }, correlationId, startedAt, { route: 'query', fallbackUsed: Boolean(gw.fallbackUsed), reefCommitted: reef.committed });

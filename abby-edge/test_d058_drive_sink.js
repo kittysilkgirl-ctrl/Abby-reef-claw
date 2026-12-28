@@ -170,6 +170,14 @@ async function runTests() {
       if (parsedUrl.pathname.indexOf(':generateContent') !== -1) {
         const body = JSON.parse(raw);
         geminiBodies.push(body);
+        const gemPrompt = (((((body.contents || [])[0] || {}).parts || [])[0] || {}).text) || '';
+        if (String(gemPrompt).indexOf('Extract confirmed subject facts') !== -1 || String(gemPrompt).indexOf('Extract a strict JSON object') !== -1) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"facts":[],"userFacts":[]}' }] } }]
+          }));
+          return;
+        }
         const nextGem = geminiQueue.shift();
         res.writeHead((nextGem && nextGem.httpStatus) || 200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({

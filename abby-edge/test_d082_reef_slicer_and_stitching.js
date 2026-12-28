@@ -1,0 +1,364 @@
+'use strict';
+
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+const {
+  quarantineTurn,
+  deterministicSlice,
+  normalizeSlicePayload,
+  typedSubjectFactDoc,
+  createReefSlicer,
+  sharedKeywordCount
+} = require('./reef_slicer.js');
+const {
+  createReefHydrator,
+  formatHydrationPack
+} = require('./reef_hydrator.js');
+
+function createMemoryReef() {
+  const rows = [];
+  const edges = { supersedes: [], adheres_to: [] };
+  let seq = 1;
+
+  function clone(v) {
+    return JSON.parse(JSON.stringify(v));
+  }
+
+  function findById(id) {
+    return rows.find(function (r) { return String(r.id) === String(id); });
+  }
+
+  async function surrealQuery(sql, vars) {
+    const text = String(sql || '');
+    const v = vars || {};
+
+    if (text.indexOf('CREATE adhesive_token CONTENT $doc') !== -1) {
+      const doc = clone(v.doc || {});
+      doc.id = 'adhesive_token:mem' + String(seq++);
+      rows.push(doc);
+      return [{ status: 'OK', result: [clone(doc)] }];
+    }
+
+    if (text.indexOf('UPDATE $oldId SET superseded') !== -1 || text.indexOf('UPDATE $id SET') !== -1) {
+      const id = v.oldId || v.id;
+      const row = findById(id);
+      if (row) {
+        if (v.gravity) row.gravity = v.gravity;
+        if (v.status) row.status = v.status;
+        if (v.superseded !== undefined) row.superseded = v.superseded;
+        if (text.indexOf('superseded = true') !== -1) row.superseded = true;
+        if (v.newId) row.supersededBy = v.newId;
+      }
+      return [{ status: 'OK', result: row ? [clone(row)] : [] }];
+    }
+
+    if (text.indexOf('RELATE $fromId->') !== -1) {
+      const table = text.indexOf('supersedes') !== -1 ? 'supersedes' : 'adheres_to';
+      const exists = edges[table].some(function (e) {
+        return e.in === v.fromId && e.out === v.toId;
+      });
+      if (!exists) edges[table].push({ in: v.fromId, out: v.toId });
+      return [{ status: 'OK', result: [{ id: table + ':edge' }] }];
+    }
+
+    if (text.indexOf('SELECT id FROM supersedes') !== -1 || text.indexOf('SELECT id FROM adheres_to') !== -1) {
+      const table = text.indexOf('supersedes') !== -1 ? 'supersedes' : 'adheres_to';
+      const hits = edges[table].filter(function (e) {
+        return e.in === v.fromId && e.out === v.toId;
+      }).map(function (e, i) { return { id: table + ':' + i }; });
+      return [{ status: 'OK', result: hits }];
+    }
+
+    if (text.indexOf('->adheres_to->') !== -1) {
+      const hits = edges.adheres_to.filter(function (e) { return e.in === v.id; }).map(function (e) {
+        return findById(e.out);
+      }).filter(Boolean).map(clone);
+      return [{ status: 'OK', result: hits }];
+    }
+
+    if (text.indexOf('<-adheres_to<-') !== -1) {
+      const hits = edges.adheres_to.filter(function (e) { return e.out === v.id; }).map(function (e) {
+        return findById(e.in);
+      }).filter(Boolean).map(clone);
+      return [{ status: 'OK', result: hits }];
+    }
+
+    if (text.indexOf('facet = $facet AND portRole = 8812 AND sessionId') !== -1) {
+      const hits = rows.filter(function (r) {
+        return r.facet === 'history' && Number(r.portRole) === 8812 && r.sessionId === v.sessionId;
+      }).map(clone);
+      return [{ status: 'OK', result: hits }];
+    }
+
+    if (text.indexOf('searchText @@') !== -1) {
+      const q = String(v.q || '').toLowerCase();
+      const tokens = q.split(/\s+/).filter(function (t) { return t.length >= 3; });
+      const hits = rows.filter(function (r) {
+        if (r.facet !== 'subject_fact') return false;
+        const blob = String(r.searchText || '').toLowerCase();
+        return tokens.some(function (t) { return blob.indexOf(t) !== -1; });
+      }).map(function (r) {
+        const copy = clone(r);
+        copy.score = 1;
+        return copy;
+      });
+      return [{ status: 'OK', result: hits }];
+    }
+
+    if (text.indexOf('subjectKey = $subjectKey') !== -1) {
+      const hits = rows.filter(function (r) {
+        return r.facet === 'subject_fact' && r.subjectKey === v.subjectKey && r.superseded !== true;
+      }).map(clone);
+      return [{ status: 'OK', result: hits }];
+    }
+
+    if (text.indexOf('gravity = $gravity') !== -1) {
+      const hits = rows.filter(function (r) {
+        return r.facet === 'subject_fact' && r.gravity === v.gravity;
+      }).map(clone);
+      return [{ status: 'OK', result: hits }];
+    }
+
+    if (text.indexOf('id = $historyId OR historyId = $historyId') !== -1) {
+      const hits = rows.filter(function (r) {
+        return r.facet === 'history' && (r.id === v.historyId || r.historyId === v.historyId);
+      }).map(clone);
+      return [{ status: 'OK', result: hits }];
+    }
+
+    if (text.indexOf('WHERE facet = $facet AND (superseded IS NONE OR superseded = false)') !== -1) {
+      const hits = rows.filter(function (r) {
+        return r.facet === 'subject_fact' && r.superseded !== true;
+      }).map(clone);
+      return [{ status: 'OK', result: hits }];
+    }
+
+    if (text.indexOf('SELECT * FROM adhesive_token') !== -1) {
+      return [{ status: 'OK', result: rows.map(clone) }];
+    }
+
+    return [{ status: 'OK', result: [] }];
+  }
+
+  return { rows: rows, edges: edges, surrealQuery: surrealQuery };
+}
+
+describe('D-084 / Jira D-082 reef slicer quarantine', function () {
+  it('never saves questions, Unverified replies, boilerplate, or smoke tests', function () {
+    assert.strictEqual(quarantineTurn({ query: 'What is the group size?', reply: 'Unknown.' }).skip, true);
+    assert.strictEqual(quarantineTurn({ query: 'Our group size is 8.', reply: 'Unverified: I cannot confirm that.' }).reason, 'unverified');
+    assert.strictEqual(quarantineTurn({ query: 'DIRECTIVES: keep the reef clean', reply: 'ok' }).reason, 'boilerplate');
+    assert.strictEqual(quarantineTurn({ query: 'CR WORKFLOW start', reply: 'draft' }).reason, 'boilerplate');
+    assert.strictEqual(quarantineTurn({ query: 'pr15-smoke ping', reply: 'pong' }).reason, 'smoke_test');
+    assert.strictEqual(quarantineTurn({ query: 'Meet at Spirelight Walk', reply: 'ok' }).reason, 'smoke_test');
+    assert.strictEqual(quarantineTurn({ query: 'Our group size is 8.', reply: 'Saved.' }).skip, false);
+  });
+
+  it('writes typed confirmed fields from structured slicing', function () {
+    const sliced = deterministicSlice('Our group size is 6 and the budget is £45.', 'Noted.');
+    assert.ok(sliced.some(function (f) { return f.subjectKey === 'group_size'; }));
+    assert.ok(sliced.some(function (f) { return f.subjectKey === 'budget'; }));
+    const doc = typedSubjectFactDoc(sliced[0], { sessionId: 'sess-a', historyId: 'adhesive_token:h1' });
+    assert.strictEqual(doc.facet, 'subject_fact');
+    assert.strictEqual(doc.status, 'confirmed');
+    assert.strictEqual(doc.superseded, false);
+    assert.ok(Array.isArray(doc.canonicalKeywords));
+    assert.ok(Array.isArray(doc.facts));
+    assert.ok(['PINNED', 'DURABLE', 'EPHEMERAL', 'SESSION'].indexOf(doc.gravity) !== -1);
+    assert.strictEqual(doc.sessionId, 'sess-a');
+    assert.strictEqual(doc.historyId, 'adhesive_token:h1');
+    assert.ok(doc.searchText.indexOf(doc.subject) !== -1);
+  });
+
+  it('parses strict JSON schema payloads and drops invalid rows', function () {
+    const facts = normalizeSlicePayload({
+      facts: [
+        { subject: 'budget', subjectKey: 'budget', canonicalKeywords: ['budget', 'pounds'], facts: ['Budget is £60.'], gravity: 'DURABLE' },
+        { subject: 'What?', facts: ['?'] }
+      ]
+    });
+    assert.strictEqual(facts.length, 1);
+    assert.strictEqual(facts[0].subjectKey, 'budget');
+  });
+});
+
+describe('D-084 SUPERSEDES and adheres_to graph', function () {
+  it('marks older subjectKey rows superseded and RELATEs graph edges idempotently', async function () {
+    const reef = createMemoryReef();
+    const slicer = createReefSlicer({
+      surrealQuery: reef.surrealQuery,
+      invokeGeminiCall: async function () { return { ok: false }; },
+      invokeGrokCall: async function () { return { ok: false }; }
+    });
+
+    const first = await slicer.sliceAndPersist({
+      query: 'Our group size is 6 and the budget is £45.',
+      reply: 'Noted group size and budget.',
+      sessionId: 'sess-a',
+      historyId: 'adhesive_token:hA',
+      correlationId: 'cA'
+    });
+    assert.ok(first.written.length >= 2);
+    assert.ok(sharedKeywordCount(['group', 'size', 'outing'], ['group', 'size', 'budget']) >= 2);
+
+    const second = await slicer.sliceAndPersist({
+      query: 'Update: the group size is now 8.',
+      reply: 'Group size updated to 8.',
+      sessionId: 'sess-b',
+      historyId: 'adhesive_token:hB',
+      correlationId: 'cB'
+    });
+    assert.ok(second.superseded.length >= 1);
+    const oldGroup = reef.rows.find(function (r) {
+      return r.facet === 'subject_fact' && r.subjectKey === 'group_size' && (r.facts || []).join(' ').indexOf('6') !== -1;
+    });
+    const newGroup = reef.rows.find(function (r) {
+      return r.facet === 'subject_fact' && r.subjectKey === 'group_size' && (r.facts || []).join(' ').indexOf('8') !== -1;
+    });
+    assert.ok(oldGroup && oldGroup.superseded === true);
+    assert.ok(newGroup && newGroup.superseded === false);
+    assert.ok(reef.edges.supersedes.length >= 1);
+    assert.ok(reef.edges.adheres_to.length >= 1);
+
+    const budgetRow = reef.rows.find(function (r) { return r.subjectKey === 'budget' && r.superseded !== true; });
+    await slicer.relateIdempotent('adheres_to', newGroup.id, budgetRow.id);
+    const before = reef.edges.adheres_to.length;
+    await slicer.relateIdempotent('adheres_to', newGroup.id, budgetRow.id);
+    await slicer.relateIdempotent('adheres_to', newGroup.id, budgetRow.id);
+    assert.strictEqual(reef.edges.adheres_to.length, before);
+  });
+});
+
+describe('D-084 4-layer hydrator', function () {
+  it('hydrates 12 turns, filters superseded/unverified, ranks gravity, expands graph, stitches history, and falls back to PINNED', async function () {
+    const reef = createMemoryReef();
+    for (let i = 1; i <= 14; i += 1) {
+      await reef.surrealQuery('CREATE adhesive_token CONTENT $doc;', {
+        doc: {
+          facet: 'history',
+          portRole: 8812,
+          sessionId: 'sess-c',
+          query: 'turn ' + i,
+          replyPreview: 'reply ' + i,
+          committedAt: '2026-12-28T10:' + String(i).padStart(2, '0') + ':00.000Z'
+        }
+      });
+    }
+    const histA = await reef.surrealQuery('CREATE adhesive_token CONTENT $doc;', {
+      doc: {
+        facet: 'history',
+        portRole: 8812,
+        sessionId: 'sess-a',
+        query: 'Our group size is 6 and the budget is £45.',
+        replyPreview: 'Noted.',
+        committedAt: '2026-12-27T10:00:00.000Z'
+      }
+    });
+    const historyA = histA[0].result[0].id;
+
+    await reef.surrealQuery('CREATE adhesive_token CONTENT $doc;', {
+      doc: typedSubjectFactDoc({
+        subject: 'group size',
+        subjectKey: 'group_size',
+        canonicalKeywords: ['group', 'size', 'outing'],
+        facts: ['Group size is 6.'],
+        gravity: 'DURABLE'
+      }, { sessionId: 'sess-a', historyId: historyA })
+    });
+    const stale = reef.rows[reef.rows.length - 1];
+    stale.superseded = true;
+
+    await reef.surrealQuery('CREATE adhesive_token CONTENT $doc;', {
+      doc: typedSubjectFactDoc({
+        subject: 'group size',
+        subjectKey: 'group_size',
+        canonicalKeywords: ['group', 'size', 'outing'],
+        facts: ['Group size is 8.'],
+        gravity: 'DURABLE'
+      }, { sessionId: 'sess-b', historyId: historyA })
+    });
+    const liveGroup = reef.rows[reef.rows.length - 1];
+
+    await reef.surrealQuery('CREATE adhesive_token CONTENT $doc;', {
+      doc: typedSubjectFactDoc({
+        subject: 'budget',
+        subjectKey: 'budget',
+        canonicalKeywords: ['budget', 'pounds', 'sterling'],
+        facts: ['Budget is £45.'],
+        gravity: 'DURABLE'
+      }, { sessionId: 'sess-a', historyId: historyA })
+    });
+    const budget = reef.rows[reef.rows.length - 1];
+
+    await reef.surrealQuery('CREATE adhesive_token CONTENT $doc;', {
+      doc: Object.assign(typedSubjectFactDoc({
+        subject: 'noise',
+        subjectKey: 'noise',
+        canonicalKeywords: ['noise'],
+        facts: ['Unverified rumour'],
+        gravity: 'EPHEMERAL'
+      }, { sessionId: 'sess-x', historyId: historyA }), { status: 'unverified', facts: ['Unverified rumour'] })
+    });
+
+    await reef.surrealQuery('CREATE adhesive_token CONTENT $doc;', {
+      doc: typedSubjectFactDoc({
+        subject: 'legal name',
+        subjectKey: 'legal_name',
+        canonicalKeywords: ['legal', 'name'],
+        facts: ['SK confirmed identity seed'],
+        gravity: 'PINNED'
+      }, { sessionId: 'seed', historyId: historyA })
+    });
+
+    reef.edges.adheres_to.push({ in: liveGroup.id, out: budget.id });
+    reef.edges.adheres_to.push({ in: budget.id, out: liveGroup.id });
+
+    const hydrator = createReefHydrator({ surrealQuery: reef.surrealQuery });
+    const pack = await hydrator.hydrateTurn({
+      sessionId: 'sess-c',
+      query: 'What is the current group size?'
+    });
+    assert.strictEqual(pack.sessionTurns.length, 12);
+    assert.strictEqual(pack.sessionTurns[0].query, 'turn 3');
+    assert.ok(pack.facts.some(function (f) { return (f.facts || []).join(' ').indexOf('8') !== -1; }));
+    assert.ok(!pack.facts.some(function (f) { return (f.facts || []).join(' ').indexOf('Group size is 6') !== -1; }));
+    assert.ok(!pack.facts.some(function (f) { return /unverified/i.test((f.facts || []).join(' ')); }));
+    assert.ok(pack.connectedTopics.some(function (f) { return f.subjectKey === 'budget'; }));
+    assert.ok(pack.connectedHistory.length >= 1);
+    const block = formatHydrationPack(pack);
+    assert.ok(block.indexOf('LAYER_1_SESSION_HISTORY') !== -1);
+    assert.ok(block.indexOf('LAYER_4_CONNECTED_HISTORY') !== -1);
+    assert.ok(block.indexOf('CONNECTED_HISTORY') !== -1 || block.indexOf('LAYER_4_CONNECTED_HISTORY') !== -1);
+
+    const empty = await hydrator.hydrateTurn({
+      sessionId: 'sess-c',
+      query: 'zzzz unmatched topic xyzzy'
+    });
+    assert.strictEqual(empty.retrievalMode, 'pinned_fallback');
+    assert.ok(empty.facts.some(function (f) { return f.gravity === 'PINNED'; }));
+  });
+});
+
+describe('D-084 hygiene script logic', function () {
+  it('classifies backup-gated deletes and seed PINNED tags', async function () {
+    const hygiene = await import('../ops/reef-d082-hygiene.mjs');
+    const rows = [
+      { id: 'adhesive_token:nullfacet', facet: null, subject: 'x' },
+      { id: 'adhesive_token:88dk3v943opsoky9x39l', facet: 'subject_fact', facts: ['poison'] },
+      { id: 'adhesive_token:4yogrv8s9s99pxh7uf0e', facet: 'subject_fact', facts: ['poison'] },
+      { id: 'adhesive_token:smoke1', facet: 'history', query: 'pr14-smoke check' },
+      { id: 'adhesive_token:smoke2', facet: 'cache', replyPreview: 'Spirelight Walk' },
+      { id: 'adhesive_token:unv', facet: 'subject_fact', facts: ['Unverified claim'], status: 'confirmed' },
+      { id: 'adhesive_token:seed1', facet: 'subject_fact', correlationId: 'd068-seed-1', facts: ['SK confirmed'] }
+    ];
+    const plan = hygiene.classify(rows);
+    assert.ok(plan.facetNull.indexOf('adhesive_token:nullfacet') !== -1);
+    assert.ok(plan.poison.length === 2);
+    assert.ok(plan.smoke.length === 2);
+    assert.ok(plan.unverified.indexOf('adhesive_token:unv') !== -1);
+    assert.ok(plan.seeds.indexOf('adhesive_token:seed1') !== -1);
+    assert.ok(plan.deleteIds.indexOf('adhesive_token:seed1') === -1);
+    assert.strictEqual(hygiene.parseArgs(['--dry-run']).dryRun, true);
+    assert.strictEqual(hygiene.BACKUP_PATH, '/tmp/reef-backup-pre-d082.json');
+  });
+});
