@@ -2388,7 +2388,7 @@ function createEdgeApp(overrides) {
     const now = cfg.nowFn();
     sendJson(res, 200, {
       status: 'ok',
-      version: 'd074',
+      version: 'd075',
       workflows: ['cr'],
       models: buildHealthModels(cfg),
       promptBuilder: promptBuilder.healthSnapshot(),
@@ -2942,7 +2942,28 @@ function createEdgeApp(overrides) {
       }
 
       if (renderMatch.kind === 'job' && req.method === 'GET') {
-        comfyRender.getJob(renderMatch.promptId).then(function (jobBody) {
+        comfyRender.getJob(renderMatch.promptId).then(async function (jobBody) {
+          const media = Array.isArray(jobBody && jobBody.media) ? jobBody.media : [];
+          const mp4 = media.find(function (item) { return item && /\.mp4$/i.test(String(item.filename || '')); });
+          if (jobBody && jobBody.state === 'completed' && mp4 && driveSink && driveSink.isConfigured() && typeof comfyRender.fetchMediaBuffer === 'function') {
+            try {
+              const fetched = await comfyRender.fetchMediaBuffer(mp4);
+              const saved = await driveSink.saveAsset({
+                correlationId: hdrCid || renderMatch.promptId,
+                relativePath: 'renders/' + mp4.filename,
+                mimeType: 'video/mp4',
+                contentBase64: fetched.buffer.toString('base64'),
+                sourceRoute: 'render_mp4'
+              });
+              jobBody.driveAsset = saved;
+              jobBody.driveUri = saved && saved.driveUri ? saved.driveUri : '';
+            } catch (driveErr) {
+              jobBody.driveAsset = {
+                ok: false,
+                error: (driveErr && driveErr.errorCode) || String((driveErr && driveErr.message) || 'drive_upload_failed')
+              };
+            }
+          }
           sendJson(res, 200, jobBody, hdrCid, startedAt, { route: 'render_job' });
         }).catch(function (err) {
           sendJson(res, err.status || 502, { ok: false, error: String((err && err.message) || 'render_job_failed') }, hdrCid, startedAt, { route: 'render_job' });
@@ -4341,7 +4362,7 @@ if (require.main === module) {
   app.server.listen(app.cfg.port, app.cfg.host, function () {
     console.log(JSON.stringify({
       ts: new Date().toISOString(),
-      msg: 'abby-edge listening (d074)',
+      msg: 'abby-edge listening (d075)',
       host: app.cfg.host,
       port: app.cfg.port,
       workflows: ['cr'],

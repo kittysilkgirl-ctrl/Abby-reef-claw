@@ -111,7 +111,7 @@ describe('D-072 GPU lifecycle, auto-wake, network status, and /ARC01 Network tab
           }
         }
 
-        if (parsedUrl.pathname === '/system_stats') {
+        if (parsedUrl.pathname === '/api/system_stats' || parsedUrl.pathname === '/system_stats') {
           if (!comfyOnline) {
             jsonRes(res, 503, { error: 'down' });
             return;
@@ -121,7 +121,7 @@ describe('D-072 GPU lifecycle, auto-wake, network status, and /ARC01 Network tab
           });
           return;
         }
-        if (parsedUrl.pathname === '/queue') {
+        if (parsedUrl.pathname === '/api/queue' || parsedUrl.pathname === '/queue') {
           if (!comfyOnline) {
             jsonRes(res, 503, { error: 'down' });
             return;
@@ -129,7 +129,7 @@ describe('D-072 GPU lifecycle, auto-wake, network status, and /ARC01 Network tab
           jsonRes(res, 200, { queue_running: queueRunning, queue_pending: queuePending });
           return;
         }
-        if (parsedUrl.pathname === '/prompt' && req.method === 'POST') {
+        if ((parsedUrl.pathname === '/api/prompt' || parsedUrl.pathname === '/prompt') && req.method === 'POST') {
           promptSeq += 1;
           const promptId = 'wan-d072-' + promptSeq;
           promptPosts.push(JSON.parse(raw.toString('utf8') || '{}'));
@@ -137,7 +137,7 @@ describe('D-072 GPU lifecycle, auto-wake, network status, and /ARC01 Network tab
           jsonRes(res, 200, { prompt_id: promptId, number: promptSeq });
           return;
         }
-        if (parsedUrl.pathname.indexOf('/history/') === 0) {
+        if (parsedUrl.pathname.indexOf('/api/history/') === 0 || parsedUrl.pathname.indexOf('/history/') === 0) {
           jsonRes(res, 200, {});
           return;
         }
@@ -593,7 +593,7 @@ describe('D-072 GPU lifecycle, auto-wake, network status, and /ARC01 Network tab
 
     const watchdog = fs.readFileSync(path.join(__dirname, '..', 'ops', 'comfy-idle-watchdog', 'comfy-idle-watchdog.sh'), 'utf8');
     assert.ok(watchdog.indexOf('/run/comfy-idle-count') !== -1);
-    assert.ok(watchdog.indexOf('127.0.0.1:8188/queue') !== -1);
+    assert.ok(watchdog.indexOf('127.0.0.1:8188/api/queue') !== -1);
     assert.ok(watchdog.indexOf('/sbin/shutdown -h now') !== -1);
     assert.ok(fs.existsSync(path.join(__dirname, '..', 'ops', 'comfy-idle-watchdog', 'comfy-idle-watchdog.service')));
     assert.ok(fs.existsSync(path.join(__dirname, '..', 'ops', 'comfy-idle-watchdog', 'comfy-idle-watchdog.timer')));

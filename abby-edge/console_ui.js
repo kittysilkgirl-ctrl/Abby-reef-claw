@@ -2230,7 +2230,7 @@ function buildConsoleHtml(opts) {
     '  function showStudioMedia(media) {\n' +
     '    resetStudioPlayer();\n' +
     '    if (!media || !media.length) return;\n' +
-    '    var item = media[0];\n' +
+    '    var item = media.filter(function (entry) { return /\\.mp4$/i.test(String((entry && entry.filename) || "")); })[0] || media[0];\n' +
     '    var url = api(item.url) + (item.url.indexOf("?") === -1 ? "?" : "&") + "_ts=" + Date.now() + "&seq=" + state.studioGenSeq;\n' +
     '    var name = String(item.filename || "").toLowerCase();\n' +
     '    var isVideo = /\\.(mp4|webm|mov|mkv)$/.test(name) || name.indexOf("video") !== -1;\n' +

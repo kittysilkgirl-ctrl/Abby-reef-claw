@@ -239,7 +239,7 @@ async function runTests() {
     assert.ok(html.indexOf('mibile') !== -1);
 
     const health = await (await fetch(baseUrl + '/health', { headers: { Authorization: 'Bearer ' + TOKEN } })).json();
-    assert.strictEqual(health.version, 'd074');
+    assert.strictEqual(health.version, 'd075');
     assert.ok(health.qwenCircuit);
     assert.strictEqual(health.limits.cloudDefaultMaxTokens, 4096);
 

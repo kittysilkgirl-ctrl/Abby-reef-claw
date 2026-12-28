@@ -201,12 +201,12 @@ function createGpuLifecycle(deps) {
     if (!comfyUrl) return { online: false, queue_running: 0, queue_pending: 0 };
     try {
       const timeout = { signal: AbortSignal.timeout(3000) };
-      const statsRes = await comfyFetchFn(comfyUrl + '/system_stats', timeout);
+      const statsRes = await comfyFetchFn(comfyUrl + '/api/system_stats', timeout);
       if (!statsRes.ok) return { online: false, queue_running: 0, queue_pending: 0 };
       let queue_running = 0;
       let queue_pending = 0;
       try {
-        const queueRes = await comfyFetchFn(comfyUrl + '/queue', timeout);
+        const queueRes = await comfyFetchFn(comfyUrl + '/api/queue', timeout);
         if (queueRes.ok) {
           const queue = await queueRes.json();
           queue_running = Array.isArray(queue.queue_running) ? queue.queue_running.length : 0;

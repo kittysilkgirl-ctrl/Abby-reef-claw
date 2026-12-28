@@ -42,8 +42,13 @@ function queueHasPrompt(list, promptId) {
   });
 }
 
+function isMp4Name(filename) {
+  return /\.mp4$/i.test(String(filename || ''));
+}
+
 function collectMediaFromOutputs(outputs) {
   const media = [];
+  const seen = {};
   if (!outputs || typeof outputs !== 'object') return media;
   Object.keys(outputs).forEach(function (nodeId) {
     const node = outputs[nodeId] || {};
@@ -52,15 +57,20 @@ function collectMediaFromOutputs(outputs) {
       if (!Array.isArray(arr)) return;
       arr.forEach(function (item) {
         if (!item || !item.filename) return;
-        media.push({
+        const entry = {
           filename: String(item.filename),
           subfolder: String(item.subfolder || ''),
           type: String(item.type || 'output')
-        });
+        };
+        const dedupe = (entry.filename + '|' + entry.subfolder + '|' + entry.type).toLowerCase();
+        if (seen[dedupe]) return;
+        seen[dedupe] = true;
+        media.push(entry);
       });
     });
   });
-  return media;
+  const mp4s = media.filter(function (item) { return isMp4Name(item.filename); });
+  return mp4s.length ? mp4s : media;
 }
 
 function mediaUrl(item) {
@@ -202,8 +212,8 @@ function createComfyRender(deps) {
     if (!configured()) return Object.assign({ online: false }, life);
     try {
       const timeout = { signal: AbortSignal.timeout(3000) };
-      const statsRes = await comfyFetch('/system_stats', timeout);
-      const queueRes = await comfyFetch('/queue', timeout);
+      const statsRes = await comfyFetch('/api/system_stats', timeout);
+      const queueRes = await comfyFetch('/api/queue', timeout);
       if (!statsRes.ok || !queueRes.ok) return Object.assign({ online: false }, life);
       const stats = await statsRes.json();
       const queue = await queueRes.json();
@@ -228,7 +238,7 @@ function createComfyRender(deps) {
     form.append('image', blob, image.filename);
     form.append('type', 'input');
     form.append('overwrite', 'true');
-    const res = await comfyFetch('/upload/image', {
+    const res = await comfyFetch('/api/upload/image', {
       method: 'POST',
       headers: correlationId ? { 'X-Correlation-Id': correlationId } : {},
       body: form,
@@ -279,7 +289,7 @@ function createComfyRender(deps) {
   }
 
   async function dispatchPrompt(graph, correlationId) {
-    const res = await comfyFetch('/prompt', {
+    const res = await comfyFetch('/api/prompt', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -306,7 +316,7 @@ function createComfyRender(deps) {
   async function comfyOnline() {
     if (!configured()) return false;
     try {
-      const statsRes = await comfyFetch('/system_stats', { signal: AbortSignal.timeout(3000) });
+      const statsRes = await comfyFetch('/api/system_stats', { signal: AbortSignal.timeout(3000) });
       return Boolean(statsRes && statsRes.ok);
     } catch (e) {
       return false;
@@ -351,7 +361,7 @@ function createComfyRender(deps) {
       throw err;
     }
     if (action === 'interrupt') {
-      const res = await comfyFetch('/interrupt', {
+      const res = await comfyFetch('/api/interrupt', {
         method: 'POST',
         headers: correlationId ? { 'X-Correlation-Id': correlationId } : {},
         signal: AbortSignal.timeout(5000)
@@ -415,11 +425,11 @@ function createComfyRender(deps) {
     let history = {};
     let queue = {};
     try {
-      const histRes = await comfyFetch('/history/' + encodeURIComponent(promptId), { signal: AbortSignal.timeout(8000) });
+      const histRes = await comfyFetch('/api/history/' + encodeURIComponent(promptId), { signal: AbortSignal.timeout(8000) });
       if (histRes.ok) history = await histRes.json();
     } catch (e) {}
     try {
-      const queueRes = await comfyFetch('/queue', { signal: AbortSignal.timeout(3000) });
+      const queueRes = await comfyFetch('/api/queue', { signal: AbortSignal.timeout(3000) });
       if (queueRes.ok) queue = await queueRes.json();
     } catch (e) {}
 
@@ -445,6 +455,39 @@ function createComfyRender(deps) {
     return { state: entry ? 'running' : 'queued', seed: meta.seed, preset: meta.preset, media: [] };
   }
 
+  async function fetchMediaBuffer(query) {
+    const checked = validateMediaParams(query.filename, query.subfolder, query.type);
+    if (!checked.ok) {
+      const err = new Error(checked.error);
+      err.status = 400;
+      throw err;
+    }
+    if (!configured()) {
+      const err = new Error('comfy_render_unconfigured');
+      err.status = 503;
+      throw err;
+    }
+    const q = new URLSearchParams({
+      filename: checked.filename,
+      subfolder: checked.subfolder,
+      type: checked.type
+    });
+    const upstream = await comfyFetch('/api/view?' + q.toString(), {
+      signal: AbortSignal.timeout(120000)
+    });
+    if (!upstream.ok) {
+      const err = new Error('comfy_view_failed');
+      err.status = 502;
+      throw err;
+    }
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    return {
+      buffer: buf,
+      mimeType: String(upstream.headers.get('content-type') || (isMp4Name(checked.filename) ? 'video/mp4' : 'application/octet-stream')),
+      filename: checked.filename
+    };
+  }
+
   async function streamMedia(req, res, query) {
     const checked = validateMediaParams(query.filename, query.subfolder, query.type);
     if (!checked.ok) {
@@ -460,7 +503,7 @@ function createComfyRender(deps) {
     });
     const headers = {};
     if (req.headers.range) headers.Range = req.headers.range;
-    const upstream = await comfyFetch('/view?' + q.toString(), {
+    const upstream = await comfyFetch('/api/view?' + q.toString(), {
       headers: headers,
       signal: AbortSignal.timeout(120000)
     });
@@ -495,6 +538,7 @@ function createComfyRender(deps) {
     getJob: getJob,
     comfyOnline: comfyOnline,
     streamMedia: streamMedia,
+    fetchMediaBuffer: fetchMediaBuffer,
     validateMediaParams: validateMediaParams,
     jobs: jobs
   };
@@ -505,5 +549,6 @@ module.exports = {
   validateMediaParams: validateMediaParams,
   collectMediaFromOutputs: collectMediaFromOutputs,
   mediaUrl: mediaUrl,
-  mintSeed: mintSeed
+  mintSeed: mintSeed,
+  isMp4Name: isMp4Name
 };

@@ -217,10 +217,10 @@ function createNetworkStatus(deps) {
       services.gcp_status = await gpuLifecycle.refreshGcpStatus();
     }
     if (!comfyUrl) return services;
-    const stats = await httpOk(comfyUrl + '/system_stats');
+    const stats = await httpOk(comfyUrl + '/api/system_stats');
     services.comfy_system_stats = stats.ok;
     try {
-      const queueRes = await fetchFn(comfyUrl + '/queue', { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
+      const queueRes = await fetchFn(comfyUrl + '/api/queue', { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
       services.comfy_queue = Boolean(queueRes && queueRes.ok);
       if (queueRes && queueRes.ok) {
         const queue = await queueRes.json();
