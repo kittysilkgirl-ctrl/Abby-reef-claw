@@ -276,6 +276,7 @@ function buildConsoleHtml(opts) {
     '<h2>CR workflow</h2>\n' +
     '<label>Change request<textarea id="crText" maxlength="48000"></textarea></label>\n' +
     '<label>Requirement<textarea id="crReq" maxlength="24000"></textarea></label>\n' +
+    '<p class="caption" id="crFieldCaption">Fill Change request, Requirement, or both. A blank field is copied from the other before submit so the CR workflow does not return HTTP 400.</p>\n' +
     '<label>Qwen max tokens (blank leaves vLLM unconstrained)<input id="crQwenTokens" type="number" min="256" max="65536"></label>\n' +
     '<label class="row"><input id="crRepair" type="checkbox" checked style="width:auto;min-width:24px;min-height:24px"> Auto-repair on Stage 3 audit fail</label>\n' +
     '<label>Reef subjects (comma separated)<input id="crSubjects" type="text"></label>\n' +
@@ -373,7 +374,7 @@ function buildConsoleHtml(opts) {
     '<p class="status" id="sendStatus"></p>\n' +
     '</section>\n' +
     '<section class="card" id="ledgerCard">\n' +
-    '<h2>Turns</h2>\n' +
+    '<div class="row"><h2 class="grow">Turns</h2><button type="button" id="btnNewChat">New Chat</button></div>\n' +
     '<div id="turnList"></div>\n' +
     '</section>\n' +
     '</main>\n' +
@@ -389,6 +390,10 @@ function buildConsoleHtml(opts) {
     '    maxTokens: 8192,\n' +
     '    timeoutMs: 60000,\n' +
     '    shaped: "",\n' +
+    '    originalPrompt: "",\n' +
+    '    sendInFlight: false,\n' +
+    '    sessionId: "",\n' +
+    '    sessionTurns: [],\n' +
     '    shapeTimer: null,\n' +
     '    sse: null,\n' +
     '    lastHealthAt: 0,\n' +
@@ -1853,6 +1858,7 @@ function buildConsoleHtml(opts) {
     '    var clean = normalizeMobileTypos(raw);\n' +
     '    $("shaperCaption").textContent = "Shaping request.";\n' +
     '    var result = await postJson("/v1/shape", { rawInput: clean }, false);\n' +
+    '    state.originalPrompt = raw;\n' +
     '    if (!result.ok) {\n' +
     '      $("shaperCaption").textContent = "Shaper unavailable. Using a cleaned structured prompt.";\n' +
     '      state.shaped = conciseShapedPrompt(raw, "");\n' +
@@ -1881,12 +1887,47 @@ function buildConsoleHtml(opts) {
     '    if (legId && $(legId) && $(legId).value.trim()) spec.leg = $(legId).value.trim();\n' +
     '    return spec;\n' +
     '  }\n' +
+    '  function mintChatSessionId() {\n' +
+    '    return "chat-" + uuid();\n' +
+    '  }\n' +
+    '  function ensureChatSession() {\n' +
+    '    if (!state.sessionId) state.sessionId = mintChatSessionId();\n' +
+    '    return state.sessionId;\n' +
+    '  }\n' +
+    '  function setSendBusy(busy) {\n' +
+    '    state.sendInFlight = Boolean(busy);\n' +
+    '    ["btnSend", "btnSendRaw", "btnSendRawAlways", "btnSendWrapped", "btnSendCr"].forEach(function (id) {\n' +
+    '      if ($(id)) $(id).disabled = state.sendInFlight;\n' +
+    '    });\n' +
+    '  }\n' +
+    '  function startNewChat() {\n' +
+    '    if (state.sendInFlight) return;\n' +
+    '    state.sessionId = mintChatSessionId();\n' +
+    '    state.sessionTurns = [];\n' +
+    '    state.shaped = "";\n' +
+    '    state.originalPrompt = "";\n' +
+    '    if ($("turnList")) $("turnList").innerHTML = "";\n' +
+    '    if ($("composer")) $("composer").value = "";\n' +
+    '    setPreviewOpen(false);\n' +
+    '    $("sendStatus").textContent = "New chat started.";\n' +
+    '  }\n' +
     '  async function sendCurrent(kind) {\n' +
-    '    var raw = $("composer").value.trim();\n' +
+    '    if (state.sendInFlight) {\n' +
+    '      $("sendStatus").textContent = "A turn is already sending.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    var composerRaw = $("composer").value.trim();\n' +
+    '    var raw = (kind === "raw" && state.originalPrompt) ? state.originalPrompt : composerRaw;\n' +
+    '    if (!raw) {\n' +
+    '      $("sendStatus").textContent = "Type a request before sending.";\n' +
+    '      return;\n' +
+    '    }\n' +
     '    var text = raw;\n' +
     '    if (kind === "wrapped") text = state.shaped || raw;\n' +
     '    if (kind === "auto" && !shouldBypassShaper() && $("autoShape").checked && state.shaped) text = state.shaped;\n' +
+    '    if (kind === "raw") text = raw;\n' +
     '    if (shouldBypassShaper()) text = raw;\n' +
+    '    setSendBusy(true);\n' +
     '    $("sendStatus").textContent = "Sending.";\n' +
     '    var t0 = Date.now();\n' +
     '    try {\n' +
@@ -1900,7 +1941,9 @@ function buildConsoleHtml(opts) {
     '          rawBypass: rawBypass,\n' +
     '          maxTokens: maxTokens,\n' +
     '          allowGeminiFallback: true,\n' +
-    '          webSearch: state.webSearch === true\n' +
+    '          webSearch: state.webSearch === true,\n' +
+    '          sessionId: ensureChatSession(),\n' +
+    '          sessionTurns: state.sessionTurns.slice()\n' +
     '        }, true);\n' +
     '        if (q.json && q.json.qwenCircuit) renderQwenCircuit(q.json.qwenCircuit);\n' +
     '        addTurn("Abby reply", (q.json && q.json.reply) || JSON.stringify(q.json), {\n' +
@@ -1912,6 +1955,9 @@ function buildConsoleHtml(opts) {
     '          latencyMs: Date.now() - t0,\n' +
     '          response: q.json\n' +
     '        });\n' +
+    '        state.sessionTurns.push({ role: "user", text: text });\n' +
+    '        state.sessionTurns.push({ role: "assistant", text: String((q.json && q.json.reply) || "") });\n' +
+    '        if (state.sessionTurns.length > 40) state.sessionTurns = state.sessionTurns.slice(-40);\n' +
     '      } else if (state.route === "fanout") {\n' +
     '        if (healthyTextLegBlocked()) {\n' +
     '          $("healthyLegGuard").classList.remove("hidden");\n' +
@@ -1963,16 +2009,32 @@ function buildConsoleHtml(opts) {
     '        await sendStudioCommand("render");\n' +
     '      }\n' +
     '      $("sendStatus").textContent = "Turn finished.";\n' +
+    '      setPreviewOpen(false);\n' +
     '    } catch (err) {\n' +
     '      $("sendStatus").textContent = "The request outcome is unknown. A retry will reuse the same request identifiers.";\n' +
+    '    } finally {\n' +
+    '      setSendBusy(false);\n' +
     '    }\n' +
     '  }\n' +
     '  async function sendCr() {\n' +
+    '    if (state.sendInFlight) {\n' +
+    '      $("sendStatus").textContent = "A turn is already sending.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    var crVal = $("crText").value.trim();\n' +
+    '    var reqVal = $("crReq").value.trim();\n' +
+    '    if (!crVal && reqVal) { crVal = reqVal; $("crText").value = reqVal; }\n' +
+    '    if (!reqVal && crVal) { reqVal = crVal; $("crReq").value = crVal; }\n' +
+    '    if (!crVal || !reqVal) {\n' +
+    '      $("sendStatus").textContent = "Fill Change request or Requirement before running the CR workflow.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    setSendBusy(true);\n' +
     '    $("sendStatus").textContent = "Running CR workflow.";\n' +
     '    var t0 = Date.now();\n' +
     '    var body = {\n' +
-    '      cr: $("crText").value,\n' +
-    '      requirement: $("crReq").value,\n' +
+    '      cr: crVal,\n' +
+    '      requirement: reqVal,\n' +
     '      repair: $("crRepair").checked,\n' +
     '      subjects: parseSubjects($("crSubjects").value)\n' +
     '    };\n' +
@@ -1981,18 +2043,25 @@ function buildConsoleHtml(opts) {
     '    if ($("crSaveToggle").checked && $("crDrivePath").value.trim()) {\n' +
     '      body.saveToDrive = { relativePath: $("crDrivePath").value.trim(), mimeType: "text/plain" };\n' +
     '    }\n' +
-    '    var r = await postJson("/v1/workflows/cr", body, true);\n' +
-    '    var j = r.json || {};\n' +
-    '    var summary = "workflowStatus: " + (j.workflowStatus || r.status) + "\\nrepairUsed: " + String(j.repairUsed);\n' +
-    '    addTurn("CR workflow", summary, {\n' +
-    '      correlationId: r.headers["X-Correlation-Id"],\n' +
-    '      clientRequestId: r.headers["X-Client-Request-Id"],\n' +
-    '      historyId: j.reef && j.reef.historyId,\n' +
-    '      latencyMs: Date.now() - t0,\n' +
-    '      driveUri: j.driveAsset && j.driveAsset.driveUri,\n' +
-    '      response: j\n' +
-    '    });\n' +
-    '    $("sendStatus").textContent = "CR workflow finished.";\n' +
+    '    try {\n' +
+    '      var r = await postJson("/v1/workflows/cr", body, true);\n' +
+    '      var j = r.json || {};\n' +
+    '      var summary = "workflowStatus: " + (j.workflowStatus || r.status) + "\\nrepairUsed: " + String(j.repairUsed);\n' +
+    '      if (j.codingFallbackUsed) summary += "\\ncodingFallbackUsed: true · " + String(j.codingFallbackProvider || "") + " · " + String(j.codingFallbackModel || "");\n' +
+    '      addTurn("CR workflow", summary, {\n' +
+    '        correlationId: r.headers["X-Correlation-Id"],\n' +
+    '        clientRequestId: r.headers["X-Client-Request-Id"],\n' +
+    '        historyId: j.reef && j.reef.historyId,\n' +
+    '        latencyMs: Date.now() - t0,\n' +
+    '        driveUri: j.driveAsset && j.driveAsset.driveUri,\n' +
+    '        response: j\n' +
+    '      });\n' +
+    '      $("sendStatus").textContent = "CR workflow finished.";\n' +
+    '    } catch (crErr) {\n' +
+    '      $("sendStatus").textContent = "The CR workflow outcome is unknown. A retry will reuse the same request identifiers.";\n' +
+    '    } finally {\n' +
+    '      setSendBusy(false);\n' +
+    '    }\n' +
     '  }\n' +
     '  function readFileAsPayload(file) {\n' +
     '    return new Promise(function (resolve, reject) {\n' +
@@ -2672,10 +2741,12 @@ function buildConsoleHtml(opts) {
     '    sendCurrent("auto");\n' +
     '  });\n' +
     '  $("btnSend").addEventListener("click", function () {\n' +
+    '    if (state.sendInFlight) return;\n' +
     '    if (state.route === "cr") { sendCr(); return; }\n' +
     '    if (state.route === "drive") { sendDrive(); return; }\n' +
     '    sendCurrent("auto");\n' +
     '  });\n' +
+    '  if ($("btnNewChat")) $("btnNewChat").addEventListener("click", function () { startNewChat(); });\n' +
     '  $("btnSendCr").addEventListener("click", function () { sendCr(); });\n' +
     '  $("btnSendDrive").addEventListener("click", function () { sendDrive(); });\n' +
     '  $("btnJiraRefresh").addEventListener("click", function () { refreshJiraBoard(); });\n' +

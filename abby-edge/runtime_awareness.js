@@ -3,7 +3,7 @@
 const GRAVITY_ORDER = ['PINNED', 'DURABLE', 'EPHEMERAL', 'SESSION'];
 const PINNED_FACT_CAP = 16;
 const LEDGER_JOB_LIMIT = 10;
-const LEDGER_TURN_LIMIT = 8;
+const LEDGER_TURN_LIMIT = 16;
 const FACT_TOKEN_CAP = 900;
 
 function clip(text, maxLen) {
@@ -131,7 +131,8 @@ function formatTodayLedgerBlock(ledger) {
   lines.push('- Recent session turns (chronological):');
   if (!turns.length) lines.push('  - none recorded');
   turns.forEach(function (turn) {
-    lines.push('  - ' + String(turn.created_at || '') + ' ' + String(turn.route || '') + ': ' + clip(turn.query || turn.preview || '', 160));
+    const reply = clip(turn.replyPreview || turn.preview || '', 240);
+    lines.push('  - ' + String(turn.created_at || '') + ' ' + String(turn.route || '') + ': ' + clip(turn.query || '', 400) + (reply ? (' | reply: ' + reply) : ''));
   });
   return lines.join('\n');
 }
@@ -141,6 +142,8 @@ function injectRuntimeContext(prompt, blocks) {
   const parts = [];
   if (b.runtimeState) parts.push(b.runtimeState);
   if (b.todayLedger) parts.push(b.todayLedger);
+  if (b.sessionHistory) parts.push(b.sessionHistory);
+  if (b.latestSessionFacts) parts.push(b.latestSessionFacts);
   if (b.shapedFacts) parts.push(b.shapedFacts);
   const body = String(prompt || '');
   if (!parts.length) return body;
@@ -229,7 +232,7 @@ function createRuntimeAwareness(deps) {
         { facet: 'history' }
       );
       const turnStmts = await surrealQuery(
-        'SELECT correlationId, route, query, createdAt, committedIso, preview FROM adhesive_token WHERE facet = $facet AND portRole = 8812 ORDER BY committedIso DESC LIMIT 20;',
+        'SELECT correlationId, route, query, createdAt, committedIso, preview, replyPreview, sessionId FROM adhesive_token WHERE facet = $facet AND portRole = 8812 ORDER BY committedIso DESC LIMIT 40;',
         { facet: 'history' }
       );
       const jobRows = lastSurrealRows(jobStmts);
@@ -253,7 +256,9 @@ function createRuntimeAwareness(deps) {
           created_at: String(row.committedIso || row.createdAt || ''),
           route: String(row.route || ''),
           query: String(row.query || ''),
-          preview: String(row.preview || '')
+          preview: String(row.preview || row.replyPreview || ''),
+          replyPreview: String(row.replyPreview || row.preview || ''),
+          sessionId: String(row.sessionId || '')
         };
       });
       return { ledger_status: 'ok', utcDay: utcDay, jobs: jobs, turns: turns };

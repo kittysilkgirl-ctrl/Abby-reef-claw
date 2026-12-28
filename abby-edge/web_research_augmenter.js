@@ -6,6 +6,12 @@ const {
   isGoogleSearchOrSorryUrl,
   isFetchableOpenUrl
 } = require('./query_planner.js');
+const {
+  buildBrowserTaskPayload,
+  browserStartUrlFits,
+  fetchOpenWebPageText,
+  isCookieConsentSafetyBlock
+} = require('./browser_open_web.js');
 
 const EXEMPT_MODES = {
   CHAT: true,
@@ -551,16 +557,36 @@ function createWebResearchAugmenter(deps) {
   const invokeGrokCall = d.invokeGrokCall;
   const isQwenCircuitOpen = typeof d.isQwenCircuitOpen === 'function' ? d.isQwenCircuitOpen : function () { return false; };
   const fetchImpl = d.fetchImpl || fetch;
+  const openWebFetchImpl = d.openWebFetchImpl || fetch;
+
+  async function fallbackOpenWebFindings(startUrl, reason) {
+    const fetched = await fetchOpenWebPageText(startUrl, openWebFetchImpl, 8000);
+    if (fetched && fetched.ok && fetched.text) {
+      return {
+        browserStatus: 'ok',
+        browserFindings: fetched.text,
+        fetchFallbackUsed: true,
+        fetchFallbackReason: reason
+      };
+    }
+    return null;
+  }
 
   async function callBrowserResearch(startUrl, manufacturedPrompt, correlationId) {
-    if (!cfg.browserUrl || !cfg.browserToken) {
-      return { browserStatus: 'unavailable', browserFindings: '' };
-    }
     if (!startUrl || isGoogleSearchOrSorryUrl(startUrl) || !isFetchableOpenUrl(startUrl)) {
       return { browserStatus: 'skipped', browserFindings: '' };
     }
+    if (!cfg.browserUrl || !cfg.browserToken) {
+      const fetched = await fallbackOpenWebFindings(startUrl, 'browser_unavailable');
+      return fetched || { browserStatus: 'unavailable', browserFindings: '' };
+    }
+    if (!browserStartUrlFits(startUrl)) {
+      const fetched = await fallbackOpenWebFindings(startUrl, 'start_url_exceeds_browser_max_500');
+      return fetched || { browserStatus: 'error', browserFindings: 'browser_start_url_too_long' };
+    }
     try {
       const timeoutMs = Number(cfg.browserTimeoutMs || 25000);
+      const payloadOut = buildBrowserTaskPayload(startUrl, manufacturedPrompt);
       const r = await fetchImpl(cfg.browserUrl, {
         method: 'POST',
         headers: {
@@ -568,15 +594,30 @@ function createWebResearchAugmenter(deps) {
           'X-API-Key': cfg.browserToken,
           'X-Correlation-Id': correlationId || ''
         },
-        body: JSON.stringify({ start_url: startUrl, goal: manufacturedPrompt }),
+        body: JSON.stringify(payloadOut),
         signal: AbortSignal.timeout(timeoutMs)
       });
       if (!r.ok) {
+        const fetched = await fallbackOpenWebFindings(startUrl, 'browser_http_' + r.status);
+        if (fetched) return fetched;
         return { browserStatus: 'error', browserFindings: 'browser_http_' + r.status };
       }
       const payload = await r.json();
-      return { browserStatus: 'ok', browserFindings: extractBrowserFindings(payload) };
+      const findings = extractBrowserFindings(payload);
+      const rawDump = typeof payload === 'string' ? payload : JSON.stringify(payload || {});
+      if (
+        String(findings).indexOf('Blocked by safety policy') !== -1 ||
+        isCookieConsentSafetyBlock(findings) ||
+        isCookieConsentSafetyBlock(rawDump)
+      ) {
+        const fetched = await fallbackOpenWebFindings(startUrl, 'browser_safety_confirmation_required');
+        if (fetched) return fetched;
+        return { browserStatus: 'error', browserFindings: findings || 'browser_safety_confirmation_required' };
+      }
+      return { browserStatus: 'ok', browserFindings: findings };
     } catch (e) {
+      const fetched = await fallbackOpenWebFindings(startUrl, String((e && e.message) || 'browser_error'));
+      if (fetched) return fetched;
       return {
         browserStatus: 'error',
         browserFindings: String((e && e.message) || 'browser_error').slice(0, 240)

@@ -292,6 +292,26 @@ async function executeCrWorkflow(input, deps) {
   let gateReview = null;
   let repairUsed = false;
   let driveAsset = null;
+  let codingFallbackUsed = false;
+  let codingFallbackProvider = '';
+  let codingFallbackModel = '';
+  let codingEngine = 'qwen';
+
+  function isQwenOfflineCodingFailure(res) {
+    if (!res || res.ok) return false;
+    const status = String(res.status || '').toLowerCase();
+    const err = String(res.error || '').toLowerCase();
+    if (status === 'circuit_open' || status === 'unreachable' || status === 'timeout') return true;
+    return err.indexOf('qwen_circuit_open') !== -1 ||
+      err.indexOf('qwen_dns_unresolved') !== -1 ||
+      err.indexOf('eai_again') !== -1 ||
+      err.indexOf('enotfound') !== -1 ||
+      err.indexOf('econnrefused') !== -1 ||
+      err.indexOf('qwen_health_') !== -1 ||
+      err.indexOf('timeout') !== -1 ||
+      err.indexOf('unreachable') !== -1 ||
+      err.indexOf('vllm_key_missing') !== -1;
+  }
 
   function notifyStage(stageName, status, extra) {
     if (typeof deps.emitSseEvent === 'function') {
@@ -474,7 +494,11 @@ async function executeCrWorkflow(input, deps) {
       reply: finalOk ? codeArtifact : finalReport,
       augmentedFailureReport: finalReport,
       stages: stages,
-      reef: reef
+      reef: reef,
+      codingFallbackUsed: codingFallbackUsed,
+      codingFallbackProvider: codingFallbackProvider || null,
+      codingFallbackModel: codingFallbackModel || null,
+      codingEngine: codingEngine
     };
   }
 
@@ -582,7 +606,7 @@ async function executeCrWorkflow(input, deps) {
 
     notifyStage(codeStageName, 'running');
     const t2 = nowFn();
-    const s2Res = await deps.callQwenCoder({
+    let s2Res = await deps.callQwenCoder({
       prompt: buildStage2QwenCodingPrompt(crText, prepass, repairCtx),
       maxTokens: qwenMaxTokens,
       temperature: 0.6,
@@ -590,6 +614,35 @@ async function executeCrWorkflow(input, deps) {
       timeoutMs: stage2TimeoutMs,
       correlationId: correlationId
     });
+    if (!s2Res.ok && isQwenOfflineCodingFailure(s2Res) && typeof deps.callFallbackCoder === 'function') {
+      stages.push({
+        stage: codeStageName,
+        engine: 'qwen',
+        ok: false,
+        status: s2Res.status || 'error',
+        durationMs: nowFn() - t2,
+        timeoutMs: stage2TimeoutMs,
+        error: s2Res.error || 'qwen_coding_failed',
+        preview: 'Qwen offline; attempting configured coding fallback.'
+      });
+      const fb = await deps.callFallbackCoder({
+        prompt: buildStage2QwenCodingPrompt(crText, prepass, repairCtx),
+        timeoutMs: stage2TimeoutMs,
+        correlationId: correlationId
+      });
+      if (fb && fb.ok && (fb.rawText || fb.reply)) {
+        codingFallbackUsed = true;
+        codingFallbackProvider = String(fb.provider || 'fallback');
+        codingFallbackModel = String(fb.model || '');
+        codingEngine = codingFallbackProvider;
+        s2Res = {
+          ok: true,
+          rawText: fb.rawText || fb.reply,
+          reply: fb.reply || fb.rawText,
+          finishReason: fb.finishReason || 'stop'
+        };
+      }
+    }
     if (!s2Res.ok) {
       stages.push({
         stage: codeStageName,
@@ -625,13 +678,16 @@ async function executeCrWorkflow(input, deps) {
       );
       stages.push({
         stage: codeStageName,
-        engine: 'qwen',
+        engine: codingFallbackUsed ? codingFallbackProvider : 'qwen',
         ok: true,
         status: 'ok',
         durationMs: nowFn() - t2,
         timeoutMs: stage2TimeoutMs,
         error: '',
-        preview: codeArtifact.slice(0, 360)
+        preview: codeArtifact.slice(0, 360),
+        codingFallbackUsed: codingFallbackUsed,
+        codingFallbackProvider: codingFallbackProvider || null,
+        codingFallbackModel: codingFallbackModel || null
       });
     } catch (qErr) {
       const qMsg = String((qErr && qErr.message) || 'qwen_invalid_output');

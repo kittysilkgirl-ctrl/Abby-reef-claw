@@ -66,8 +66,21 @@ async function runTests() {
 
       if (req.url.indexOf(':generateContent') !== -1) {
         geminiCalls += 1;
+        const mime = body.generationConfig && body.generationConfig.responseMimeType;
+        if (mime === 'application/json') {
+          // Stage 1 / Stage 3 keep JSON MIME.
+        } else {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            candidates: [{
+              finishReason: 'STOP',
+              content: { parts: [{ text: 'function fallbackRecoverAndStream() { return "gemini-fallback-code"; }' }] }
+            }]
+          }));
+          return;
+        }
         assert.strictEqual(
-          body.generationConfig && body.generationConfig.responseMimeType,
+          mime,
           'application/json',
           'Workflow Gemini calls must enforce responseMimeType=application/json'
         );
@@ -103,6 +116,12 @@ async function runTests() {
         res.end(JSON.stringify({
           choices: [{ message: { content: nextQwen.content } }]
         }));
+        return;
+      }
+
+      if (String(req.url || '').indexOf('/grok/') !== -1) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'grok_offline_in_d055' }));
         return;
       }
 
@@ -260,7 +279,7 @@ async function runTests() {
     assert.ok(failGateBody.augmentedFailureReport.indexOf('WORKFLOW STATUS: STEP_FAILED') !== -1);
     assert.ok(failGateBody.augmentedFailureReport.indexOf('REMEDIATION GUIDANCE:') !== -1);
 
-    // Scenario 3: Qwen offline on Colab -> STEP_FAILED at qwen_coding (NO Gemini self-coding fallback!), Stage 1 augmentedRequirement preserved
+    // Scenario 3: Qwen offline on Colab -> Grok unavailable -> Gemini coding fallback, then Stage 3 gate
     qwenHealthStatus = 503;
     geminiCalls = 0;
     qwenCalls = 0;
@@ -272,6 +291,16 @@ async function runTests() {
           augmentedRequirement: 'Use capped jittered backoff (1s..30s) in RemoteAbbyClawGateway.recoverAndStream().',
           acceptanceCriteria: ['AC-1: Backoff starts at 1s and caps at 30s.'],
           blockingIssues: []
+        }
+      },
+      {
+        payload: {
+          verdict: 'PASS',
+          summary: 'Fallback implementation satisfies AC-1.',
+          metCriteria: ['AC-1'],
+          unmetCriteria: [],
+          defects: [],
+          remediationGuidance: []
         }
       }
     ];
@@ -285,10 +314,9 @@ async function runTests() {
         requirement: 'Do not tight-loop SSE reconnects.'
       })
     })).json();
-    assert.strictEqual(failQwenBody.ok, false);
-    assert.strictEqual(failQwenBody.workflowStatus, 'STEP_FAILED');
-    assert.strictEqual(failQwenBody.failedStage, 'qwen_coding');
-    assert.strictEqual(geminiCalls, 1, 'Gemini must NOT be invoked as Stage 2 fallback coder or Stage 3 reviewer');
+    assert.strictEqual(failQwenBody.codingFallbackUsed, true);
+    assert.strictEqual(failQwenBody.codingFallbackProvider, 'gemini');
+    assert.ok(failQwenBody.codeArtifact.indexOf('fallbackRecoverAndStream') !== -1);
     assert.ok(failQwenBody.augmentedRequirement.indexOf('recoverAndStream') !== -1, 'Stage 1 augmentedRequirement must still be returned');
     qwenHealthStatus = 200;
 
