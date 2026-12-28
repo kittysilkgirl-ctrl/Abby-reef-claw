@@ -819,6 +819,63 @@ function buildConfig(env, overrides) {
   };
 }
 
+const GROK_HTTP_ERROR_SNIPPET_MAX = 200;
+const GROK_HTTP_SECRET_PATTERNS = [
+  /AIza[0-9A-Za-z_-]{20,}/g,
+  /xai-[0-9A-Za-z_-]{16,}/g,
+  /\bsk-(?!test-)[0-9A-Za-z_-]{20,}/g,
+  /ya29\.[0-9A-Za-z._-]{20,}/g,
+  /\bgh[pousr]_[0-9A-Za-z]{20,}/g,
+  /Bearer\s+[A-Za-z0-9._\-]+/gi
+];
+
+function buildGrokSearchTools() {
+  return [
+    { type: 'x_search' },
+    { type: 'web_search' }
+  ];
+}
+
+function sanitizeGrokHttpErrorSnippet(raw) {
+  let out = String(raw || '').replace(/[\u0000-\u001F\u007F]/g, ' ');
+  GROK_HTTP_SECRET_PATTERNS.forEach(function (re) {
+    out = out.replace(re, '[redacted]');
+  });
+  out = out.replace(/\s+/g, ' ').trim();
+  if (out.length > GROK_HTTP_ERROR_SNIPPET_MAX) out = out.slice(0, GROK_HTTP_ERROR_SNIPPET_MAX);
+  return out;
+}
+
+async function grokHttpError(response) {
+  let snippet = '';
+  try {
+    snippet = sanitizeGrokHttpErrorSnippet(await response.text());
+  } catch (e) {
+    snippet = '';
+  }
+  return new Error(snippet ? ('grok_http_' + response.status + ':' + snippet) : ('grok_http_' + response.status));
+}
+
+function buildGeminiLiveSearchGroundingInstruction(queryPlan, fallbackQuery) {
+  const plan = queryPlan || {};
+  const crafted = plan.craftedQueries || {};
+  const googleQueries = Array.isArray(crafted.google) ? crafted.google.filter(Boolean) : [];
+  const tiktokQueries = Array.isArray(crafted.tiktok) ? crafted.tiktok.filter(Boolean) : [];
+  const facebookQueries = Array.isArray(crafted.facebook) ? crafted.facebook.filter(Boolean) : [];
+  const lines = [
+    'LIVE GOOGLE SEARCH GROUNDING: Run live Google Search now to verify current facts. Do not answer from parametric memory alone. Ground this response with real web sources and cite the URLs you used.',
+    'spellCorrectedQuery: ' + String(plan.spellCorrectedQuery || fallbackQuery || ''),
+    'craftedQueries.google: ' + googleQueries.join(' | ')
+  ];
+  if (tiktokQueries.length) lines.push('craftedQueries.tiktok: ' + tiktokQueries.join(' | '));
+  if (facebookQueries.length) lines.push('craftedQueries.facebook: ' + facebookQueries.join(' | '));
+  return lines.join('\n');
+}
+
+function researchUserPromptFromPlan(queryPlan, query) {
+  return (queryPlan && queryPlan.spellCorrectedQuery) ? queryPlan.spellCorrectedQuery : query;
+}
+
 function createEdgeApp(overrides) {
   const cfg = buildConfig(process.env, overrides);
   let inFlight = 0;
@@ -1760,14 +1817,6 @@ function createEdgeApp(overrides) {
     }
   }
 
-  function buildGrokSearchTools() {
-    return [
-      { type: 'x_search' },
-      { type: 'web_search' },
-      { type: 'web_search', filters: { allowed_domains: ['tiktok.com', 'facebook.com'] } }
-    ];
-  }
-
   function grokSearchUserPrompt(prompt, plan) {
     const p = plan || {};
     const crafted = p.craftedQueries || {};
@@ -1807,7 +1856,7 @@ function createEdgeApp(overrides) {
           body: JSON.stringify(responsesPayload),
           signal: AbortSignal.timeout(timeoutMs)
         });
-        if (!r.ok) throw new Error('grok_http_' + r.status);
+        if (!r.ok) throw await grokHttpError(r);
         const d = await r.json();
         const parsed = extractGrokResponsesPayload(d);
         if (!parsed.text) throw new Error('grok_empty');
@@ -1839,7 +1888,7 @@ function createEdgeApp(overrides) {
         body: JSON.stringify(grokPayload),
         signal: AbortSignal.timeout(timeoutMs)
       });
-      if (!r.ok) throw new Error('grok_http_' + r.status);
+      if (!r.ok) throw await grokHttpError(r);
       const d = await r.json();
       const text = String((d && d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content) || '').trim();
       if (!text) throw new Error('grok_empty');
@@ -1958,6 +2007,9 @@ function createEdgeApp(overrides) {
         let geminiPrompt = promptWithFacts;
         if (branchOpts.geminiUseAntigravity === true && !cfg.antigravityUrl) {
           geminiPrompt += '\n\nEmit a clean ready-to-run Antigravity handoff spec block that starts with ANTIGRAVITY HANDOFF SPEC. Include goal, constraints, files, and verification. Obey D-051.';
+        }
+        if (branchOpts.webSearch === true) {
+          geminiPrompt += '\n\n' + buildGeminiLiveSearchGroundingInstruction(branchOpts.queryPlan, prompt);
         }
         const gRes = await invokeGeminiCall({
           prompt: geminiPrompt,
@@ -4091,7 +4143,7 @@ function createEdgeApp(overrides) {
           try {
             researchAugmentation = await webResearch.runBrowserResearchAugmentation({
               mode: reqMode,
-              userPrompt: query,
+              userPrompt: researchUserPromptFromPlan(queryPlan, query),
               legReturns: branches,
               correlationId: correlationId,
               maxTokens: cloudMaxTokens,
@@ -4277,7 +4329,7 @@ function createEdgeApp(overrides) {
           try {
             researchAugmentation = await webResearch.runBrowserResearchAugmentation({
               mode: reqMode || 'CHAT',
-              userPrompt: queryPlan.spellCorrectedQuery || query,
+              userPrompt: researchUserPromptFromPlan(queryPlan, query),
               legReturns: [{ leg: gw.fallbackUsed ? 'gemini-fallback' : 'openclaw', ok: true, status: 'ok', reply: gw.reply }],
               correlationId: correlationId,
               maxTokens: cloudMaxTokens,
@@ -4398,5 +4450,9 @@ module.exports = {
   ZERO_HALLUCINATION_TRUTH_GATE: ZERO_HALLUCINATION_TRUTH_GATE,
   isValidModelId: isValidModelId,
   MODEL_ID_RE: MODEL_ID_RE,
-  MODEL_PRESETS: MODEL_PRESETS
+  MODEL_PRESETS: MODEL_PRESETS,
+  buildGrokSearchTools: buildGrokSearchTools,
+  sanitizeGrokHttpErrorSnippet: sanitizeGrokHttpErrorSnippet,
+  buildGeminiLiveSearchGroundingInstruction: buildGeminiLiveSearchGroundingInstruction,
+  researchUserPromptFromPlan: researchUserPromptFromPlan
 };

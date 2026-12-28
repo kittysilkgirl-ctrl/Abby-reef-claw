@@ -5,7 +5,14 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const { describe, it, before, after } = require('node:test');
-const { createEdgeApp, extractAntigravitySpec } = require('./server.js');
+const {
+  createEdgeApp,
+  extractAntigravitySpec,
+  buildGrokSearchTools,
+  sanitizeGrokHttpErrorSnippet,
+  buildGeminiLiveSearchGroundingInstruction,
+  researchUserPromptFromPlan
+} = require('./server.js');
 const { buildConsoleHtml } = require('./console_ui.js');
 const {
   deterministicSpellCorrect,
@@ -98,6 +105,50 @@ describe('D-073 query planner helpers', function () {
     ]);
     assert.ok(injected.indexOf('LIVE SEARCH EVIDENCE') !== -1);
     assert.ok(injected.indexOf('[google]') !== -1);
+  });
+
+  it('sends exactly x_search and one web_search tool', function () {
+    assert.deepStrictEqual(buildGrokSearchTools(), [
+      { type: 'x_search' },
+      { type: 'web_search' }
+    ]);
+    assert.strictEqual(buildGrokSearchTools().filter(function (t) { return t.type === 'web_search'; }).length, 1);
+    assert.strictEqual(JSON.stringify(buildGrokSearchTools()).indexOf('allowed_domains'), -1);
+  });
+
+  it('sanitizes Grok HTTP error snippets without leaking secrets', function () {
+    const fakeKey = 'xai-' + 'abcd'.repeat(4);
+    const snippet = sanitizeGrokHttpErrorSnippet('bad\u0007tool\n{"error":"duplicate web_search","key":"' + fakeKey + '"}' + 'x'.repeat(240));
+    assert.ok(snippet.length <= 200);
+    assert.strictEqual(snippet.indexOf('\u0007'), -1);
+    assert.strictEqual(snippet.indexOf('\n'), -1);
+    assert.strictEqual(snippet.indexOf(fakeKey), -1);
+    assert.ok(snippet.indexOf('[redacted]') !== -1);
+  });
+
+  it('builds a Gemini live Google Search grounding directive from the query plan', function () {
+    const instruction = buildGeminiLiveSearchGroundingInstruction({
+      spellCorrectedQuery: 'wels catfish size in River Thames near Oxford',
+      craftedQueries: {
+        google: ['wels catfish River Thames Oxford', 'catfish size Oxford'],
+        tiktok: ['site:tiktok.com wels catfish'],
+        facebook: ['site:facebook.com wels catfish']
+      }
+    }, 'wels catfsh size in river thmes near oxfrd');
+    assert.ok(instruction.indexOf('LIVE GOOGLE SEARCH GROUNDING') !== -1);
+    assert.ok(instruction.indexOf('Run live Google Search') !== -1);
+    assert.ok(instruction.indexOf('wels catfish size in River Thames near Oxford') !== -1);
+    assert.ok(instruction.indexOf('wels catfish River Thames Oxford') !== -1);
+    assert.ok(instruction.indexOf('site:tiktok.com wels catfish') !== -1);
+    assert.ok(instruction.indexOf('site:facebook.com wels catfish') !== -1);
+  });
+
+  it('prefers spellCorrectedQuery over the raw typo for research augmentation', function () {
+    assert.strictEqual(
+      researchUserPromptFromPlan({ spellCorrectedQuery: 'wels catfish size in River Thames near Oxford' }, 'wels catfsh size in river thmes near oxfrd'),
+      'wels catfish size in River Thames near Oxford'
+    );
+    assert.strictEqual(researchUserPromptFromPlan({}, 'raw query'), 'raw query');
   });
 });
 
@@ -247,16 +298,33 @@ describe('D-073 fan-out integration', function () {
     assert.ok(json.craftedQueries.facebook[0].indexOf('site:facebook.com') !== -1);
     assert.notStrictEqual(json.researchAugmentation.reason, 'mode_exempt_chat');
     assert.strictEqual(json.researchAugmentation.ran, true);
+    const researchHaystack = [
+      json.researchAugmentation.googleQuery,
+      json.researchAugmentation.googleUrl,
+      json.researchAugmentation.manufacturedPrompt
+    ].join('\n').toLowerCase();
+    assert.ok(researchHaystack.indexOf('catfish') !== -1);
+    assert.ok(researchHaystack.indexOf('thames') !== -1);
+    assert.ok(researchHaystack.indexOf('oxford') !== -1);
+    assert.strictEqual(researchHaystack.indexOf('catfsh'), -1);
+    assert.strictEqual(researchHaystack.indexOf('thmes'), -1);
+    assert.strictEqual(researchHaystack.indexOf('oxfrd'), -1);
 
     const gemCall = llmPayloads.gemini.find(function (p) { return Array.isArray(p.tools); });
     assert.ok(gemCall);
     assert.deepStrictEqual(gemCall.tools, [{ google_search: {} }]);
+    const gemPrompt = ((((gemCall.contents || [])[0] || {}).parts || [])[0] || {}).text || '';
+    assert.ok(gemPrompt.indexOf('LIVE GOOGLE SEARCH GROUNDING') !== -1);
+    assert.ok(gemPrompt.indexOf('Run live Google Search') !== -1);
+    assert.ok(gemPrompt.indexOf(json.spellCorrectedQuery) !== -1);
+    assert.ok(gemPrompt.indexOf(json.craftedQueries.google[0]) !== -1);
+    assert.ok(gemPrompt.indexOf('site:tiktok.com') !== -1);
+    assert.ok(gemPrompt.indexOf('site:facebook.com') !== -1);
 
     const grokCall = llmPayloads.responses[0];
     assert.ok(grokCall);
     assert.strictEqual(grokCall.search_parameters, undefined);
-    assert.ok(grokCall.tools.some(function (t) { return t.type === 'x_search'; }));
-    assert.ok(grokCall.tools.some(function (t) { return t.type === 'web_search'; }));
+    assert.deepStrictEqual(grokCall.tools, [{ type: 'x_search' }, { type: 'web_search' }]);
 
     const grokBranch = json.branches.find(function (b) { return b.leg === 'grok'; });
     assert.ok(grokBranch.groundingSources.some(function (s) { return s.channel === 'x'; }));
@@ -278,6 +346,96 @@ describe('D-073 fan-out integration', function () {
     assert.ok(startUrl.indexOf('facebook.com') === -1);
     assert.ok(startUrl.indexOf('tiktok.com') === -1);
     assert.ok(startUrl.indexOf('x.com') === -1);
+  });
+
+  it('attaches a sanitized Grok HTTP error snippet on Responses 400', async function () {
+    const failUpstream = http.createServer(function (req, res) {
+      const chunks = [];
+      req.on('data', function (c) { chunks.push(c); });
+      req.on('end', function () {
+        const parsedUrl = new URL(req.url, 'http://127.0.0.1');
+        if (parsedUrl.pathname === '/health' || parsedUrl.pathname === '/v1/models') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'ok' }));
+          return;
+        }
+        if (parsedUrl.pathname === '/rpc') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            id: 1,
+            result: [
+              { status: 'OK', result: null },
+              { status: 'OK', result: [{ id: 'adhesive_token:hist_d073_400' }] }
+            ]
+          }));
+          return;
+        }
+        if (parsedUrl.pathname.indexOf(':generateContent') !== -1) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"spellCorrectedQuery":"oxford insulin","craftedQueries":{"google":["oxford insulin"],"x":["oxford insulin"],"tiktok":["site:tiktok.com oxford insulin"],"facebook":["site:facebook.com oxford insulin"]}}' }] } }]
+          }));
+          return;
+        }
+        if (parsedUrl.pathname === '/grok/responses') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end('duplicate\u0001 web_search tool ' + ('xai-' + 'abcd'.repeat(4)) + ' ' + 'z'.repeat(220));
+          return;
+        }
+        if (parsedUrl.pathname === '/v1/chat/completions') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ choices: [{ message: { content: 'Qwen skip.' } }] }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    const failPort = await listenEphemeral(failUpstream);
+    const failApp = createEdgeApp({
+      port: 0,
+      clientToken: TOKEN,
+      vllmBaseUrl: 'http://127.0.0.1:' + failPort + '/v1',
+      vllmKey: 'vllm-k',
+      geminiBaseUrl: 'http://127.0.0.1:' + failPort + '/models',
+      geminiKey: 'gem-k',
+      grokUrl: 'http://127.0.0.1:' + failPort + '/grok/chat/completions',
+      xaiKey: 'xai-k',
+      browserUrl: 'http://127.0.0.1:' + failPort + '/browser/run',
+      browserToken: 'browser-k',
+      surrealRpcUrl: 'http://127.0.0.1:' + failPort + '/rpc',
+      surrealPass: 'surreal-p',
+      qwenConnectTimeoutMs: 400,
+      queryPlanTimeoutMs: 800,
+      quietLogs: true
+    });
+    const failEdgePort = await listenEphemeral(failApp.server);
+    try {
+      const res = await fetch('http://127.0.0.1:' + failEdgePort + '/v1/fanout', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          correlationId: 'd073-grok-400',
+          query: 'oxford insulin',
+          mode: 'CHAT',
+          webSearch: true,
+          legs: ['grok'],
+          skipBrowserAugmentation: true
+        })
+      });
+      const json = await res.json();
+      const grokBranch = (json.branches || []).find(function (b) { return b.leg === 'grok'; }) || json.branches[0];
+      assert.ok(grokBranch);
+      assert.strictEqual(grokBranch.ok, false);
+      assert.ok(String(grokBranch.error).indexOf('grok_http_400:') === 0);
+      assert.ok(String(grokBranch.error).indexOf('duplicate') !== -1);
+      assert.ok(String(grokBranch.error).length <= 'grok_http_400:'.length + 200);
+      assert.strictEqual(String(grokBranch.error).indexOf('\u0001'), -1);
+      assert.strictEqual(String(grokBranch.error).indexOf('xai-' + 'abcd'.repeat(4)), -1);
+    } finally {
+      await closeServer(failApp.server);
+      await closeServer(failUpstream);
+    }
   });
 
   it('skips the browser leg only when webSearch is false and the target URL is blank', async function () {
