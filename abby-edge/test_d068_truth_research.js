@@ -238,9 +238,10 @@ describe('D-068 /v1/fanout prequery, research, Gemini options, and facts seed', 
           return;
         }
 
-        if (parsedUrl.pathname === '/grok/chat/completions') {
+        if (parsedUrl.pathname === '/grok/chat/completions' || parsedUrl.pathname === '/grok/responses') {
           llmPayloads.grok.push(body);
-          const user = ((body.messages || []).filter(function (m) { return m.role === 'user'; })[0] || {}).content || '';
+          const user = ((body.messages || []).filter(function (m) { return m.role === 'user'; })[0] || {}).content
+            || (Array.isArray(body.input) ? (((body.input.filter(function (m) { return m.role === 'user'; })[0] || {}).content) || '') : '');
           if (grokMode === 'fail') {
             res.writeHead(503, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'grok_down' }));
@@ -255,6 +256,14 @@ describe('D-068 /v1/fanout prequery, research, Gemini options, and facts seed', 
                 claimsToVerify: ['Blaze Pellets origin'],
                 searchHints: ['Catmagic']
               }) } }]
+            }));
+            return;
+          }
+          if (parsedUrl.pathname === '/grok/responses') {
+            res.end(JSON.stringify({
+              output_text: 'Grok return: Catmagic is the compact spelling.',
+              citations: ['https://example.test/grok-catmagic'],
+              server_side_tool_usage: { web_search_calls: 1, x_search_calls: 0 }
             }));
             return;
           }

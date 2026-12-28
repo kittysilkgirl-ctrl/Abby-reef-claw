@@ -40,6 +40,7 @@ function normalizeModeToken(mode) {
 function shouldRunBrowserAugmentation(mode, opts) {
   const o = opts || {};
   if (o.skipBrowserAugmentation === true) return false;
+  if (o.webSearch === true) return true;
   const raw = String(mode || '').trim();
   if (!raw) return true;
   const token = normalizeModeToken(raw);
@@ -183,23 +184,51 @@ function buildResearchPromptFromReturns(input) {
   };
 }
 
+function channelFromUrlSafe(url) {
+  try {
+    const host = String(new URL(url).hostname || '').toLowerCase();
+    if (host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com')) return 'x';
+    if (host === 'tiktok.com' || host.endsWith('.tiktok.com')) return 'tiktok';
+    if (host === 'facebook.com' || host.endsWith('.facebook.com')) return 'facebook';
+    return 'google';
+  } catch (e) {
+    return 'google';
+  }
+}
+
 function extractGeminiGrounding(responseJson) {
   const d = responseJson || {};
   const cand = d.candidates && d.candidates[0];
-  const meta = (cand && cand.groundingMetadata) || {};
+  const meta = (cand && cand.groundingMetadata) || d.groundingMetadata || {};
   const chunks = Array.isArray(meta.groundingChunks) ? meta.groundingChunks : [];
   const sources = [];
   const seen = {};
+  function addSource(title, uri, snippet) {
+    const url = String(uri || '').trim();
+    if (!url) return;
+    const key = url.toLowerCase();
+    if (seen[key]) return;
+    seen[key] = true;
+    sources.push({
+      channel: channelFromUrlSafe(url),
+      title: String(title || url).trim(),
+      uri: url,
+      url: url,
+      snippet: String(snippet || '').trim()
+    });
+  }
   chunks.forEach(function (chunk) {
     const web = chunk && chunk.web;
     if (!web) return;
-    const uri = String(web.uri || web.url || '').trim();
-    const title = String(web.title || uri || 'source').trim();
-    if (!uri) return;
-    const key = uri.toLowerCase();
-    if (seen[key]) return;
-    seen[key] = true;
-    sources.push({ title: title, uri: uri, url: uri });
+    addSource(web.title, web.uri || web.url, web.snippet || '');
+  });
+  const parts = cand && cand.content && Array.isArray(cand.content.parts) ? cand.content.parts : [];
+  parts.forEach(function (part) {
+    const annotations = part && (part.annotations || part.url_citation || part.urlCitations);
+    (Array.isArray(annotations) ? annotations : []).forEach(function (ann) {
+      const cite = (ann && (ann.url_citation || ann.urlCitation)) || ann;
+      addSource(cite && (cite.title || cite.name), cite && (cite.url || cite.uri), cite && (cite.snippet || cite.text));
+    });
   });
   const queries = Array.isArray(meta.webSearchQueries)
     ? meta.webSearchQueries.map(function (q) { return String(q || '').trim(); }).filter(Boolean)
@@ -208,7 +237,7 @@ function extractGeminiGrounding(responseJson) {
     const key = 'query:' + q.toLowerCase();
     if (seen[key]) return;
     seen[key] = true;
-    sources.push({ title: q, uri: '', url: '', query: q });
+    sources.push({ channel: 'google', title: q, uri: '', url: '', query: q, snippet: '' });
   });
   return {
     groundingSources: sources,
@@ -244,9 +273,76 @@ function extractGrokCitations(responseJson) {
     const key = url.toLowerCase();
     if (seen[key]) return;
     seen[key] = true;
-    sources.push({ title: citationTitle(item, url), uri: url, url: url });
+    sources.push({
+      channel: channelFromUrlSafe(url),
+      title: citationTitle(item, url),
+      uri: url,
+      url: url,
+      snippet: item && typeof item === 'object' ? String(item.snippet || item.text || '').trim() : ''
+    });
   });
   return sources;
+}
+
+function extractGrokResponsesPayload(responseJson) {
+  const d = responseJson || {};
+  const sources = [];
+  const seen = {};
+  function add(item) {
+    const url = citationUrl(item);
+    if (!url) return;
+    const key = url.toLowerCase();
+    if (seen[key]) return;
+    seen[key] = true;
+    sources.push({
+      channel: channelFromUrlSafe(url),
+      title: citationTitle(item, url),
+      uri: url,
+      url: url,
+      snippet: item && typeof item === 'object' ? String(item.snippet || item.text || item.cited_text || '').trim() : ''
+    });
+  }
+  extractGrokCitations(d).forEach(add);
+  function walk(node) {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+      return;
+    }
+    if (typeof node !== 'object') return;
+    if (node.url || node.uri || node.link) add(node);
+    if (node.url_citation) add(node.url_citation);
+    if (Array.isArray(node.annotations)) node.annotations.forEach(walk);
+    if (Array.isArray(node.content)) node.content.forEach(walk);
+    if (Array.isArray(node.output)) node.output.forEach(walk);
+  }
+  walk(d.output);
+  walk(d.citations);
+  let text = '';
+  if (typeof d.output_text === 'string' && d.output_text.trim()) text = d.output_text.trim();
+  if (!text && Array.isArray(d.output)) {
+    const chunks = [];
+    d.output.forEach(function (item) {
+      if (!item) return;
+      if (typeof item.text === 'string') chunks.push(item.text);
+      (Array.isArray(item.content) ? item.content : []).forEach(function (part) {
+        if (part && typeof part.text === 'string') chunks.push(part.text);
+      });
+    });
+    text = chunks.join('\n').trim();
+  }
+  if (!text && d.choices && d.choices[0] && d.choices[0].message) {
+    text = String(d.choices[0].message.content || '').trim();
+  }
+  const usage = d.server_side_tool_usage || d.serverSideToolUsage || {};
+  return {
+    text: text,
+    groundingSources: sources,
+    serverSideToolUsage: {
+      web_search_calls: Number(usage.web_search_calls || usage.webSearchCalls || 0),
+      x_search_calls: Number(usage.x_search_calls || usage.xSearchCalls || 0)
+    }
+  };
 }
 
 function dedupeSources(list) {
@@ -592,6 +688,7 @@ function createWebResearchAugmenter(deps) {
       const token = normalizeModeToken(mode);
       let reason = 'mode_exempt';
       if (opts.skipBrowserAugmentation === true) reason = 'skip_requested';
+      else if (opts.webSearch === false) reason = 'web_search_off';
       else if (!String(mode || '').trim()) reason = 'mode_exempt';
       else if (token === 'CHAT') reason = 'mode_exempt_chat';
       else if (token === 'CR' || token === 'DEV_CR' || token === 'CODE_REVIEW') reason = 'mode_exempt_cr';
@@ -734,6 +831,7 @@ module.exports = {
   shouldAttachGeminiGoogleSearch: shouldAttachGeminiGoogleSearch,
   extractGeminiGrounding: extractGeminiGrounding,
   extractGrokCitations: extractGrokCitations,
+  extractGrokResponsesPayload: extractGrokResponsesPayload,
   dedupeSources: dedupeSources,
   compactResearchProvenance: compactResearchProvenance,
   createWebResearchAugmenter: createWebResearchAugmenter,

@@ -239,7 +239,7 @@ async function runTests() {
     assert.ok(html.indexOf('mibile') !== -1);
 
     const health = await (await fetch(baseUrl + '/health', { headers: { Authorization: 'Bearer ' + TOKEN } })).json();
-    assert.strictEqual(health.version, 'd072');
+    assert.strictEqual(health.version, 'd074');
     assert.ok(health.qwenCircuit);
     assert.strictEqual(health.limits.cloudDefaultMaxTokens, 4096);
 
@@ -343,7 +343,13 @@ async function runTests() {
     assert.strictEqual(cookieFallback.status, 200);
     const cookieFallbackJson = await cookieFallback.json();
     assert.strictEqual(cookieFallbackJson.fallbackUsed, true);
-    assert.ok(llmPayloads.gemini[0].systemInstruction.parts[0].text.indexOf('Oxford') !== -1);
+    const gemFallbackCall = llmPayloads.gemini.find(function (p) {
+      const text = p && p.systemInstruction && p.systemInstruction.parts && p.systemInstruction.parts[0]
+        ? String(p.systemInstruction.parts[0].text || '')
+        : '';
+      return text.indexOf('Oxford') !== -1;
+    });
+    assert.ok(gemFallbackCall, 'Gemini fallback must carry the chat system prompt');
 
     const bearerDown = await fetch(baseUrl + '/query', {
       method: 'POST',
@@ -531,11 +537,16 @@ async function runTests() {
     const fanDnsBody = await fanDns.json();
     const qwenDns = fanDnsBody.branches.find(function (b) { return b.leg === 'qwen'; });
     assert.ok(
-      qwenDns.error === 'qwen_health_EAI_AGAIN' || String(qwenDns.error || '').indexOf('qwen_circuit_open') === 0,
+      qwenDns.error === 'qwen_health_EAI_AGAIN' ||
+      qwenDns.error === 'qwen_dns_unresolved_EAI_AGAIN' ||
+      String(qwenDns.error || '').indexOf('qwen_circuit_open') === 0,
       'Qwen DNS failure must fail fast or hit the circuit opened by prequery'
     );
     assert.strictEqual(fanDnsBody.qwenCircuit.open, true);
-    assert.strictEqual(fanDnsBody.qwenCircuit.lastError, 'qwen_health_EAI_AGAIN');
+    assert.ok(
+      fanDnsBody.qwenCircuit.lastError === 'qwen_health_EAI_AGAIN' ||
+      fanDnsBody.qwenCircuit.lastError === 'qwen_dns_unresolved_EAI_AGAIN'
+    );
     const healthDns = await (await origFetch(baseUrl + '/health', { headers: { Authorization: 'Bearer ' + TOKEN } })).json();
     assert.strictEqual(healthDns.qwenCircuit.open, true);
     const sseText = await Promise.race([

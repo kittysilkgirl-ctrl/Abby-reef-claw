@@ -238,7 +238,7 @@ async function runTests() {
     const hBody = await (await fetch(baseUrl + '/health', {
       headers: { Authorization: 'Bearer ' + TOKEN }
     })).json();
-    assert.ok(['d058', 'd059', 'd060', 'd061', 'd064', 'd065', 'd066', 'd067', 'd068', 'd069', 'd070', 'd071', 'd072'].includes(hBody.version));
+    assert.ok(['d058', 'd059', 'd060', 'd061', 'd064', 'd065', 'd066', 'd067', 'd068', 'd069', 'd070', 'd071', 'd072', 'd073', 'd074'].includes(hBody.version));
     assert.strictEqual(hBody.driveAssetSink.adapterMode, 'oauth2_drive_file_rest');
     assert.strictEqual(hBody.driveAssetSink.configured, true);
     assert.strictEqual(hBody.driveAssetSink.pinnedRootFolderIdSet, true);

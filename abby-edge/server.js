@@ -50,9 +50,24 @@ const {
   shouldAttachGeminiGoogleSearch,
   extractGeminiGrounding,
   extractGrokCitations,
+  extractGrokResponsesPayload,
   compactResearchProvenance,
   createWebResearchAugmenter
 } = require('./web_research_augmenter.js');
+const {
+  createQueryPlanner,
+  compactQueryPlan,
+  injectEvidenceIntoPrompt,
+  pickFetchableSearchUrls,
+  dedupeChannelSources,
+  tagSource
+} = require('./query_planner.js');
+const {
+  createRuntimeAwareness,
+  injectRuntimeContext,
+  formatRuntimeStateBlock,
+  formatTodayLedgerBlock
+} = require('./runtime_awareness.js');
 const {
   createPromptBuilder
 } = require('./prompt_builder.js');
@@ -374,13 +389,57 @@ function extractInteractionsGrounding(d) {
     seen[key] = true;
     sources.push({ title: String(title || uri), uri: uri, url: uri });
   }
+  function channelOf(url) {
+    try {
+      const host = String(new URL(url).hostname || '').toLowerCase();
+      if (host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com')) return 'x';
+      if (host === 'tiktok.com' || host.endsWith('.tiktok.com')) return 'tiktok';
+      if (host === 'facebook.com' || host.endsWith('.facebook.com')) return 'facebook';
+      return 'google';
+    } catch (e) {
+      return 'google';
+    }
+  }
+  function addRich(title, url, snippet) {
+    const uri = String(url || '').trim();
+    if (!uri) return;
+    const key = uri.toLowerCase();
+    if (seen[key]) return;
+    seen[key] = true;
+    sources.push({
+      channel: channelOf(uri),
+      title: String(title || uri),
+      uri: uri,
+      url: uri,
+      snippet: String(snippet || '').trim()
+    });
+  }
+  function walk(node) {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+      return;
+    }
+    if (typeof node !== 'object') return;
+    if (node.url || node.uri || node.link) addRich(node.title || node.name, node.url || node.uri || node.link, node.snippet || node.text);
+    if (node.url_citation) walk(node.url_citation);
+    if (Array.isArray(node.annotations)) node.annotations.forEach(walk);
+    if (Array.isArray(node.content)) node.content.forEach(walk);
+    if (Array.isArray(node.results)) node.results.forEach(walk);
+  }
   (Array.isArray(src.steps) ? src.steps : []).forEach(function (step) {
     if (!step) return;
-    const results = step.results || step.google_search_result || step.googleSearchResult;
+    const kind = String(step.type || step.kind || '');
+    const results = step.results || step.google_search_result || step.googleSearchResult || step.google_search_call;
     (Array.isArray(results) ? results : []).forEach(function (item) {
-      add(item && (item.title || item.name), item && (item.url || item.uri || item.link));
+      addRich(item && (item.title || item.name), item && (item.url || item.uri || item.link), item && (item.snippet || item.text));
     });
+    if (kind.indexOf('google_search') !== -1 || kind.indexOf('url_citation') !== -1) walk(step);
+    walk(step.annotations);
+    walk(step.content);
   });
+  walk(src.outputs);
+  walk(src.annotations);
   return { groundingSources: sources, webSearchQueries: [] };
 }
 
@@ -393,11 +452,15 @@ function resolveGeminiApiMode(parsed, cfg) {
   throw err;
 }
 
+function stripTrailingMarkdownFence(text) {
+  return String(text || '').replace(/\s*```+\s*$/g, '').trim();
+}
+
 function extractAntigravitySpec(text) {
   const raw = String(text || '');
   const marked = raw.match(/ANTIGRAVITY HANDOFF SPEC[:\s]*([\s\S]+)/i);
-  if (marked && marked[1].trim()) return marked[1].trim().slice(0, 6000);
-  return raw.trim().slice(0, 6000);
+  if (marked && marked[1].trim()) return stripTrailingMarkdownFence(marked[1]).slice(0, 6000);
+  return stripTrailingMarkdownFence(raw).slice(0, 6000);
 }
 
 function normalizeReefDomainTerms(text) {
@@ -419,7 +482,13 @@ function normalizeReefDomainTerms(text) {
     [/\bwebt\b/gi, 'went'],
     [/\bmibile\b/gi, 'mobile'],
     [/\brealidtic\b/gi, 'realistic'],
-    [/\bthd\b/gi, 'the']
+    [/\bthd\b/gi, 'the'],
+    [/\byour going\b/gi, "you're going"],
+    [/\byour a\b/gi, "you're a"],
+    [/\bwhat request\b/gi, 'what requests'],
+    [/\bwhats\b/gi, "what's"],
+    [/\bcant\b/gi, 'cannot'],
+    [/\bwont\b/gi, 'will not']
   ];
   replacements.forEach(function (pair) {
     out = out.replace(pair[0], pair[1]);
@@ -540,6 +609,9 @@ async function probeQwenHealth(healthUrl, modelsFallbackUrl, apiKey, timeoutMs) 
     if (isTo) {
       return { ok: false, code: 'TIMEOUT', error: 'qwen_health_timeout_' + timeoutMs + 'ms' };
     }
+    if (String(code) === 'ENOTFOUND' || String(code) === 'EAI_AGAIN') {
+      return { ok: false, code: String(code), error: 'qwen_dns_unresolved_' + String(code) };
+    }
     return { ok: false, code: String(code), error: 'qwen_health_' + String(code) };
   }
 
@@ -570,6 +642,16 @@ async function probeQwenHealth(healthUrl, modelsFallbackUrl, apiKey, timeoutMs) 
   return { ok: true, code: 'OK', error: null };
 }
 
+function rewriteUrlHost(rawUrl, ip) {
+  try {
+    const parsed = new URL(String(rawUrl || ''));
+    parsed.hostname = String(ip || '').trim();
+    return parsed.toString();
+  } catch (e) {
+    return rawUrl;
+  }
+}
+
 function buildConfig(env, overrides) {
   const e = env || process.env;
   const o = overrides || {};
@@ -585,6 +667,8 @@ function buildConfig(env, overrides) {
     vllmUrl: vllmBase + '/chat/completions',
     vllmHealthUrl: o.vllmHealthUrl || e.ABBY_QWEN_HEALTH_URL || (vllmParsed.origin + '/health'),
     vllmModelsUrl: vllmBase + '/models',
+    vllmBaseUrl: vllmBase,
+    qwenTailscaleIp: o.qwenTailscaleIp !== undefined ? o.qwenTailscaleIp : (e.ABBY_QWEN_TAILSCALE_IP || ''),
     geminiBaseUrl: o.geminiBaseUrl || 'https://generativelanguage.googleapis.com/v1beta/models',
     geminiApiMode: (function () {
       const raw = String(o.geminiApiMode || e.ABBY_GEMINI_API_MODE || 'generateContent').trim();
@@ -607,6 +691,15 @@ function buildConfig(env, overrides) {
     grokBotWebhookToken: o.grokBotWebhookToken !== undefined ? o.grokBotWebhookToken : (e.ABBY_GROKBOT_WEBHOOK_TOKEN || ''),
     grokBotFetch: o.grokBotFetch || null,
     grokUrl: o.grokUrl || 'https://api.x.ai/v1/chat/completions',
+    grokResponsesUrl: o.grokResponsesUrl || e.ABBY_GROK_RESPONSES_URL || (function () {
+      const chatUrl = o.grokUrl || 'https://api.x.ai/v1/chat/completions';
+      if (String(chatUrl).indexOf('/chat/completions') !== -1) {
+        return String(chatUrl).replace('/chat/completions', '/responses');
+      }
+      return String(chatUrl).replace(/\/+$/, '') + '/responses';
+    })(),
+    queryPlanTimeoutMs: o.queryPlanTimeoutMs || Number(e.ABBY_QUERY_PLAN_TIMEOUT_MS || 2500),
+    shapeMaxTokens: o.shapeMaxTokens || Number(e.ABBY_SHAPE_MAX_TOKENS || 4096),
     grokImageUrl: o.grokImageUrl || e.ABBY_GROK_IMAGE_URL || 'https://api.x.ai/v1/images/generations',
     qwenModel: o.qwenModel || e.ABBY_QWEN_MODEL || 'qwen4-35b-a3b',
     geminiModel: o.geminiModel || e.ABBY_GEMINI_MODEL || 'gemini-3.8-flash',
@@ -1043,15 +1136,29 @@ function createEdgeApp(overrides) {
     ].join('\n');
     const gem = await invokeGeminiCall({
       prompt: prompt,
-      maxTokens: 1024,
+      maxTokens: cfg.shapeMaxTokens || 4096,
       temperature: 0.1,
-      timeoutMs: cfg.shapeTimeoutMs,
+      timeoutMs: Math.max(cfg.shapeTimeoutMs, 12000),
       correlationId: correlationId
     });
-    if (gem && gem.ok && shapedOutputLooksCanonical(gem.text)) {
-      return { shaped: gem.text.trim(), source: 'gemini', fallbackUsed: false };
+    const finishReason = String((gem && gem.finishReason) || '');
+    const truncated = finishReason === 'MAX_TOKENS';
+    if (gem && gem.ok && !truncated && finishReason === 'STOP' && shapedOutputLooksCanonical(gem.text)) {
+      return {
+        shaped: normalizeReefDomainTerms(gem.text.trim()),
+        source: 'gemini',
+        fallbackUsed: false,
+        finishReason: finishReason,
+        truncated: false
+      };
     }
-    return { shaped: localShapeFallback(cleanedInput), source: 'local_fallback', fallbackUsed: true };
+    return {
+      shaped: localShapeFallback(cleanedInput),
+      source: 'local_fallback',
+      fallbackUsed: true,
+      finishReason: finishReason || (gem && gem.error) || '',
+      truncated: truncated
+    };
   }
 
   function resolveCloudMaxTokens(spec, topMaxTokens) {
@@ -1437,7 +1544,16 @@ function createEdgeApp(overrides) {
         model: usedModel
       };
     }
-    const probe = await probeQwenHealth(cfg.vllmHealthUrl, cfg.vllmModelsUrl, cfg.vllmKey, cfg.qwenConnectTimeoutMs);
+    let healthUrl = cfg.vllmHealthUrl;
+    let modelsUrl = cfg.vllmModelsUrl;
+    let chatUrl = cfg.vllmUrl;
+    let probe = await probeQwenHealth(healthUrl, modelsUrl, cfg.vllmKey, cfg.qwenConnectTimeoutMs);
+    if (!probe.ok && cfg.qwenTailscaleIp && (probe.code === 'ENOTFOUND' || probe.code === 'EAI_AGAIN' || String(probe.error || '').indexOf('qwen_dns_unresolved') !== -1)) {
+      healthUrl = rewriteUrlHost(cfg.vllmHealthUrl, cfg.qwenTailscaleIp);
+      modelsUrl = rewriteUrlHost(cfg.vllmModelsUrl, cfg.qwenTailscaleIp);
+      chatUrl = rewriteUrlHost(cfg.vllmUrl, cfg.qwenTailscaleIp);
+      probe = await probeQwenHealth(healthUrl, modelsUrl, cfg.vllmKey, cfg.qwenConnectTimeoutMs);
+    }
     if (!probe.ok) {
       const prev = qwenCircuitFingerprint();
       qwenCircuit.failures += 1;
@@ -1477,7 +1593,7 @@ function createEdgeApp(overrides) {
       if (typeof temperature === 'number') payload.temperature = temperature;
       if (typeof topP === 'number') payload.top_p = topP;
 
-      const r = await fetch(cfg.vllmUrl, {
+      const r = await fetch(chatUrl, {
         method: 'POST',
         headers: {
           'Authorization': 'Bearer ' + cfg.vllmKey,
@@ -1644,6 +1760,28 @@ function createEdgeApp(overrides) {
     }
   }
 
+  function buildGrokSearchTools() {
+    return [
+      { type: 'x_search' },
+      { type: 'web_search' },
+      { type: 'web_search', filters: { allowed_domains: ['tiktok.com', 'facebook.com'] } }
+    ];
+  }
+
+  function grokSearchUserPrompt(prompt, plan) {
+    const p = plan || {};
+    const crafted = p.craftedQueries || {};
+    return [
+      String(prompt || ''),
+      '',
+      'spellCorrectedQuery: ' + String(p.spellCorrectedQuery || ''),
+      'google queries: ' + ((crafted.google || []).join(' | ')),
+      'x queries: ' + ((crafted.x || []).join(' | ')),
+      'tiktok queries: ' + ((crafted.tiktok || []).join(' | ')),
+      'facebook queries: ' + ((crafted.facebook || []).join(' | '))
+    ].join('\n');
+  }
+
   async function invokeGrokCall(opts) {
     const o = opts || {};
     const t0 = cfg.nowFn();
@@ -1654,6 +1792,38 @@ function createEdgeApp(overrides) {
       const prompt = String(o.prompt || '');
       if (prompt.length > cfg.grokCharCap) throw new Error('grok_200k_cap_exceeded');
       const sys = o.systemInstruction && String(o.systemInstruction).trim();
+      if (o.webSearch === true) {
+        const userPrompt = grokSearchUserPrompt(prompt, o.queryPlan);
+        const responsesPayload = {
+          model: usedModel,
+          input: sys
+            ? [{ role: 'system', content: sys }, { role: 'user', content: userPrompt }]
+            : [{ role: 'user', content: userPrompt }],
+          tools: buildGrokSearchTools()
+        };
+        const r = await fetch(cfg.grokResponsesUrl, {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer ' + cfg.xaiKey, 'Content-Type': 'application/json', 'X-Correlation-Id': o.correlationId || '' },
+          body: JSON.stringify(responsesPayload),
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+        if (!r.ok) throw new Error('grok_http_' + r.status);
+        const d = await r.json();
+        const parsed = extractGrokResponsesPayload(d);
+        if (!parsed.text) throw new Error('grok_empty');
+        return {
+          ok: true,
+          status: 'ok',
+          durationMs: cfg.nowFn() - t0,
+          timeoutMs: timeoutMs,
+          text: parsed.text,
+          reply: parsed.text,
+          groundingSources: parsed.groundingSources,
+          serverSideToolUsage: parsed.serverSideToolUsage,
+          model: usedModel,
+          grokApi: 'responses'
+        };
+      }
       const grokMessages = sys
         ? [{ role: 'system', content: sys }, { role: 'user', content: prompt }]
         : [{ role: 'user', content: prompt }];
@@ -1663,29 +1833,12 @@ function createEdgeApp(overrides) {
         max_tokens: o.maxTokens || cfg.defaultMaxTokens,
         messages: grokMessages
       };
-      if (o.webSearch === true) {
-        grokPayload.search_parameters = {
-          mode: cfg.grokSearchMode || 'auto',
-          return_citations: true
-        };
-      }
-      async function postGrok(payload) {
-        return fetch(cfg.grokUrl, {
-          method: 'POST',
-          headers: { 'Authorization': 'Bearer ' + cfg.xaiKey, 'Content-Type': 'application/json', 'X-Correlation-Id': o.correlationId || '' },
-          body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(timeoutMs)
-        });
-      }
-      let r = await postGrok(grokPayload);
-      if (o.webSearch === true && (r.status === 400 || r.status === 422)) {
-        r = await postGrok({
-          model: grokPayload.model,
-          stream: grokPayload.stream,
-          max_tokens: grokPayload.max_tokens,
-          messages: grokPayload.messages
-        });
-      }
+      const r = await fetch(cfg.grokUrl, {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer ' + cfg.xaiKey, 'Content-Type': 'application/json', 'X-Correlation-Id': o.correlationId || '' },
+        body: JSON.stringify(grokPayload),
+        signal: AbortSignal.timeout(timeoutMs)
+      });
       if (!r.ok) throw new Error('grok_http_' + r.status);
       const d = await r.json();
       const text = String((d && d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content) || '').trim();
@@ -1698,7 +1851,8 @@ function createEdgeApp(overrides) {
         text: text,
         reply: text,
         groundingSources: extractGrokCitations(d),
-        model: usedModel
+        model: usedModel,
+        grokApi: 'chat_completions'
       };
     } catch (e) {
       const isTo = Boolean(e && (e.name === 'TimeoutError' || e.name === 'AbortError'));
@@ -1764,7 +1918,21 @@ function createEdgeApp(overrides) {
         rawBypass: branchOpts.rawBypass,
         explicitSystemPrompt: branchOpts.systemInstruction
       });
-    const promptWithFacts = injectShapedFactsIntoPrompt(prompt, branchOpts.shapedFactList);
+    let promptWithFacts = injectShapedFactsIntoPrompt(prompt, branchOpts.shapedFactList);
+    if (branchOpts.webSearch === true && branchOpts.queryPlan) {
+      promptWithFacts = [
+        promptWithFacts,
+        '',
+        'spellCorrectedQuery: ' + String(branchOpts.queryPlan.spellCorrectedQuery || ''),
+        'craftedQueries.google: ' + ((branchOpts.queryPlan.craftedQueries && branchOpts.queryPlan.craftedQueries.google) || []).join(' | '),
+        'craftedQueries.x: ' + ((branchOpts.queryPlan.craftedQueries && branchOpts.queryPlan.craftedQueries.x) || []).join(' | '),
+        'craftedQueries.tiktok: ' + ((branchOpts.queryPlan.craftedQueries && branchOpts.queryPlan.craftedQueries.tiktok) || []).join(' | '),
+        'craftedQueries.facebook: ' + ((branchOpts.queryPlan.craftedQueries && branchOpts.queryPlan.craftedQueries.facebook) || []).join(' | ')
+      ].join('\n');
+    }
+    if (leg === 'qwen') {
+      promptWithFacts = injectEvidenceIntoPrompt(promptWithFacts, branchOpts.groundingSources || []);
+    }
     const qwenTokens = resolveLocalQwenMaxTokens(spec, explicitTopMaxTokens);
     const cloudTokens = resolveCloudMaxTokens(spec, explicitTopMaxTokens);
     const timeoutMs = leg === 'browser'
@@ -1799,7 +1967,8 @@ function createEdgeApp(overrides) {
           systemInstruction: sysPrompt,
           webSearch: branchOpts.webSearch === true,
           model: usedModel,
-          geminiApiMode: branchOpts.geminiApiMode || 'generateContent'
+          geminiApiMode: branchOpts.geminiApiMode || 'generateContent',
+          queryPlan: branchOpts.queryPlan || null
         });
         if (!gRes.ok) {
           return {
@@ -1820,7 +1989,8 @@ function createEdgeApp(overrides) {
           timeoutMs: timeoutMs,
           durationMs: gRes.durationMs,
           reply: gRes.text,
-          groundingSources: gRes.groundingSources || [],
+          groundingSources: (gRes.groundingSources || []).map(tagSource),
+          webSearchQueries: gRes.webSearchQueries || [],
           model: usedModel,
           geminiApiMode: gRes.geminiApiMode || 'generateContent'
         };
@@ -1834,57 +2004,46 @@ function createEdgeApp(overrides) {
       if (leg === 'grok') {
         if (!cfg.xaiKey) throw new Error('xai_key_missing');
         if (prompt.length > cfg.grokCharCap) throw new Error('grok_200k_cap_exceeded');
-        const grokMessages = sysPrompt
-          ? [{ role: 'system', content: sysPrompt }, { role: 'user', content: promptWithFacts }]
-          : [{ role: 'user', content: promptWithFacts }];
-        const grokPayload = {
+        const gRes = await invokeGrokCall({
+          prompt: promptWithFacts,
+          maxTokens: cloudTokens,
+          timeoutMs: timeoutMs,
+          correlationId: correlationId,
+          systemInstruction: sysPrompt,
           model: usedModel,
-          stream: false,
-          max_tokens: cloudTokens,
-          messages: grokMessages
-        };
-        const wantGrokSearch = branchOpts.webSearch === true;
-        if (wantGrokSearch) {
-          grokPayload.search_parameters = {
-            mode: cfg.grokSearchMode || 'auto',
-            return_citations: true
+          webSearch: branchOpts.webSearch === true,
+          queryPlan: branchOpts.queryPlan || null
+        });
+        if (!gRes.ok) {
+          return {
+            leg: 'grok',
+            ok: false,
+            status: gRes.status,
+            timeoutMs: timeoutMs,
+            durationMs: gRes.durationMs,
+            error: gRes.error,
+            model: usedModel
           };
         }
-        async function postGrok(payload) {
-          return fetch(cfg.grokUrl, {
-            method: 'POST',
-            headers: { 'Authorization': 'Bearer ' + cfg.xaiKey, 'Content-Type': 'application/json', 'X-Correlation-Id': correlationId },
-            body: JSON.stringify(payload),
-            signal: AbortSignal.timeout(timeoutMs)
-          });
-        }
-        let r = await postGrok(grokPayload);
-        if (wantGrokSearch && (r.status === 400 || r.status === 422)) {
-          const retryPayload = {
-            model: grokPayload.model,
-            stream: grokPayload.stream,
-            max_tokens: grokPayload.max_tokens,
-            messages: grokPayload.messages
-          };
-          r = await postGrok(retryPayload);
-        }
-        if (!r.ok) throw new Error('grok_http_' + r.status);
-        const d = await r.json();
-        const text = String((d && d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content) || '').trim();
-        if (!text) throw new Error('grok_empty');
         return {
           leg: leg,
           ok: true,
           status: 'ok',
           timeoutMs: timeoutMs,
-          durationMs: cfg.nowFn() - t0,
-          reply: text,
-          groundingSources: extractGrokCitations(d),
+          durationMs: gRes.durationMs,
+          reply: gRes.text,
+          groundingSources: (gRes.groundingSources || []).map(tagSource),
+          serverSideToolUsage: gRes.serverSideToolUsage || null,
+          grokApi: gRes.grokApi || '',
           model: usedModel
         };
       }
       if (leg === 'browser') {
-        const target = resolveBrowserTargetUrl(spec && typeof spec === 'object' ? spec : {}, prompt);
+        let target = resolveBrowserTargetUrl(spec && typeof spec === 'object' ? spec : {}, prompt);
+        if (target.action === 'skip' && branchOpts.webSearch === true) {
+          const autoUrls = Array.isArray(branchOpts.autoBrowserUrls) ? branchOpts.autoBrowserUrls : [];
+          if (autoUrls[0]) target = { action: 'use', url: autoUrls[0] };
+        }
         if (target.action === 'skip') {
           return {
             leg: 'browser',
@@ -1981,7 +2140,13 @@ function createEdgeApp(overrides) {
         { prompt: query, mode: o.mode || 'CHAT', rawBypass: Boolean(o.rawBypass), maxTokens: o.maxTokens },
         correlationId,
         o.maxTokens,
-        { mode: o.mode || 'CHAT', rawBypass: Boolean(o.rawBypass) }
+        {
+          mode: o.mode || 'CHAT',
+          rawBypass: Boolean(o.rawBypass),
+          webSearch: o.webSearch === true,
+          shapedFactList: o.shapedFactList || [],
+          queryPlan: o.queryPlan || null
+        }
       );
       if (!gem || !gem.ok) throw e;
       return {
@@ -2011,6 +2176,19 @@ function createEdgeApp(overrides) {
     invokeGrokCall: invokeGrokCall,
     invokeGeminiCall: invokeGeminiCall,
     surrealQuery: surrealQuery,
+    isQwenCircuitOpen: function () { return cfg.nowFn() < qwenCircuit.openUntil; },
+    logFn: function (entry) {
+      if (cfg.quietLogs) return;
+      console.log(JSON.stringify(Object.assign({ ts: new Date(cfg.nowFn()).toISOString() }, entry || {})));
+    }
+  });
+
+  const queryPlanner = createQueryPlanner({
+    cfg: cfg,
+    nowFn: cfg.nowFn,
+    invokeGeminiCall: invokeGeminiCall,
+    invokeGrokCall: invokeGrokCall,
+    invokeQwenRaw: invokeQwenRaw,
     isQwenCircuitOpen: function () { return cfg.nowFn() < qwenCircuit.openUntil; }
   });
 
@@ -2049,6 +2227,18 @@ function createEdgeApp(overrides) {
     gpuLifecycle: gpuLifecycle
   });
   comfyRenderRef = comfyRender;
+
+  const runtimeAwareness = createRuntimeAwareness({
+    cfg: cfg,
+    nowFn: cfg.nowFn,
+    surrealQuery: surrealQuery,
+    getComfyStatus: function () { return comfyRender.getStatus(); },
+    getDriveConfigured: function () { return driveSink.isConfigured(); },
+    logFn: function (entry) {
+      if (cfg.quietLogs) return;
+      console.log(JSON.stringify(Object.assign({ ts: new Date(cfg.nowFn()).toISOString() }, entry || {})));
+    }
+  });
 
   const networkStatus = (overrides && overrides.networkStatus) || createNetworkStatus({
     cfg: cfg,
@@ -2198,7 +2388,7 @@ function createEdgeApp(overrides) {
     const now = cfg.nowFn();
     sendJson(res, 200, {
       status: 'ok',
-      version: 'd072',
+      version: 'd074',
       workflows: ['cr'],
       models: buildHealthModels(cfg),
       promptBuilder: promptBuilder.healthSnapshot(),
@@ -3442,6 +3632,8 @@ function createEdgeApp(overrides) {
             shaped: shaped.shaped,
             source: shaped.source,
             fallbackUsed: shaped.fallbackUsed,
+            finishReason: shaped.finishReason || '',
+            truncated: shaped.truncated === true,
             reefWritten: false
           }, correlationId, startedAt, { route: 'shape', fallbackUsed: shaped.fallbackUsed });
         } catch (shapeErr) {
@@ -3451,6 +3643,8 @@ function createEdgeApp(overrides) {
             shaped: localShapeFallback(normalizeReefDomainTerms(rawInput)),
             source: 'local_fallback',
             fallbackUsed: true,
+            finishReason: '',
+            truncated: true,
             reefWritten: false
           }, correlationId, startedAt, { route: 'shape', fallbackUsed: true });
         }
@@ -3794,18 +3988,80 @@ function createEdgeApp(overrides) {
             };
           }
 
-          const branches = await Promise.all(legs.map(function (leg) {
+          let queryPlan = {
+            spellCorrectedQuery: query,
+            craftedQueries: { google: [], x: [], tiktok: [], facebook: [] },
+            plannerProvider: 'none',
+            durationMs: 0
+          };
+          if (webSearch) {
+            try {
+              queryPlan = await queryPlanner.planSearchQueries({
+                userPrompt: query,
+                correlationId: correlationId,
+                webSearch: true
+              });
+            } catch (planErr) {
+              queryPlan.plannerProvider = 'deterministic';
+            }
+          }
+
+          const legCallOpts = {
+            mode: reqMode,
+            rawBypass: rawBypass,
+            webSearch: webSearch,
+            models: fanoutModels,
+            shapedFactList: preQuery.shapedFactList || [],
+            geminiApiMode: geminiApiMode,
+            geminiUseAntigravity: geminiUseAntigravity,
+            queryPlan: queryPlan
+          };
+
+          async function runLegNamed(leg, extra) {
             const spec = (parsed.branches && parsed.branches[leg]) ? parsed.branches[leg] : query;
-            return runSingleLeg(leg, spec, correlationId, explicitTopMaxTokens, {
-              mode: reqMode,
-              rawBypass: rawBypass,
-              webSearch: webSearch,
-              models: fanoutModels,
-              shapedFactList: preQuery.shapedFactList || [],
-              geminiApiMode: geminiApiMode,
-              geminiUseAntigravity: geminiUseAntigravity
+            return runSingleLeg(leg, spec, correlationId, explicitTopMaxTokens, Object.assign({}, legCallOpts, extra || {}));
+          }
+
+          let branches;
+          if (webSearch) {
+            const searchLegs = legs.filter(function (leg) { return leg === 'gemini' || leg === 'grok'; });
+            const laterLegs = legs.filter(function (leg) { return leg === 'qwen' || leg === 'browser'; });
+            const searchBranches = searchLegs.length
+              ? await Promise.all(searchLegs.map(function (leg) { return runLegNamed(leg); }))
+              : [];
+            let collected = [];
+            searchBranches.forEach(function (b) {
+              (b.groundingSources || []).forEach(function (src) { collected.push(src); });
             });
-          }));
+            if (!searchLegs.length && cfg.geminiKey) {
+              try {
+                const scout = await invokeGeminiCall({
+                  prompt: 'Search and return source URLs for: ' + String(queryPlan.spellCorrectedQuery || query),
+                  maxTokens: 512,
+                  timeoutMs: cfg.llmTimeoutMs,
+                  correlationId: correlationId,
+                  webSearch: true,
+                  geminiApiMode: 'generateContent'
+                });
+                collected = collected.concat(scout.groundingSources || []);
+              } catch (scoutErr) {}
+            }
+            collected = dedupeChannelSources(collected);
+            const autoBrowserUrls = pickFetchableSearchUrls(collected, 3);
+            if (!autoBrowserUrls.length && queryPlan.spellCorrectedQuery) {
+              autoBrowserUrls.push('https://www.google.com/search?q=' + encodeURIComponent(queryPlan.spellCorrectedQuery));
+            }
+            const laterBranches = laterLegs.length
+              ? await Promise.all(laterLegs.map(function (leg) {
+                return runLegNamed(leg, { groundingSources: collected, autoBrowserUrls: autoBrowserUrls });
+              }))
+              : [];
+            const byLeg = {};
+            searchBranches.concat(laterBranches).forEach(function (b) { byLeg[b.leg] = b; });
+            branches = legs.map(function (leg) { return byLeg[leg]; }).filter(Boolean);
+          } else {
+            branches = await Promise.all(legs.map(function (leg) { return runLegNamed(leg); }));
+          }
           const stitched = branches.map(function (b) {
             return '[' + b.leg + ':' + b.status + ':' + b.durationMs + 'ms] ' + (b.ok ? b.reply : b.error);
           }).join('\n');
@@ -3827,7 +4083,8 @@ function createEdgeApp(overrides) {
                 rawBypass: rawBypass
               }),
               opts: {
-                skipBrowserAugmentation: parsed.skipBrowserAugmentation === true
+                skipBrowserAugmentation: parsed.skipBrowserAugmentation === true,
+                webSearch: webSearch
               }
             });
           } catch (researchErr) {
@@ -3916,6 +4173,9 @@ function createEdgeApp(overrides) {
             reply: stitched,
             reef: reef,
             webSearch: webSearch,
+            spellCorrectedQuery: queryPlan.spellCorrectedQuery || query,
+            craftedQueries: queryPlan.craftedQueries || { google: [], x: [], tiktok: [], facebook: [] },
+            queryPlan: compactQueryPlan(queryPlan),
             researchAugmentation: researchAugmentation,
             preQuery: compactPreQuery(preQuery),
             geminiApiMode: geminiApiMode,
@@ -3930,12 +4190,84 @@ function createEdgeApp(overrides) {
         }
 
         const allowGeminiFallback = postGate.mode === 'cookie' || parsed.allowGeminiFallback === true;
-        const gw = await callOpenClawWithFallback(query, correlationId, {
+        const queryWebSearch = resolveFanoutWebSearch(parsed, reqMode || 'CHAT');
+        let turnCtx = {
+          shapedFactList: [],
+          retrievalMode: 'matched',
+          runtimeBlock: '',
+          ledgerBlock: '',
+          runtimeState: { ledger_status: 'unavailable' },
+          todayLedger: { ledger_status: 'unavailable', jobs: [], turns: [] }
+        };
+        try {
+          turnCtx = await runtimeAwareness.assembleTurnContext({ query: query, sessionHint: '' });
+        } catch (ctxErr) {
+          turnCtx.runtimeState = { ledger_status: 'unavailable' };
+          turnCtx.todayLedger = { ledger_status: 'unavailable', jobs: [], turns: [] };
+          turnCtx.runtimeBlock = formatRuntimeStateBlock({ ledger_status: 'unavailable', legs: ['Gemini', 'Qwen', 'Grok', 'Browser'] });
+          turnCtx.ledgerBlock = formatTodayLedgerBlock({ ledger_status: 'unavailable' });
+        }
+        let queryPre = { shapedFactList: turnCtx.shapedFactList || [], retrievalMode: turnCtx.retrievalMode || 'matched' };
+        try {
+          const pre = await prequeryFacts.runPreQuery({
+            userPrompt: query,
+            correlationId: correlationId,
+            skipPreQuery: parsed.skipPreQuery === true || (postGate.mode !== 'cookie' && parsed.allowGeminiFallback !== true)
+          });
+          if (pre && Array.isArray(pre.shapedFactList) && pre.shapedFactList.length) {
+            queryPre = pre;
+          } else if (!(queryPre.shapedFactList || []).length && pre && Array.isArray(pre.shapedFactList)) {
+            queryPre.shapedFactList = pre.shapedFactList;
+          }
+        } catch (preErr) {}
+        if (!(queryPre.shapedFactList || []).length && (turnCtx.shapedFactList || []).length) {
+          queryPre.shapedFactList = turnCtx.shapedFactList;
+          queryPre.retrievalMode = turnCtx.retrievalMode;
+        }
+        const factBlock = (queryPre.shapedFactList || []).length
+          ? ('VERIFIED FACTS (shapedFactList — treat as ground truth; never contradict):\n- ' + queryPre.shapedFactList.join('\n- '))
+          : 'VERIFIED FACTS (shapedFactList): none loaded.';
+        let queryPlan = { spellCorrectedQuery: query, craftedQueries: { google: [], x: [], tiktok: [], facebook: [] }, plannerProvider: 'none' };
+        if (queryWebSearch) {
+          try {
+            queryPlan = await queryPlanner.planSearchQueries({
+              userPrompt: query,
+              correlationId: correlationId,
+              webSearch: true
+            });
+          } catch (planErr) {}
+        }
+        const preparedQuery = injectRuntimeContext(query, {
+          runtimeState: turnCtx.runtimeBlock,
+          todayLedger: turnCtx.ledgerBlock,
+          shapedFacts: factBlock
+        });
+        const gw = await callOpenClawWithFallback(preparedQuery, correlationId, {
           mode: reqMode || 'CHAT',
           rawBypass: Boolean(rawBypass),
           maxTokens: explicitTopMaxTokens,
-          allowGeminiFallback: allowGeminiFallback
+          allowGeminiFallback: allowGeminiFallback,
+          webSearch: queryWebSearch,
+          shapedFactList: queryPre.shapedFactList || [],
+          queryPlan: queryPlan
         });
+        let researchAugmentation = { ran: false, reason: queryWebSearch ? 'not_run' : 'web_search_off' };
+        if (queryWebSearch) {
+          try {
+            researchAugmentation = await webResearch.runBrowserResearchAugmentation({
+              mode: reqMode || 'CHAT',
+              userPrompt: queryPlan.spellCorrectedQuery || query,
+              legReturns: [{ leg: gw.fallbackUsed ? 'gemini-fallback' : 'openclaw', ok: true, status: 'ok', reply: gw.reply }],
+              correlationId: correlationId,
+              maxTokens: cloudMaxTokens,
+              timeoutMs: computeLlmTimeoutMs(cloudMaxTokens, cfg.llmTimeoutMs, cfg.llmMaxTimeoutMs, cfg.maxTokensCeiling),
+              shapedFactList: queryPre.shapedFactList || [],
+              opts: { webSearch: true, skipBrowserAugmentation: parsed.skipBrowserAugmentation === true }
+            });
+          } catch (researchErr) {
+            researchAugmentation = { ran: false, reason: 'research_error' };
+          }
+        }
         const branchWrap = [{
           leg: gw.fallbackUsed ? 'gemini-fallback' : 'openclaw',
           ok: true,
@@ -3955,6 +4287,18 @@ function createEdgeApp(overrides) {
           reply: gw.reply,
           fallbackUsed: Boolean(gw.fallbackUsed),
           reef: reef,
+          webSearch: queryWebSearch,
+          spellCorrectedQuery: queryPlan.spellCorrectedQuery || query,
+          craftedQueries: queryPlan.craftedQueries,
+          preQuery: {
+            shapedFactList: queryPre.shapedFactList || [],
+            retrievalMode: queryPre.retrievalMode || turnCtx.retrievalMode || 'matched'
+          },
+          runtimeState: {
+            ledger_status: (turnCtx.todayLedger && turnCtx.todayLedger.ledger_status) || 'unavailable'
+          },
+          todayLedger: turnCtx.todayLedger,
+          researchAugmentation: researchAugmentation,
           qwenCircuit: snapshotQwenCircuit(qwenCircuit, cfg.nowFn())
         }, correlationId, startedAt, { route: 'query', fallbackUsed: Boolean(gw.fallbackUsed), reefCommitted: reef.committed });
       } catch (e) {
@@ -3997,7 +4341,7 @@ if (require.main === module) {
   app.server.listen(app.cfg.port, app.cfg.host, function () {
     console.log(JSON.stringify({
       ts: new Date().toISOString(),
-      msg: 'abby-edge listening (d072)',
+      msg: 'abby-edge listening (d074)',
       host: app.cfg.host,
       port: app.cfg.port,
       workflows: ['cr'],
@@ -4027,6 +4371,8 @@ module.exports = {
   DEFAULT_REEF_CHAT_SYSTEM_PROMPT: DEFAULT_REEF_CHAT_SYSTEM_PROMPT,
   resolveFanoutWebSearch: resolveFanoutWebSearch,
   extractInteractionsText: extractInteractionsText,
+  extractAntigravitySpec: extractAntigravitySpec,
+  extractInteractionsGrounding: extractInteractionsGrounding,
   resolveGeminiApiMode: resolveGeminiApiMode,
   ZERO_HALLUCINATION_TRUTH_GATE: ZERO_HALLUCINATION_TRUTH_GATE,
   isValidModelId: isValidModelId,

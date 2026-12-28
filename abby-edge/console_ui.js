@@ -99,6 +99,7 @@ function buildConsoleHtml(opts) {
     '.citeLink{display:flex;align-items:center;min-height:var(--tap);padding:8px 4px;overflow-wrap:anywhere;word-break:break-word;white-space:normal}\n' +
     '.legCard,.researchCard,.turn{overflow-wrap:anywhere;word-break:break-word}\n' +
     '.sourceList{display:flex;flex-direction:column;gap:4px}\n' +
+    '.sourceRow{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n' +
     '.listenPill{display:inline-flex;align-items:center;min-height:var(--tap);padding:8px 12px;border-radius:999px;border:1px solid var(--line);color:var(--cyan);background:#182131}\n' +
     '.factPills,.searchChips{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n' +
     '.factPill,.searchChip{display:inline-flex;align-items:center;min-height:var(--tap);padding:8px 12px;border-radius:999px;border:1px solid var(--line);color:var(--cyan);background:#182131;text-decoration:none;overflow-wrap:anywhere}\n' +
@@ -225,7 +226,7 @@ function buildConsoleHtml(opts) {
     '<div class="row" id="legPills"></div>\n' +
     '<div class="row" id="presetPills"></div>\n' +
     '<div class="row" id="webSearchPills"></div>\n' +
-    '<p class="caption" id="webSearchCaption">Web Search grounds Gemini and Grok. Non-CHAT and non-CR modes automatically run Google Browser Research and Augmentation after the legs return.</p>\n' +
+    '<p class="caption" id="webSearchCaption">Web Search plans Google, X, TikTok, and Facebook queries, then grounds Gemini and Grok in every mode.</p>\n' +
     '<div class="row" id="geminiOptionPills"></div>\n' +
     '<p class="caption" id="geminiOptionCaption">Gemini Decisions API uses the Interactions endpoint. Antigravity (AG) asks Gemini for a handoff spec, or forwards it live when the bridge URL is configured on claw-vm.</p>\n' +
     '<details id="modelsBar">\n' +
@@ -1163,7 +1164,9 @@ function buildConsoleHtml(opts) {
     '    var pairs = [\n' +
     '      [/\\bmibile\\b/gi, "mobile"], [/\\brealidtic\\b/gi, "realistic"], [/\\bindulin\\b/gi, "insulin"],\n' +
     '      [/\\bladt\\b/gi, "last"], [/\\baccidently\\b/gi, "accidentally"], [/\\bwgen\\b/gi, "when"],\n' +
-    '      [/\\bimdpect\\b/gi, "inspect"], [/\\bwebt\\b/gi, "went"], [/\\bthd\\b/gi, "the"]\n' +
+    '      [/\\bimdpect\\b/gi, "inspect"], [/\\bwebt\\b/gi, "went"], [/\\bthd\\b/gi, "the"],\n' +
+    '      [/\\byour going\\b/gi, "you\'re going"], [/\\bwhat request\\b/gi, "what requests"],\n' +
+    '      [/\\bwhats\\b/gi, "what\'s"], [/\\bcant\\b/gi, "cannot"]\n' +
     '    ];\n' +
     '    pairs.forEach(function (pair) { out = out.replace(pair[0], pair[1]); });\n' +
     '    return out;\n' +
@@ -1264,6 +1267,7 @@ function buildConsoleHtml(opts) {
     '    if (state.mode === "DOCS") state.legs = ["gemini"];\n' +
     '    if (state.mode === "RESEARCH") state.legs = ["grok", "browser"];\n' +
     '    state.webSearch = state.mode !== "CHAT";\n' +
+    '    if (state.mode === "CHAT") state.geminiUseAntigravity = false;\n' +
     '    if ($("maxTokens") && !$("maxTokens").value) $("maxTokens").value = "8192";\n' +
     '    $("autoShape").checked = defaultShaperOn();\n' +
     '    $("autoShape").disabled = shouldBypassShaper();\n' +
@@ -1527,8 +1531,8 @@ function buildConsoleHtml(opts) {
     '    }\n' +
     '    if ($("webSearchCaption")) {\n' +
     '      $("webSearchCaption").textContent = state.webSearch\n' +
-    '        ? "Web Search is on. Gemini and Grok will use live search. Non-CHAT and non-CR modes automatically run Google Browser Research and Augmentation after the legs return."\n' +
-    '        : "Web Search is off. Non-CHAT and non-CR modes automatically run Google Browser Research and Augmentation after the legs return.";\n' +
+    '        ? "Web Search is on. All modes plan Google, X, TikTok, and Facebook queries, then ground Gemini and Grok and run research augmentation."\n' +
+    '        : "Web Search is off. Chat stays ungrounded unless you turn Web Search on.";\n' +
     '    }\n' +
     '    var gemOptHost = $("geminiOptionPills");\n' +
     '    if (gemOptHost) {\n' +
@@ -1577,13 +1581,21 @@ function buildConsoleHtml(opts) {
     '      var url = String((src && (src.url || src.uri)) || "").trim();\n' +
     '      var title = String((src && (src.title || src.query)) || url || "Source");\n' +
     '      if (url) {\n' +
+    '        var row = document.createElement("div");\n' +
+    '        row.className = "sourceRow";\n' +
+    '        var badge = document.createElement("span");\n' +
+    '        badge.className = "badge";\n' +
+    '        var channel = String((src && src.channel) || "google").toLowerCase();\n' +
+    '        badge.textContent = channel === "x" ? "X" : (channel === "tiktok" ? "TikTok" : (channel === "facebook" ? "Facebook" : "Google"));\n' +
     '        var a = document.createElement("a");\n' +
     '        a.className = "citeLink tap";\n' +
     '        a.href = url;\n' +
     '        a.rel = "noreferrer";\n' +
     '        a.target = "_blank";\n' +
     '        a.textContent = title;\n' +
-    '        list.appendChild(a);\n' +
+    '        row.appendChild(badge);\n' +
+    '        row.appendChild(a);\n' +
+    '        list.appendChild(row);\n' +
     '      } else if (title) {\n' +
     '        var p = document.createElement("p");\n' +
     '        p.className = "caption";\n' +
@@ -1594,6 +1606,30 @@ function buildConsoleHtml(opts) {
     '    if (list.childNodes.length) host.appendChild(list);\n' +
     '  }\n' +
     '  function renderFanoutDetails(card, response) {\n' +
+    '    if (response && (response.spellCorrectedQuery || response.craftedQueries)) {\n' +
+    '      var planBox = document.createElement("section");\n' +
+    '      planBox.className = "factCard";\n' +
+    '      var planTitle = document.createElement("h3");\n' +
+    '      planTitle.textContent = "Crafted search queries";\n' +
+    '      planBox.appendChild(planTitle);\n' +
+    '      if (response.spellCorrectedQuery) {\n' +
+    '        var spell = document.createElement("p");\n' +
+    '        spell.className = "caption";\n' +
+    '        spell.textContent = "Spell-corrected: " + String(response.spellCorrectedQuery);\n' +
+    '        planBox.appendChild(spell);\n' +
+    '      }\n' +
+    '      var crafted = response.craftedQueries || {};\n' +
+    '      ["google", "x", "tiktok", "facebook"].forEach(function (channel) {\n' +
+    '        var list = Array.isArray(crafted[channel]) ? crafted[channel] : [];\n' +
+    '        if (!list.length) return;\n' +
+    '        var line = document.createElement("p");\n' +
+    '        line.className = "caption";\n' +
+    '        var label = channel === "x" ? "X" : (channel === "tiktok" ? "TikTok" : (channel === "facebook" ? "Facebook" : "Google"));\n' +
+    '        line.textContent = label + ": " + list.join(" · ");\n' +
+    '        planBox.appendChild(line);\n' +
+    '      });\n' +
+    '      card.appendChild(planBox);\n' +
+    '    }\n' +
     '    var pre = response.preQuery;\n' +
     '    if (pre && Array.isArray(pre.shapedFactList) && pre.shapedFactList.length) {\n' +
     '      var factBox = document.createElement("section");\n' +
@@ -1727,6 +1763,7 @@ function buildConsoleHtml(opts) {
     '      renderFanoutDetails(card, meta.response);\n' +
     '    } else {\n' +
     '      card.appendChild(pre);\n' +
+    '      if (meta && meta.response) renderFanoutDetails(card, meta.response);\n' +
     '    }\n' +
     '    if (meta && meta.imageUrl) {\n' +
     '      var img = document.createElement("img");\n' +
@@ -1813,7 +1850,8 @@ function buildConsoleHtml(opts) {
     '          mode: state.mode,\n' +
     '          rawBypass: rawBypass,\n' +
     '          maxTokens: maxTokens,\n' +
-    '          allowGeminiFallback: true\n' +
+    '          allowGeminiFallback: true,\n' +
+    '          webSearch: state.webSearch === true\n' +
     '        }, true);\n' +
     '        if (q.json && q.json.qwenCircuit) renderQwenCircuit(q.json.qwenCircuit);\n' +
     '        addTurn("Abby reply", (q.json && q.json.reply) || JSON.stringify(q.json), {\n' +
