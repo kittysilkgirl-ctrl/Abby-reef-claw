@@ -1,6 +1,8 @@
 'use strict';
 
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 
 const LIFECYCLE_STATES = {
   STOPPED: 'STOPPED',
@@ -15,6 +17,28 @@ const LIFECYCLE_STATES = {
 const GCP_STOPPED = { TERMINATED: true, STOPPED: true, SUSPENDED: true };
 const GCP_STARTING = { STAGING: true, PROVISIONING: true, REPAIRING: true };
 const GCP_STOPPING = { STOPPING: true, SUSPENDING: true };
+const GCP_LIVE = { RUNNING: true, STAGING: true, PROVISIONING: true, REPAIRING: true };
+
+const DEFAULT_FALLBACK_ZONES = [
+  'europe-west1-d',
+  'europe-west1-c',
+  'europe-west1-b',
+  'europe-west2-a',
+  'europe-west2-b',
+  'europe-west2-c',
+  'europe-north1-a',
+  'europe-north1-b',
+  'europe-north1-c',
+  'europe-west8-b',
+  'europe-west8-c',
+  'europe-west10-b'
+];
+
+const BILLING_SPOT = 'SPOT';
+const BILLING_ONDEMAND = 'STANDARD_ON_DEMAND';
+const MACHINE_TYPE = 'g4-standard-48';
+const ACCELERATOR_TYPE = 'nvidia-rtx-pro-6000';
+const HYPERDISK_TYPE = 'hyperdisk-balanced';
 
 function unknownOutcomeError(detail) {
   const err = new Error('unknown_outcome');
@@ -39,6 +63,205 @@ function mapGcpToLifecycle(gcpStatus, comfyOnline) {
   return LIFECYCLE_STATES.UNKNOWN;
 }
 
+function parseFallbackZones(raw) {
+  const text = String(raw || '').trim();
+  const source = text ? text.split(',') : DEFAULT_FALLBACK_ZONES.slice();
+  const out = [];
+  const seen = {};
+  source.forEach(function (item) {
+    const zone = String(item || '').trim();
+    if (!zone || seen[zone]) return;
+    seen[zone] = true;
+    out.push(zone);
+  });
+  return out.length ? out : DEFAULT_FALLBACK_ZONES.slice();
+}
+
+function regionFromZone(zone) {
+  const raw = String(zone || '');
+  const idx = raw.lastIndexOf('-');
+  if (idx <= 0) return raw;
+  return raw.slice(0, idx);
+}
+
+function parseBoolDefaultTrue(value) {
+  if (value === undefined || value === null || value === '') return true;
+  if (value === false || value === 0) return false;
+  const raw = String(value).trim().toLowerCase();
+  if (raw === 'false' || raw === '0' || raw === 'no' || raw === 'off') return false;
+  return true;
+}
+
+function collectErrorText(body) {
+  if (!body) return '';
+  if (typeof body === 'string') return body;
+  const parts = [];
+  if (body.error) {
+    if (typeof body.error === 'string') parts.push(body.error);
+    if (body.error.message) parts.push(String(body.error.message));
+    if (Array.isArray(body.error.errors)) {
+      body.error.errors.forEach(function (item) {
+        if (!item) return;
+        if (item.reason) parts.push(String(item.reason));
+        if (item.code) parts.push(String(item.code));
+        if (item.message) parts.push(String(item.message));
+      });
+    }
+  }
+  if (body.message) parts.push(String(body.message));
+  if (Array.isArray(body.errors)) {
+    body.errors.forEach(function (item) {
+      if (!item) return;
+      if (item.code) parts.push(String(item.code));
+      if (item.message) parts.push(String(item.message));
+    });
+  }
+  try { parts.push(JSON.stringify(body)); } catch (e) {}
+  return parts.join(' ');
+}
+
+function isCapacityError(status, body) {
+  const text = collectErrorText(body).toUpperCase();
+  if (text.indexOf('ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS') !== -1) return true;
+  if (text.indexOf('ZONE_RESOURCE_POOL_EXHAUSTED') !== -1) return true;
+  if (text.indexOf('RESOURCE_POOL_EXHAUSTED') !== -1) return true;
+  if (Number(status) === 503 && (text.indexOf('CAPACITY') !== -1 || text.indexOf('EXHAUST') !== -1 || text.indexOf('STOCKOUT') !== -1)) {
+    return true;
+  }
+  return false;
+}
+
+function capacityError(status, body, zone, billingTier) {
+  const err = new Error('zone_capacity_exhausted');
+  err.status = 503;
+  err.capacity = true;
+  err.gcpStatus = status;
+  err.zone = zone;
+  err.billingTier = billingTier;
+  err.detail = collectErrorText(body).slice(0, 400);
+  return err;
+}
+
+function extractInstanceIp(instance) {
+  const nics = instance && Array.isArray(instance.networkInterfaces) ? instance.networkInterfaces : [];
+  for (let i = 0; i < nics.length; i += 1) {
+    const nic = nics[i] || {};
+    const access = Array.isArray(nic.accessConfigs) ? nic.accessConfigs : [];
+    if (nic.networkIP) return String(nic.networkIP);
+    if (access[0] && access[0].natIP) return String(access[0].natIP);
+  }
+  return '';
+}
+
+function billingTierFromInstance(instance, odName) {
+  const name = String((instance && instance.name) || '');
+  if (odName && name === odName) return BILLING_ONDEMAND;
+  const model = String((instance && instance.scheduling && instance.scheduling.provisioningModel) || '').toUpperCase();
+  if (model === 'STANDARD') return BILLING_ONDEMAND;
+  return BILLING_SPOT;
+}
+
+function snapshotResourceUrl(project, snapshotName) {
+  return 'projects/' + project + '/global/snapshots/' + snapshotName;
+}
+
+function hyperdiskTypeUrl(zone) {
+  return 'zones/' + zone + '/diskTypes/' + HYPERDISK_TYPE;
+}
+
+function selectGoldenSnapshots(items, prefix) {
+  const ready = (Array.isArray(items) ? items : []).filter(function (snap) {
+    const name = String((snap && snap.name) || '');
+    const status = String((snap && snap.status) || '').toUpperCase();
+    return name.indexOf(prefix) === 0 && status === 'READY';
+  });
+  ready.sort(function (a, b) {
+    return String(b.creationTimestamp || '').localeCompare(String(a.creationTimestamp || ''));
+  });
+  if (!ready.length) return { boot: null, data: [] };
+  let boot = ready.filter(function (snap) {
+    return String(snap.name || '').toLowerCase().indexOf('boot') !== -1;
+  })[0] || ready[0];
+  const bootStamp = String(boot.creationTimestamp || '');
+  const data = ready.filter(function (snap) {
+    if (snap.name === boot.name) return false;
+    const name = String(snap.name || '').toLowerCase();
+    if (name.indexOf('data') === -1 && name.indexOf('disk') === -1) return false;
+    if (bootStamp && String(snap.creationTimestamp || '') !== bootStamp) {
+      return String(snap.creationTimestamp || '') >= bootStamp.slice(0, 10);
+    }
+    return true;
+  });
+  return { boot: boot, data: data };
+}
+
+function buildHyperdiskInsertPayload(opts) {
+  const o = opts || {};
+  const project = String(o.project || '');
+  const zone = String(o.zone || '');
+  const name = String(o.name || '');
+  const billingTier = o.billingTier === BILLING_ONDEMAND ? BILLING_ONDEMAND : BILLING_SPOT;
+  const bootSnap = String(o.bootSnapshot || '');
+  const dataSnaps = Array.isArray(o.dataSnapshots) ? o.dataSnapshots : [];
+  const network = String(o.network || 'global/networks/default');
+  const subnetName = String(o.subnetName || '');
+  const region = regionFromZone(zone);
+  const disks = [{
+    boot: true,
+    autoDelete: true,
+    type: 'PERSISTENT',
+    initializeParams: {
+      sourceSnapshot: snapshotResourceUrl(project, bootSnap),
+      diskType: hyperdiskTypeUrl(zone)
+    }
+  }];
+  dataSnaps.forEach(function (snapName, idx) {
+    disks.push({
+      boot: false,
+      autoDelete: true,
+      type: 'PERSISTENT',
+      deviceName: 'data-' + (idx + 1),
+      initializeParams: {
+        sourceSnapshot: snapshotResourceUrl(project, snapName),
+        diskType: hyperdiskTypeUrl(zone)
+      }
+    });
+  });
+  const nic = { network: network };
+  if (subnetName) {
+    nic.subnetwork = 'projects/' + project + '/regions/' + region + '/subnetworks/' + subnetName;
+  }
+  const scheduling = billingTier === BILLING_ONDEMAND
+    ? { provisioningModel: 'STANDARD', onHostMaintenance: 'TERMINATE', automaticRestart: false }
+    : { provisioningModel: 'SPOT', instanceTerminationAction: 'STOP', onHostMaintenance: 'TERMINATE' };
+  return {
+    name: name,
+    machineType: 'zones/' + zone + '/machineTypes/' + MACHINE_TYPE,
+    scheduling: scheduling,
+    disks: disks,
+    networkInterfaces: [nic],
+    guestAccelerators: [{
+      acceleratorType: 'zones/' + zone + '/acceleratorTypes/' + ACCELERATOR_TYPE,
+      acceleratorCount: 1
+    }]
+  };
+}
+
+function rewriteGpuServiceUrl(url, activeIp) {
+  const raw = String(url || '');
+  const ip = String(activeIp || '');
+  if (!raw || !ip) return raw.replace(/\/+$/, '');
+  try {
+    const parsed = new URL(raw);
+    const host = String(parsed.hostname || '');
+    if (host === 'comfy-render-1' || host === 'comfy-render-1-od' || host.indexOf('comfy-render-1') === 0) {
+      parsed.hostname = ip;
+      return parsed.toString().replace(/\/+$/, '');
+    }
+  } catch (e) {}
+  return raw.replace(/\/+$/, '');
+}
+
 function createGpuLifecycle(deps) {
   const d = deps || {};
   const cfg = d.cfg || {};
@@ -49,8 +272,9 @@ function createGpuLifecycle(deps) {
   const logFn = typeof d.logFn === 'function' ? d.logFn : function () {};
 
   const project = String(cfg.gcpProject || 'heroic-grove-515423-t1');
-  const zone = String(cfg.gcpZone || 'europe-west1-b');
+  const defaultZone = String(cfg.gcpZone || 'europe-west1-b');
   const vmName = String(cfg.gcpVmName || 'comfy-render-1');
+  const odVmName = vmName + '-od';
   const metadataUrl = String(cfg.gcpMetadataTokenUrl || 'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token');
   const computeBase = String(cfg.gcpComputeBase || 'https://compute.googleapis.com/compute/v1').replace(/\/+$/, '');
   const cooldownMs = Number(cfg.gpuIdleCooldownMs) > 0 ? Number(cfg.gpuIdleCooldownMs) : 900000;
@@ -58,9 +282,15 @@ function createGpuLifecycle(deps) {
   const wakePollMs = Number(cfg.gpuWakePollMs) > 0 ? Number(cfg.gpuWakePollMs) : 2000;
   const idlePollMs = Number(cfg.gpuIdlePollMs) > 0 ? Number(cfg.gpuIdlePollMs) : 15000;
   const gcpTimeoutMs = Number(cfg.gcpTimeoutMs) > 0 ? Number(cfg.gcpTimeoutMs) : 4000;
-  const comfyUrl = String(cfg.comfyRenderUrl || '').replace(/\/+$/, '');
-  const gpuModeUrl = String(cfg.gpuModeDaemonUrl || '').replace(/\/+$/, '');
-  const hemmingwayHealthUrl = String(cfg.hemmingwayHealthUrl || '').replace(/\/+$/, '');
+  const fallbackZones = parseFallbackZones(cfg.comfyFallbackZones);
+  const allowOndemand = parseBoolDefaultTrue(cfg.comfyAllowOndemandFallback);
+  const snapshotPrefix = String(cfg.comfyGoldenSnapshotPrefix || 'comfy-render-golden-snap');
+  const comfyNetwork = String(cfg.comfyNetwork || 'global/networks/default');
+  const comfySubnetName = String(cfg.comfySubnetName || '');
+  const runtimeStateFile = String(cfg.gpuRuntimeStateFile || '');
+  const configuredComfyUrl = String(cfg.comfyRenderUrl || '').replace(/\/+$/, '');
+  const configuredGpuModeUrl = String(cfg.gpuModeDaemonUrl || '').replace(/\/+$/, '');
+  const configuredHemmingwayHealthUrl = String(cfg.hemmingwayHealthUrl || '').replace(/\/+$/, '');
   const hemmingwayApiKey = String(cfg.hemmingwayApiKey || '');
   const gpuFetchFn = typeof d.gpuFetch === 'function' ? d.gpuFetch : fetchFn;
 
@@ -78,16 +308,82 @@ function createGpuLifecycle(deps) {
   const wakeJobs = new Map();
   const idempotency = new Map();
 
-  function instanceUrl(suffix) {
+  let runtimeState = {
+    activeZone: defaultZone,
+    activeInstanceName: vmName,
+    activeIp: '',
+    billingTier: BILLING_SPOT,
+    lastKnownZone: defaultZone
+  };
+
+  function loadRuntimeState() {
+    if (!runtimeStateFile) return;
+    try {
+      const raw = fs.readFileSync(runtimeStateFile, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        runtimeState.activeZone = String(parsed.activeZone || runtimeState.activeZone);
+        runtimeState.activeInstanceName = String(parsed.activeInstanceName || runtimeState.activeInstanceName);
+        runtimeState.activeIp = String(parsed.activeIp || '');
+        runtimeState.billingTier = parsed.billingTier === BILLING_ONDEMAND ? BILLING_ONDEMAND : BILLING_SPOT;
+        runtimeState.lastKnownZone = String(parsed.lastKnownZone || runtimeState.activeZone);
+      }
+    } catch (e) {}
+  }
+
+  function persistRuntimeState() {
+    if (!runtimeStateFile) return;
+    try {
+      fs.mkdirSync(path.dirname(runtimeStateFile), { recursive: true });
+      const tmp = runtimeStateFile + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(runtimeState), { mode: 0o600 });
+      fs.renameSync(tmp, runtimeStateFile);
+    } catch (e) {}
+  }
+
+  loadRuntimeState();
+
+  function currentComfyUrl() {
+    return rewriteGpuServiceUrl(configuredComfyUrl, runtimeState.activeIp) || configuredComfyUrl;
+  }
+
+  function currentGpuModeUrl() {
+    return rewriteGpuServiceUrl(configuredGpuModeUrl, runtimeState.activeIp) || configuredGpuModeUrl;
+  }
+
+  function currentHemmingwayHealthUrl() {
+    return rewriteGpuServiceUrl(configuredHemmingwayHealthUrl, runtimeState.activeIp) || configuredHemmingwayHealthUrl;
+  }
+
+  function adoptInstance(zone, instance, billingTier) {
+    runtimeState.activeZone = zone;
+    runtimeState.activeInstanceName = String((instance && instance.name) || runtimeState.activeInstanceName);
+    runtimeState.activeIp = extractInstanceIp(instance) || runtimeState.activeIp;
+    runtimeState.billingTier = billingTier || billingTierFromInstance(instance, odVmName);
+    runtimeState.lastKnownZone = zone;
+    persistRuntimeState();
+  }
+
+  function instanceUrl(zone, name, suffix) {
     return computeBase + '/projects/' + encodeURIComponent(project)
       + '/zones/' + encodeURIComponent(zone)
-      + '/instances/' + encodeURIComponent(vmName)
+      + '/instances/' + encodeURIComponent(name)
       + (suffix || '');
+  }
+
+  function zoneInstancesUrl(zone) {
+    return computeBase + '/projects/' + encodeURIComponent(project)
+      + '/zones/' + encodeURIComponent(zone)
+      + '/instances';
+  }
+
+  function snapshotsUrl() {
+    return computeBase + '/projects/' + encodeURIComponent(project) + '/global/snapshots';
   }
 
   let cachedGpuMode = 'unknown';
   let cachedHemmingwayHealthy = false;
-  let cachedHemmingwayConfigured = Boolean(hemmingwayHealthUrl || cfg.hemmingwayVllmUrl);
+  let cachedHemmingwayConfigured = Boolean(configuredHemmingwayHealthUrl || cfg.hemmingwayVllmUrl);
 
   function snapshot() {
     const remainingMs = cooldownDeadline > nowFn() ? (cooldownDeadline - nowFn()) : 0;
@@ -99,7 +395,11 @@ function createGpuLifecycle(deps) {
       last_error: lastError || undefined,
       gpuMode: cachedGpuMode,
       hemmingwayConfigured: cachedHemmingwayConfigured,
-      hemmingwayHealthy: cachedHemmingwayHealthy
+      hemmingwayHealthy: cachedHemmingwayHealthy,
+      activeZone: runtimeState.activeZone,
+      activeInstanceName: runtimeState.activeInstanceName,
+      activeIp: runtimeState.activeIp,
+      billingTier: runtimeState.billingTier
     };
   }
 
@@ -160,40 +460,165 @@ function createGpuLifecycle(deps) {
     return tokenCache.accessToken;
   }
 
-  async function gcpRequest(method, suffix) {
+  async function readBody(res) {
+    try {
+      return await res.json();
+    } catch (e) {
+      return {};
+    }
+  }
+
+  async function gcpCall(method, url, bodyObj) {
     const token = await fetchMetadataToken();
+    const headers = {
+      Authorization: 'Bearer ' + token,
+      Accept: 'application/json'
+    };
+    const opts = {
+      method: method,
+      headers: headers,
+      signal: AbortSignal.timeout(gcpTimeoutMs)
+    };
+    if (bodyObj !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(bodyObj);
+    }
     let res;
     try {
-      res = await fetchFn(instanceUrl(suffix), {
-        method: method,
-        headers: {
-          Authorization: 'Bearer ' + token,
-          Accept: 'application/json'
-        },
-        signal: AbortSignal.timeout(gcpTimeoutMs)
-      });
+      res = await fetchFn(url, opts);
     } catch (e) {
       throw unknownOutcomeError('gcp_compute_unreachable');
     }
-    if (res.status >= 500) throw unknownOutcomeError('gcp_compute_5xx');
-    return res;
+    const body = await readBody(res);
+    return { res: res, status: res.status, ok: res.ok, body: body };
+  }
+
+  async function gcpRequest(method, suffix) {
+    const zone = runtimeState.activeZone || defaultZone;
+    const name = runtimeState.activeInstanceName || vmName;
+    const result = await gcpCall(method, instanceUrl(zone, name, suffix));
+    if (result.status >= 500 && !isCapacityError(result.status, result.body)) {
+      throw unknownOutcomeError('gcp_compute_5xx');
+    }
+    return {
+      ok: result.ok,
+      status: result.status,
+      json: async function () { return result.body; }
+    };
+  }
+
+  function scanZones() {
+    const zones = [];
+    const seen = {};
+    [runtimeState.lastKnownZone, runtimeState.activeZone, defaultZone].concat(fallbackZones).forEach(function (zone) {
+      const z = String(zone || '').trim();
+      if (!z || seen[z]) return;
+      seen[z] = true;
+      zones.push(z);
+    });
+    return zones;
+  }
+
+  async function getInstance(zone, name) {
+    const result = await gcpCall('GET', instanceUrl(zone, name, ''));
+    if (result.status === 404) return null;
+    if (result.status >= 500 && !isCapacityError(result.status, result.body)) {
+      throw unknownOutcomeError('gcp_compute_5xx');
+    }
+    if (!result.ok) return null;
+    return result.body || null;
+  }
+
+  async function listLiveGpuInstances() {
+    const zones = scanZones();
+    const names = [vmName, odVmName];
+    const found = [];
+    const jobs = [];
+    zones.forEach(function (zone) {
+      names.forEach(function (name) {
+        jobs.push((async function () {
+          try {
+            const inst = await getInstance(zone, name);
+            if (!inst) return;
+            const status = String(inst.status || '').toUpperCase();
+            found.push({
+              zone: zone,
+              name: name,
+              instance: inst,
+              status: status,
+              billingTier: billingTierFromInstance(inst, odVmName)
+            });
+          } catch (e) {
+            if (e && e.outcome === 'unknown') throw e;
+          }
+        })());
+      });
+    });
+    await Promise.all(jobs);
+    return found;
+  }
+
+  async function stopNamedInstance(zone, name) {
+    const result = await gcpCall('POST', instanceUrl(zone, name, '/stop'));
+    if (result.status >= 500 && !isCapacityError(result.status, result.body)) {
+      throw unknownOutcomeError('gcp_stop_5xx');
+    }
+    return result;
+  }
+
+  async function enforceSingleRunningGuard(live) {
+    const running = (live || []).filter(function (item) {
+      return GCP_LIVE[item.status];
+    });
+    if (running.length <= 1) return running[0] || null;
+    running.sort(function (a, b) {
+      if (a.zone === runtimeState.lastKnownZone && b.zone !== runtimeState.lastKnownZone) return -1;
+      if (b.zone === runtimeState.lastKnownZone && a.zone !== runtimeState.lastKnownZone) return 1;
+      if (a.status === 'RUNNING' && b.status !== 'RUNNING') return -1;
+      if (b.status === 'RUNNING' && a.status !== 'RUNNING') return 1;
+      return 0;
+    });
+    const keeper = running[0];
+    for (let i = 1; i < running.length; i += 1) {
+      try {
+        await stopNamedInstance(running[i].zone, running[i].name);
+      } catch (e) {
+        logFn({ msg: 'gpu_duplicate_stop_failed', zone: running[i].zone, name: running[i].name });
+      }
+    }
+    return keeper;
+  }
+
+  async function discoverRunning() {
+    const live = await listLiveGpuInstances();
+    const keeper = await enforceSingleRunningGuard(live);
+    if (!keeper) return null;
+    adoptInstance(keeper.zone, keeper.instance, keeper.billingTier);
+    gcpStatus = keeper.status;
+    if (keeper.status === 'RUNNING') {
+      const comfy = await probeComfy();
+      setState(comfy.online ? LIFECYCLE_STATES.ONLINE : LIFECYCLE_STATES.STARTING);
+    } else {
+      setState(LIFECYCLE_STATES.STARTING);
+    }
+    lastError = '';
+    return keeper;
   }
 
   async function refreshGcpStatus() {
     try {
-      const res = await gcpRequest('GET', '');
-      if (res.status === 404) {
+      const adopted = await discoverRunning();
+      if (adopted) return gcpStatus;
+      const zone = runtimeState.activeZone || defaultZone;
+      const name = runtimeState.activeInstanceName || vmName;
+      const inst = await getInstance(zone, name);
+      if (!inst) {
         gcpStatus = 'UNKNOWN';
         lastError = 'gcp_instance_not_found';
         return gcpStatus;
       }
-      if (!res.ok) {
-        gcpStatus = 'UNKNOWN';
-        lastError = 'gcp_status_http_' + res.status;
-        return gcpStatus;
-      }
-      const body = await res.json();
-      gcpStatus = String((body && body.status) || 'UNKNOWN').toUpperCase();
+      gcpStatus = String(inst.status || 'UNKNOWN').toUpperCase();
+      if (inst) adoptInstance(zone, inst, billingTierFromInstance(inst, odVmName));
       lastError = '';
       return gcpStatus;
     } catch (e) {
@@ -215,9 +640,10 @@ function createGpuLifecycle(deps) {
   }
 
   async function probeHemmingway() {
-    if (!hemmingwayHealthUrl) return { online: false };
+    const healthUrl = currentHemmingwayHealthUrl();
+    if (!healthUrl) return { online: false };
     try {
-      const res = await gpuFetchFn(hemmingwayHealthUrl, {
+      const res = await gpuFetchFn(healthUrl, {
         method: 'GET',
         headers: gpuAuthHeaders(),
         signal: AbortSignal.timeout(3000)
@@ -229,9 +655,10 @@ function createGpuLifecycle(deps) {
   }
 
   async function probeGpuModeDaemon() {
-    if (!gpuModeUrl) return { online: false, status: null };
+    const modeUrl = currentGpuModeUrl();
+    if (!modeUrl) return { online: false, status: null };
     try {
-      const res = await gpuFetchFn(gpuModeUrl + '/status', {
+      const res = await gpuFetchFn(modeUrl + '/status', {
         method: 'GET',
         headers: gpuAuthHeaders(),
         signal: AbortSignal.timeout(3000)
@@ -258,6 +685,7 @@ function createGpuLifecycle(deps) {
   }
 
   async function probeComfy() {
+    const comfyUrl = currentComfyUrl();
     if (!comfyUrl) return { online: false, queue_running: 0, queue_pending: 0 };
     try {
       const timeout = { signal: AbortSignal.timeout(3000) };
@@ -312,34 +740,233 @@ function createGpuLifecycle(deps) {
     return snapshot();
   }
 
-  async function startVmIdempotent() {
-    await refreshGcpStatus();
-    if (gcpStatus === 'RUNNING' || GCP_STARTING[gcpStatus]) {
-      if (gcpStatus === 'RUNNING') {
-        const comfy = await probeComfy();
-        setState(comfy.online ? LIFECYCLE_STATES.ONLINE : LIFECYCLE_STATES.STARTING);
-      } else {
-        setState(LIFECYCLE_STATES.STARTING);
+  function emitWakeAttempt(phase, extra) {
+    emitSseEvent('WAKING_GPU', Object.assign({
+      phase: phase,
+      lifecycle_state: lifecycleState,
+      zone: runtimeState.activeZone,
+      billingTier: runtimeState.billingTier,
+      activeInstanceName: runtimeState.activeInstanceName
+    }, extra || {}));
+  }
+
+  async function resolveGoldenSnapshots() {
+    const result = await gcpCall('GET', snapshotsUrl());
+    if (result.status >= 500) throw unknownOutcomeError('gcp_snapshots_5xx');
+    const items = result.body && Array.isArray(result.body.items) ? result.body.items : [];
+    const selected = selectGoldenSnapshots(items, snapshotPrefix);
+    if (!selected.boot) {
+      const err = new Error('golden_snapshot_missing');
+      err.status = 503;
+      throw err;
+    }
+    return selected;
+  }
+
+  async function startNamedInstance(zone, name, billingTier) {
+    emitWakeAttempt('attempting', {
+      zone: zone,
+      billingTier: billingTier,
+      instance: name,
+      action: 'start'
+    });
+    const result = await gcpCall('POST', instanceUrl(zone, name, '/start'));
+    if (isCapacityError(result.status, result.body)) {
+      emitWakeAttempt('failover', {
+        zone: zone,
+        billingTier: billingTier,
+        instance: name,
+        reason: 'ZONE_RESOURCE_POOL_EXHAUSTED',
+        action: 'start'
+      });
+      throw capacityError(result.status, result.body, zone, billingTier);
+    }
+    if (result.status >= 500) throw unknownOutcomeError('gcp_start_5xx');
+    if (result.status === 409 || result.status === 400) {
+      const inst = await getInstance(zone, name);
+      if (inst && GCP_LIVE[String(inst.status || '').toUpperCase()]) {
+        adoptInstance(zone, inst, billingTier);
+        gcpStatus = String(inst.status || 'STAGING').toUpperCase();
+        return { started: false, gcp_status: gcpStatus };
       }
-      return { started: false, gcp_status: gcpStatus };
+    }
+    if (!result.ok && result.status !== 200) {
+      const err = new Error('gcp_start_failed');
+      err.status = 502;
+      throw err;
+    }
+    const inst = await getInstance(zone, name);
+    adoptInstance(zone, inst || { name: name }, billingTier);
+    gcpStatus = 'STAGING';
+    setState(LIFECYCLE_STATES.STARTING);
+    return { started: true, gcp_status: gcpStatus };
+  }
+
+  async function insertNamedInstance(zone, name, billingTier) {
+    const snaps = await resolveGoldenSnapshots();
+    const payload = buildHyperdiskInsertPayload({
+      project: project,
+      zone: zone,
+      name: name,
+      billingTier: billingTier,
+      bootSnapshot: snaps.boot.name,
+      dataSnapshots: snaps.data.map(function (snap) { return snap.name; }),
+      network: comfyNetwork,
+      subnetName: comfySubnetName
+    });
+    emitWakeAttempt('attempting', {
+      zone: zone,
+      billingTier: billingTier,
+      instance: name,
+      action: 'insert'
+    });
+    const result = await gcpCall('POST', zoneInstancesUrl(zone), payload);
+    if (isCapacityError(result.status, result.body)) {
+      emitWakeAttempt('failover', {
+        zone: zone,
+        billingTier: billingTier,
+        instance: name,
+        reason: 'ZONE_RESOURCE_POOL_EXHAUSTED',
+        action: 'insert'
+      });
+      throw capacityError(result.status, result.body, zone, billingTier);
+    }
+    if (result.status >= 500) throw unknownOutcomeError('gcp_insert_5xx');
+    if (result.status === 409) {
+      const inst = await getInstance(zone, name);
+      if (inst) {
+        const status = String(inst.status || '').toUpperCase();
+        if (GCP_LIVE[status]) {
+          adoptInstance(zone, inst, billingTier);
+          gcpStatus = status;
+          return { started: false, gcp_status: gcpStatus };
+        }
+        if (GCP_STOPPED[status]) {
+          return startNamedInstance(zone, name, billingTier);
+        }
+      }
+    }
+    if (!result.ok && result.status !== 200) {
+      const err = new Error('gcp_insert_failed');
+      err.status = 502;
+      throw err;
+    }
+    adoptInstance(zone, { name: name }, billingTier);
+    gcpStatus = 'STAGING';
+    setState(LIFECYCLE_STATES.STARTING);
+    return { started: true, gcp_status: gcpStatus };
+  }
+
+  async function tryZone(zone, billingTier, instanceName) {
+    const existing = await getInstance(zone, instanceName);
+    if (existing) {
+      const status = String(existing.status || '').toUpperCase();
+      if (GCP_LIVE[status]) {
+        adoptInstance(zone, existing, billingTier);
+        gcpStatus = status;
+        return { started: false, gcp_status: gcpStatus };
+      }
+      if (GCP_STOPPED[status] || GCP_STOPPING[status]) {
+        return startNamedInstance(zone, instanceName, billingTier);
+      }
+    }
+    return insertNamedInstance(zone, instanceName, billingTier);
+  }
+
+  async function runSpotFailover(skipZone) {
+    let lastCapacity = null;
+    for (let i = 0; i < fallbackZones.length; i += 1) {
+      const zone = fallbackZones[i];
+      if (skipZone && zone === skipZone) continue;
+      try {
+        const result = await tryZone(zone, BILLING_SPOT, vmName);
+        emitWakeAttempt('online_pending', {
+          zone: zone,
+          billingTier: BILLING_SPOT,
+          instance: vmName,
+          winner: true
+        });
+        return result;
+      } catch (e) {
+        if (e && e.capacity) {
+          lastCapacity = e;
+          continue;
+        }
+        throw e;
+      }
+    }
+    if (lastCapacity) throw lastCapacity;
+    const err = new Error('spot_zones_exhausted');
+    err.status = 503;
+    err.capacity = true;
+    throw err;
+  }
+
+  async function runOndemandFallback() {
+    let lastCapacity = null;
+    for (let i = 0; i < fallbackZones.length; i += 1) {
+      const zone = fallbackZones[i];
+      try {
+        const result = await tryZone(zone, BILLING_ONDEMAND, odVmName);
+        emitWakeAttempt('online_pending', {
+          zone: zone,
+          billingTier: BILLING_ONDEMAND,
+          instance: odVmName,
+          winner: true
+        });
+        return result;
+      } catch (e) {
+        if (e && e.capacity) {
+          lastCapacity = e;
+          continue;
+        }
+        throw e;
+      }
+    }
+    if (lastCapacity) throw lastCapacity;
+    const err = new Error('ondemand_zones_exhausted');
+    err.status = 503;
+    throw err;
+  }
+
+  async function startVmIdempotent() {
+    const adopted = await discoverRunning();
+    if (adopted) {
+      return { started: false, gcp_status: gcpStatus, adopted: true };
     }
     if (startInFlight) return startInFlight;
     startInFlight = (async function () {
       setState(LIFECYCLE_STATES.STARTING);
-      const res = await gcpRequest('POST', '/start');
-      if (res.status === 409 || res.status === 400) {
-        await refreshGcpStatus();
-        return { started: false, gcp_status: gcpStatus };
+      const lastZone = runtimeState.lastKnownZone || runtimeState.activeZone || defaultZone;
+      try {
+        const existing = await getInstance(lastZone, vmName);
+        if (existing && GCP_STOPPED[String(existing.status || '').toUpperCase()]) {
+          try {
+            return await startNamedInstance(lastZone, vmName, BILLING_SPOT);
+          } catch (e) {
+            if (!(e && e.capacity)) throw e;
+          }
+        } else if (existing && GCP_LIVE[String(existing.status || '').toUpperCase()]) {
+          adoptInstance(lastZone, existing, BILLING_SPOT);
+          gcpStatus = String(existing.status).toUpperCase();
+          return { started: false, gcp_status: gcpStatus };
+        }
+        try {
+          return await runSpotFailover(existing ? lastZone : '');
+        } catch (e) {
+          if (!(e && e.capacity)) throw e;
+          if (!allowOndemand) throw e;
+          emitWakeAttempt('tier2', {
+            reason: 'all_eu_spot_zones_exhausted',
+            billingTier: BILLING_ONDEMAND
+          });
+          return await runOndemandFallback();
+        }
+      } catch (e) {
+        setState(LIFECYCLE_STATES.ERROR);
+        lastError = String((e && e.message) || 'wake_failed');
+        throw e;
       }
-      if (!res.ok && res.status !== 200) {
-        if (res.status >= 500) throw unknownOutcomeError('gcp_start_5xx');
-        const err = new Error('gcp_start_failed');
-        err.status = 502;
-        throw err;
-      }
-      gcpStatus = 'STAGING';
-      setState(LIFECYCLE_STATES.STARTING);
-      return { started: true, gcp_status: gcpStatus };
     })();
     try {
       return await startInFlight;
@@ -399,7 +1026,9 @@ function createGpuLifecycle(deps) {
           phase: 'dispatched',
           wake_id: job.wakeId,
           prompt_id: result && result.prompt_id,
-          lifecycle_state: lifecycleState
+          lifecycle_state: lifecycleState,
+          zone: runtimeState.activeZone,
+          billingTier: runtimeState.billingTier
         });
       } catch (e) {
         if (record) {
@@ -422,7 +1051,9 @@ function createGpuLifecycle(deps) {
       emitSseEvent('WAKING_GPU', {
         phase: 'starting',
         lifecycle_state: LIFECYCLE_STATES.STARTING,
-        pending_wake_jobs: pendingWakeJobs.length
+        pending_wake_jobs: pendingWakeJobs.length,
+        zone: runtimeState.activeZone,
+        billingTier: runtimeState.billingTier
       });
       await startVmIdempotent();
       const ready = await waitForComfyOnline();
@@ -441,7 +1072,10 @@ function createGpuLifecycle(deps) {
       emitSseEvent('WAKING_GPU', {
         phase: 'online',
         lifecycle_state: LIFECYCLE_STATES.ONLINE,
-        pending_wake_jobs: pendingWakeJobs.length
+        pending_wake_jobs: pendingWakeJobs.length,
+        zone: runtimeState.activeZone,
+        billingTier: runtimeState.billingTier,
+        activeInstanceName: runtimeState.activeInstanceName
       });
       await dispatchPendingJobs();
       noteActivity();
@@ -506,26 +1140,53 @@ function createGpuLifecycle(deps) {
     await sleepInternal({ force: false, source: 'idle_cooldown' });
   }
 
+  async function findStopTargets() {
+    const live = await listLiveGpuInstances();
+    const targets = live.filter(function (item) {
+      return GCP_LIVE[item.status] || GCP_STARTING[item.status] || item.status === 'RUNNING';
+    });
+    if (targets.length) return targets;
+    const zone = runtimeState.activeZone || defaultZone;
+    const name = runtimeState.activeInstanceName || vmName;
+    const inst = await getInstance(zone, name);
+    if (inst) {
+      return [{
+        zone: zone,
+        name: name,
+        instance: inst,
+        status: String(inst.status || '').toUpperCase(),
+        billingTier: billingTierFromInstance(inst, odVmName)
+      }];
+    }
+    return [];
+  }
+
   async function stopVmIdempotent() {
-    await refreshGcpStatus();
-    if (GCP_STOPPED[gcpStatus] || GCP_STOPPING[gcpStatus]) {
-      setState(GCP_STOPPED[gcpStatus] ? LIFECYCLE_STATES.STOPPED : LIFECYCLE_STATES.STOPPING);
+    const targets = await findStopTargets();
+    const active = targets.filter(function (item) {
+      return !GCP_STOPPED[item.status] && !GCP_STOPPING[item.status];
+    });
+    if (!active.length) {
+      const anyStopping = targets.some(function (item) { return GCP_STOPPING[item.status]; });
+      gcpStatus = anyStopping ? 'STOPPING' : 'TERMINATED';
+      setState(anyStopping ? LIFECYCLE_STATES.STOPPING : LIFECYCLE_STATES.STOPPED);
       return { stopped: false, gcp_status: gcpStatus };
     }
     if (stopInFlight) return stopInFlight;
     stopInFlight = (async function () {
       setState(LIFECYCLE_STATES.STOPPING);
       clearCooldown();
-      const res = await gcpRequest('POST', '/stop');
-      if (res.status === 409 || res.status === 400) {
-        await refreshGcpStatus();
-        return { stopped: false, gcp_status: gcpStatus };
-      }
-      if (!res.ok) {
-        if (res.status >= 500) throw unknownOutcomeError('gcp_stop_5xx');
-        const err = new Error('gcp_stop_failed');
-        err.status = 502;
-        throw err;
+      for (let i = 0; i < active.length; i += 1) {
+        const target = active[i];
+        const result = await gcpCall('POST', instanceUrl(target.zone, target.name, '/stop'));
+        if (result.status === 409 || result.status === 400) continue;
+        if (!result.ok) {
+          if (result.status >= 500) throw unknownOutcomeError('gcp_stop_5xx');
+          const err = new Error('gcp_stop_failed');
+          err.status = 502;
+          throw err;
+        }
+        adoptInstance(target.zone, target.instance, target.billingTier);
       }
       gcpStatus = 'STOPPING';
       setState(LIFECYCLE_STATES.STOPPING);
@@ -548,11 +1209,19 @@ function createGpuLifecycle(deps) {
       throw err;
     }
     await refreshGcpStatus();
-    if (GCP_STOPPED[gcpStatus] || GCP_STOPPING[gcpStatus]) {
-      setState(GCP_STOPPED[gcpStatus] ? LIFECYCLE_STATES.STOPPED : LIFECYCLE_STATES.STOPPING);
+    const targets = await findStopTargets();
+    const stillLive = targets.some(function (item) {
+      return GCP_LIVE[item.status] || item.status === 'RUNNING' || GCP_STARTING[item.status];
+    });
+    if (!stillLive) {
+      const stopping = targets.some(function (item) { return GCP_STOPPING[item.status]; });
+      gcpStatus = stopping ? 'STOPPING' : (targets.length ? 'TERMINATED' : gcpStatus);
+      if (GCP_STOPPED[gcpStatus] || !stillLive) {
+        setState(stopping ? LIFECYCLE_STATES.STOPPING : LIFECYCLE_STATES.STOPPED);
+      }
       return Object.assign({ ok: true, idempotent: true }, snapshot());
     }
-    if ((lifecycleState === LIFECYCLE_STATES.STOPPED || lifecycleState === LIFECYCLE_STATES.STOPPING) && gcpStatus !== 'RUNNING' && !GCP_STARTING[gcpStatus]) {
+    if ((lifecycleState === LIFECYCLE_STATES.STOPPED || lifecycleState === LIFECYCLE_STATES.STOPPING) && gcpStatus !== 'RUNNING' && !GCP_STARTING[gcpStatus] && !stillLive) {
       return Object.assign({ ok: true, idempotent: true }, snapshot());
     }
     await stopVmIdempotent();
@@ -616,7 +1285,9 @@ function createGpuLifecycle(deps) {
       phase: 'parked',
       wake_id: wakeId,
       pending_wake_jobs: pendingWakeJobs.length,
-      lifecycle_state: lifecycleState
+      lifecycle_state: lifecycleState,
+      zone: runtimeState.activeZone,
+      billingTier: runtimeState.billingTier
     });
     runWakeLoop().catch(function (e) {
       lastError = String((e && e.message) || 'wake_failed');
@@ -664,7 +1335,7 @@ function createGpuLifecycle(deps) {
     const hemmingway = await probeHemmingway();
     const comfy = await probeComfy();
     cachedHemmingwayHealthy = Boolean(hemmingway.online || (daemon.status && daemon.status.hemmingwayHealthy));
-    cachedHemmingwayConfigured = Boolean(hemmingwayHealthUrl || cfg.hemmingwayVllmUrl || gpuModeUrl);
+    cachedHemmingwayConfigured = Boolean(configuredHemmingwayHealthUrl || cfg.hemmingwayVllmUrl || configuredGpuModeUrl);
     if (daemon.status && daemon.status.activeMode) {
       cachedGpuMode = String(daemon.status.activeMode);
     } else if (hemmingway.online) {
@@ -685,9 +1356,10 @@ function createGpuLifecycle(deps) {
 
   async function noteHemmingwayActivity() {
     noteActivity();
-    if (!gpuModeUrl) return;
+    const modeUrl = currentGpuModeUrl();
+    if (!modeUrl) return;
     try {
-      await gpuFetchFn(gpuModeUrl + '/activity', {
+      await gpuFetchFn(modeUrl + '/activity', {
         method: 'POST',
         headers: Object.assign({ 'Content-Type': 'application/json' }, gpuAuthHeaders()),
         body: '{}',
@@ -711,7 +1383,9 @@ function createGpuLifecycle(deps) {
       emitSseEvent('WAKING_GPU', {
         phase: 'starting',
         target_mode: target,
-        lifecycle_state: LIFECYCLE_STATES.STARTING
+        lifecycle_state: LIFECYCLE_STATES.STARTING,
+        zone: runtimeState.activeZone,
+        billingTier: runtimeState.billingTier
       });
       await startVmIdempotent();
       box = await waitForGpuBoxOnline();
@@ -723,7 +1397,10 @@ function createGpuLifecycle(deps) {
       emitSseEvent('WAKING_GPU', {
         phase: 'online',
         target_mode: target,
-        lifecycle_state: LIFECYCLE_STATES.ONLINE
+        lifecycle_state: LIFECYCLE_STATES.ONLINE,
+        zone: runtimeState.activeZone,
+        billingTier: runtimeState.billingTier,
+        activeInstanceName: runtimeState.activeInstanceName
       });
     }
 
@@ -743,10 +1420,11 @@ function createGpuLifecycle(deps) {
       force: force
     });
 
-    if (gpuModeUrl) {
+    const modeUrl = currentGpuModeUrl();
+    if (modeUrl) {
       let res;
       try {
-        res = await gpuFetchFn(gpuModeUrl + '/mode', {
+        res = await gpuFetchFn(modeUrl + '/mode', {
           method: 'POST',
           headers: Object.assign({ 'Content-Type': 'application/json' }, gpuAuthHeaders()),
           body: JSON.stringify({ mode: target, force: force }),
@@ -865,6 +1543,8 @@ function createGpuLifecycle(deps) {
     startVmIdempotent: startVmIdempotent,
     stop: stop,
     fetchMetadataToken: fetchMetadataToken,
+    getActiveComfyUrl: currentComfyUrl,
+    rewriteGpuServiceUrl: function (url) { return rewriteGpuServiceUrl(url, runtimeState.activeIp); },
     LIFECYCLE_STATES: LIFECYCLE_STATES,
     _internal: {
       pendingWakeJobs: pendingWakeJobs,
@@ -873,7 +1553,8 @@ function createGpuLifecycle(deps) {
       setLifecycleState: setState,
       getLifecycleState: function () { return lifecycleState; },
       setGcpStatus: function (s) { gcpStatus = s; },
-      setCooldownDeadline: function (ts) { cooldownDeadline = ts; }
+      setCooldownDeadline: function (ts) { cooldownDeadline = ts; },
+      getRuntimeState: function () { return Object.assign({}, runtimeState); }
     }
   };
 }
@@ -883,5 +1564,14 @@ module.exports = {
   unknownOutcomeError: unknownOutcomeError,
   mapGcpToLifecycle: mapGcpToLifecycle,
   LIFECYCLE_STATES: LIFECYCLE_STATES,
-  mintWakeId: mintWakeId
+  mintWakeId: mintWakeId,
+  parseFallbackZones: parseFallbackZones,
+  regionFromZone: regionFromZone,
+  isCapacityError: isCapacityError,
+  buildHyperdiskInsertPayload: buildHyperdiskInsertPayload,
+  selectGoldenSnapshots: selectGoldenSnapshots,
+  rewriteGpuServiceUrl: rewriteGpuServiceUrl,
+  DEFAULT_FALLBACK_ZONES: DEFAULT_FALLBACK_ZONES,
+  BILLING_SPOT: BILLING_SPOT,
+  BILLING_ONDEMAND: BILLING_ONDEMAND
 };

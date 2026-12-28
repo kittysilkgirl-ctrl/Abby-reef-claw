@@ -86,6 +86,7 @@ function buildConsoleHtml(opts) {
     '.badge{display:inline-flex;align-items:center;min-height:32px;padding:4px 10px;border-radius:999px;border:1px solid var(--line);color:var(--cyan);font-size:13px}\n' +
     '.badgeDown{border-color:#6A3A3A;color:var(--bad)}\n' +
     '.badgeWarn{border-color:#8A6A2A;color:var(--warn)}\n' +
+    '.badgeOnDemand{border-color:#8A6A2A;color:var(--warn);background:#2A2416}\n' +
     '.issueCard{width:100%;text-align:left;display:flex;flex-direction:column;gap:8px;background:#182131;margin-top:8px}\n' +
     '#jiraIssueList{display:flex;flex-direction:column;gap:8px}\n' +
     '.issueMeta{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n' +
@@ -325,6 +326,10 @@ function buildConsoleHtml(opts) {
     '<h3>comfy-render-1 power</h3>\n' +
     '<p class="badge" id="gpuPowerBadge">GCP UNKNOWN</p>\n' +
     '<p class="caption" id="gpuLifecycleCaption">Lifecycle: UNKNOWN</p>\n' +
+    '<p class="caption" id="gpuActiveZoneCaption">Active zone: unknown</p>\n' +
+    '<p class="caption" id="gpuActiveInstanceCaption">Active instance: unknown</p>\n' +
+    '<p class="badge" id="gpuBillingTierBadge">Billing tier: SPOT</p>\n' +
+    '<p class="warnBanner hidden" id="gpuOnDemandBanner">Standard On-Demand fallback is active. This is pay-per-second compute until idle sleep.</p>\n' +
     '<p class="caption" id="gpuCooldownCaption">Idle cooldown: idle</p>\n' +
     '<div class="row">\n' +
     '<button type="button" class="primary" id="btnGpuWake">Wake GPU</button>\n' +
@@ -1331,7 +1336,10 @@ function buildConsoleHtml(opts) {
     '      var data = {};\n' +
     '      try { data = JSON.parse(ev.data); } catch (e) {}\n' +
     '      var phase = data.phase || "starting";\n' +
-    '      var msg = "Waking GPU: " + phase + (data.wake_id ? (" · " + data.wake_id) : "") + ".";\n' +
+    '      var zoneBit = data.zone ? (" · " + data.zone) : "";\n' +
+    '      var tierBit = data.billingTier ? (" · " + data.billingTier) : "";\n' +
+    '      var reasonBit = data.reason ? (" · " + data.reason) : "";\n' +
+    '      var msg = "Waking GPU: " + phase + zoneBit + tierBit + reasonBit + (data.wake_id ? (" · " + data.wake_id) : "") + ".";\n' +
     '      if ($("studioJobStatus") && state.route === "studio") $("studioJobStatus").textContent = msg;\n' +
     '      if ($("gpuPowerStatus")) $("gpuPowerStatus").textContent = msg;\n' +
     '      if ($("studioStatusBadge")) $("studioStatusBadge").textContent = "WAKING GPU";\n' +
@@ -2263,6 +2271,17 @@ function buildConsoleHtml(opts) {
     '    var data = info || {};\n' +
     '    if ($("gpuPowerBadge")) $("gpuPowerBadge").textContent = "GCP " + (data.gcp_status || "UNKNOWN");\n' +
     '    if ($("gpuLifecycleCaption")) $("gpuLifecycleCaption").textContent = "Lifecycle: " + (data.lifecycle_state || "UNKNOWN");\n' +
+    '    if ($("gpuActiveZoneCaption")) $("gpuActiveZoneCaption").textContent = "Active zone: " + (data.activeZone || "unknown");\n' +
+    '    if ($("gpuActiveInstanceCaption")) $("gpuActiveInstanceCaption").textContent = "Active instance: " + (data.activeInstanceName || "unknown") + (data.activeIp ? (" · " + data.activeIp) : "");\n' +
+    '    var tier = data.billingTier || "SPOT";\n' +
+    '    if ($("gpuBillingTierBadge")) {\n' +
+    '      $("gpuBillingTierBadge").textContent = "Billing tier: " + tier;\n' +
+    '      $("gpuBillingTierBadge").className = "badge" + (tier === "STANDARD_ON_DEMAND" ? " badgeOnDemand" : "");\n' +
+    '    }\n' +
+    '    if ($("gpuOnDemandBanner")) {\n' +
+    '      if (tier === "STANDARD_ON_DEMAND") $("gpuOnDemandBanner").classList.remove("hidden");\n' +
+    '      else $("gpuOnDemandBanner").classList.add("hidden");\n' +
+    '    }\n' +
     '    if ($("gpuCooldownCaption")) {\n' +
     '      var cool = Number(data.cooldown_remaining_sec || 0);\n' +
     '      var mode = data.gpuMode || data.gpu_mode || "";\n' +
@@ -2444,6 +2463,16 @@ function buildConsoleHtml(opts) {
     '        var coolSec = Number(node.cooldown_remaining_sec || 0);\n' +
     '        gpuLine.textContent = "GPU mode: " + (node.gpuMode || "unknown") + " · idle watchdog: " + (coolSec > 0 ? (coolSec + " s remaining") : "idle");\n' +
     '        card.appendChild(gpuLine);\n' +
+    '        var placeLine = document.createElement("p");\n' +
+    '        placeLine.className = "caption";\n' +
+    '        placeLine.textContent = "Active zone: " + (node.activeZone || data.activeZone || "unknown") + " · instance: " + (node.activeInstanceName || data.activeInstanceName || "unknown") + " · billing: " + (node.billingTier || data.billingTier || "SPOT");\n' +
+    '        card.appendChild(placeLine);\n' +
+    '        if ((node.billingTier || data.billingTier) === "STANDARD_ON_DEMAND") {\n' +
+    '          var odBadge = document.createElement("span");\n' +
+    '          odBadge.className = "badge badgeOnDemand";\n' +
+    '          odBadge.textContent = "Standard On-Demand fallback active";\n' +
+    '          card.appendChild(odBadge);\n' +
+    '        }\n' +
     '      }\n' +
     '      if (node.services) {\n' +
     '        var svc = document.createElement("div");\n' +
@@ -2467,6 +2496,7 @@ function buildConsoleHtml(opts) {
     '      return;\n' +
     '    }\n' +
     '    renderNetworkCards(r.json || {});\n' +
+    '    renderGpuPower(r.json || {});\n' +
     '    if ($("networkStatusLine")) $("networkStatusLine").textContent = verify ? "Verified ping complete." : "Tailnet snapshot loaded.";\n' +
     '  }\n' +
     '  async function wakeGpu() {\n' +

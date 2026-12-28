@@ -216,11 +216,14 @@ function createNetworkStatus(deps) {
     if (gpuLifecycle && typeof gpuLifecycle.refreshGcpStatus === 'function') {
       services.gcp_status = await gpuLifecycle.refreshGcpStatus();
     }
-    if (!comfyUrl) return services;
-    const stats = await httpOk(comfyUrl + '/api/system_stats');
+    const liveComfyUrl = (gpuLifecycle && typeof gpuLifecycle.getActiveComfyUrl === 'function')
+      ? (gpuLifecycle.getActiveComfyUrl() || comfyUrl)
+      : comfyUrl;
+    if (!liveComfyUrl) return services;
+    const stats = await httpOk(liveComfyUrl + '/api/system_stats');
     services.comfy_system_stats = stats.ok;
     try {
-      const queueRes = await fetchFn(comfyUrl + '/api/queue', { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
+      const queueRes = await fetchFn(liveComfyUrl + '/api/queue', { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
       services.comfy_queue = Boolean(queueRes && queueRes.ok);
       if (queueRes && queueRes.ok) {
         const queue = await queueRes.json();
@@ -282,6 +285,10 @@ function createNetworkStatus(deps) {
         node.gpuMode = life.gpuMode || 'unknown';
         node.hemmingwayHealthy = Boolean(life.hemmingwayHealthy);
         node.cooldown_remaining_sec = life.cooldown_remaining_sec || 0;
+        node.activeZone = life.activeZone || '';
+        node.activeInstanceName = life.activeInstanceName || '';
+        node.activeIp = life.activeIp || '';
+        node.billingTier = life.billingTier || '';
       } else if (key === 'claw-vm' || node.is_self) {
         node.services = clawServices;
       }
@@ -297,6 +304,10 @@ function createNetworkStatus(deps) {
       verified_up: verifiedUp,
       down: down,
       last_verified_at: checkedAt,
+      activeZone: life.activeZone || '',
+      activeInstanceName: life.activeInstanceName || '',
+      activeIp: life.activeIp || '',
+      billingTier: life.billingTier || '',
       nodes: nodes
     };
   }

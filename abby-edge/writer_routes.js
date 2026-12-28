@@ -42,7 +42,11 @@ function createWriterRoutes(deps) {
       defaultTemperature: 1.0,
       modes: ['draft', 'rewrite', 'humanize', 'dialogue'],
       lifecycle_state: gpu.lifecycle_state,
-      gcp_status: gpu.gcp_status
+      gcp_status: gpu.gcp_status,
+      activeZone: gpu.activeZone,
+      activeInstanceName: gpu.activeInstanceName,
+      activeIp: gpu.activeIp,
+      billingTier: gpu.billingTier
     };
   }
 

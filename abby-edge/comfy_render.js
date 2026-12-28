@@ -173,6 +173,10 @@ function createComfyRender(deps) {
   const i2vTemplate = d.i2vTemplate || loadWorkflow(I2V_FILE);
 
   function baseUrl() {
+    if (gpuLifecycle && typeof gpuLifecycle.getActiveComfyUrl === 'function') {
+      const live = gpuLifecycle.getActiveComfyUrl();
+      if (live) return live;
+    }
     return String(cfg.comfyRenderUrl || '').replace(/\/+$/, '');
   }
 
