@@ -103,6 +103,12 @@ const {
   formatSessionHistoryBlock,
   buildOpenClawMessages
 } = require('./chat_session.js');
+const {
+  createHemmingwayWriter
+} = require('./hemmingway_writer.js');
+const {
+  createWriterRoutes
+} = require('./writer_routes.js');
 
 const STOP_WORDS = new Set([
   'about', 'after', 'again', 'against', 'also', 'because', 'been', 'before', 'being', 'between', 'both',
@@ -735,6 +741,31 @@ function buildConfig(env, overrides) {
       : (e.ABBY_GROK_VIDEO_CONFIG_FILE || '/var/lib/abby-reef/grok-video-config.json'),
     grokVideoTimeoutMs: o.grokVideoTimeoutMs || Number(e.ABBY_GROK_VIDEO_TIMEOUT_MS || 60000),
     comfyRenderUrl: o.comfyRenderUrl !== undefined ? o.comfyRenderUrl : (e.COMFY_RENDER_URL || ''),
+    hemmingwayVllmUrl: o.hemmingwayVllmUrl !== undefined
+      ? o.hemmingwayVllmUrl
+      : (e.HEMMINGWAY_VLLM_URL || 'http://comfy-render-1:8001/v1/chat/completions'),
+    hemmingwayHealthUrl: o.hemmingwayHealthUrl !== undefined
+      ? o.hemmingwayHealthUrl
+      : (e.HEMMINGWAY_HEALTH_URL || (e.HEMMINGWAY_VLLM_URL || o.hemmingwayVllmUrl
+        ? (function () {
+          try {
+            return new URL(o.hemmingwayVllmUrl || e.HEMMINGWAY_VLLM_URL).origin + '/health';
+          } catch (err) {
+            return '';
+          }
+        })()
+        : '')),
+    hemmingwayApiKey: o.hemmingwayApiKey !== undefined
+      ? o.hemmingwayApiKey
+      : (e.HEMMINGWAY_VLLM_API_KEY || ''),
+    gpuModeDaemonUrl: o.gpuModeDaemonUrl !== undefined
+      ? o.gpuModeDaemonUrl
+      : (e.HEMMINGWAY_GPU_MODE_URL || ''),
+    gemmaVllmUrl: o.gemmaVllmUrl !== undefined ? o.gemmaVllmUrl : (e.GEMMA_VLLM_URL || ''),
+    gemmaApiKey: o.gemmaApiKey !== undefined ? o.gemmaApiKey : (e.GEMMA_VLLM_API_KEY || ''),
+    hemmingwayTimeoutMs: o.hemmingwayTimeoutMs || Number(e.HEMMINGWAY_TIMEOUT_MS || 180000),
+    hemmingwayMaxTokens: o.hemmingwayMaxTokens || Number(e.HEMMINGWAY_MAX_TOKENS || 32768),
+    gpuFetch: o.gpuFetch || null,
     promptAssistTimeoutMs: o.promptAssistTimeoutMs || Number(e.ABBY_PROMPT_ASSIST_TIMEOUT_MS || 30000),
     gcpProject: o.gcpProject || e.ABBY_GCP_PROJECT || 'heroic-grove-515423-t1',
     gcpZone: o.gcpZone || e.ABBY_GCP_ZONE || 'europe-west1-b',
@@ -1383,7 +1414,9 @@ function createEdgeApp(overrides) {
         cfg.driveClientSecret,
         cfg.driveRefreshToken,
         cfg.jiraApiToken,
-        cfg.consolePinHash
+        cfg.consolePinHash,
+        cfg.hemmingwayApiKey,
+        cfg.gemmaApiKey
       ];
     }
   });
@@ -2402,6 +2435,7 @@ function createEdgeApp(overrides) {
     cfg: cfg,
     fetchFn: cfg.gcpFetch || fetch,
     comfyFetch: cfg.comfyFetch || fetch,
+    gpuFetch: cfg.gpuFetch || cfg.comfyFetch || fetch,
     nowFn: cfg.nowFn,
     emitSseEvent: emitSseEvent,
     dispatchParked: async function (job) {
@@ -2438,6 +2472,25 @@ function createEdgeApp(overrides) {
     execFileFn: cfg.networkExecFileFn,
     pingFn: cfg.networkPingFn,
     tcpProbeFn: cfg.networkTcpProbeFn
+  });
+
+  const hemmingwayWriter = (overrides && overrides.hemmingwayWriter) || createHemmingwayWriter({
+    cfg: cfg,
+    fetchFn: cfg.gpuFetch || cfg.comfyFetch || fetch,
+    nowFn: cfg.nowFn
+  });
+
+  const writerRoutes = createWriterRoutes({
+    cfg: cfg,
+    writer: hemmingwayWriter,
+    gpuLifecycle: gpuLifecycle,
+    driveSink: driveSink,
+    authoriseRequest: authoriseRequest,
+    sendJson: sendJson,
+    readJsonBody: readJsonBody,
+    commitD028Reef: commitD028Reef,
+    emitSseEvent: emitSseEvent,
+    nowFn: cfg.nowFn
   });
 
   function sendUnknownOutcome(res, err, correlationId, startedAt, routeName) {
@@ -2575,9 +2628,13 @@ function createEdgeApp(overrides) {
 
   function handleHealth(res, startedAt) {
     const now = cfg.nowFn();
+    const gpuSnap = gpuLifecycle && gpuLifecycle.snapshot ? gpuLifecycle.snapshot() : {};
     sendJson(res, 200, {
       status: 'ok',
       version: 'd075',
+      gpuMode: gpuSnap.gpuMode || 'unknown',
+      hemmingwayConfigured: Boolean(cfg.hemmingwayApiKey && cfg.hemmingwayVllmUrl),
+      hemmingwayHealthy: Boolean(gpuSnap.hemmingwayHealthy),
       workflows: ['cr'],
       models: buildHealthModels(cfg),
       promptBuilder: promptBuilder.healthSnapshot(),
@@ -3335,6 +3392,13 @@ function createEdgeApp(overrides) {
       }
 
       sendJson(res, 405, { error: 'method_not_allowed' }, hdrCid, startedAt, { route: 'render' });
+      return;
+    }
+
+    if (cleanPath === '/v1/writer/status' || cleanPath === '/v1/writer/hemmingway' || cleanPath === '/v1/gpu/mode') {
+      writerRoutes.handle(req, res, cleanPath, startedAt).catch(function (err) {
+        sendJson(res, 500, { error: String((err && err.message) || 'writer_route_failed') }, '', startedAt);
+      });
       return;
     }
 

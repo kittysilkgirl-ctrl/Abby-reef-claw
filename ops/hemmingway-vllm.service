@@ -1,0 +1,21 @@
+[Unit]
+Description=Hemmingway-1.5 OpenAI-compatible vLLM on comfy-render-1
+After=network-online.target
+Wants=network-online.target
+Conflicts=comfyui.service
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/etc/abby-reef/hemmingway.env
+# Bound privately; Tailscale firewall must keep port 8001 off the public internet.
+ExecStart=/bin/bash -lc 'exec python3 -m vllm.entrypoints.openai.api_server --host 0.0.0.0 --port 8001 --api-key "$HEMMINGWAY_VLLM_API_KEY" --model HemmingwayAI/Hemmingway-1.5 --served-model-name hemmingway-1.5 --dtype bfloat16 --max-model-len 65536 --gpu-memory-utilization 0.88 --enable-prefix-caching --reasoning-parser qwen3'
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=180
+TimeoutStopSec=60
+KillMode=mixed
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

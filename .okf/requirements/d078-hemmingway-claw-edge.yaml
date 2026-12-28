@@ -1,0 +1,110 @@
+okf_version: "0.1"
+type: "requirement"
+id: "d078-hemmingway-claw-edge"
+project: "abby-reef"
+status: "approved"
+updated_at: "2026-12-28T14:00:00Z"
+jira: "AR-73 AR-74"
+adr: "D-079"
+jira_adr_alias: "D-078"
+
+feature:
+  name: "Hemmingway-1.5 writer routes, GPU mode orchestration, OpenClaw skill, and /ARC01 Writer surface"
+  description: >
+    Expose Hemmingway-1.5 drafting, rewriting, humanising, and dialogue on
+    claw-vm through abby-edge, wake and switch comfy-render-1 as needed,
+    persist D-028 History-before-Cache provenance, optionally save prose
+    through the D-058 Drive Asset Sink, and give /ARC01 a Deep Reef Writer
+    surface with British English copy and D-051 zero tables or grids.
+
+context:
+  application_state: "edge-communication"
+  role: "principal architect (SK) via /ARC01, OpenClaw, or Bearer API clients"
+
+invariants:
+  - "Browser JavaScript never calls comfy-render-1, vLLM, or the GPU mode daemon directly."
+  - "D-028 History portRole 8812 is committed to SurrealKV before Cache portRole 8811."
+  - "HEMMINGWAY_VLLM_API_KEY is appended to driveSink.getRuntimeSecrets and never returned by /health or writer routes."
+  - "Hemmingway-1.5 is tagged license CC-BY-NC-4.0; gemma-4-31b remains the commercial-safe seam."
+  - "D-051 remains in force on /ARC01: zero HTML tables, zero CSS grid or inline-grid, flex cards and pills only."
+  - "British English copy throughout UI and docs, including humanise and authorised."
+
+scenarios:
+  - number: 1
+    id: "writer-status-and-auth-gate"
+    name: "GET /v1/writer/status requires Bearer or /ARC01 abby_session cookie"
+    status: "pending"
+    given:
+      - "abby-edge is listening on claw-vm"
+    when:
+      - "An unauthenticated caller requests GET /v1/writer/status"
+    then:
+      - "The edge returns HTTP 401"
+    when_authed:
+      - "A Bearer token or sliding abby_session cookie requests GET /v1/writer/status or GET /abby-edge/v1/writer/status"
+    then_authed:
+      - "The JSON includes gpuMode, hemmingwayConfigured, hemmingwayHealthy, license, and thinking levels"
+
+  - number: 2
+    id: "writer-wakes-and-switches-gpu-then-returns-prose"
+    name: "POST /v1/writer/hemmingway wakes a stopped box, switches mode, and returns text plus thinking"
+    status: "pending"
+    given:
+      - "comfy-render-1 is stopped or in comfyui mode"
+    when:
+      - "An authenticated POST /v1/writer/hemmingway submits mode, prompt, thinkingLevel, and temperature"
+    then:
+      - "SSE emits WAKING_GPU and/or SWITCHING_GPU_MODE as needed"
+      - "The response contains text, thinking, license, gpuMode, and reef"
+      - "reasoning_content is separated from prose and stray think tags are stripped"
+      - "D-028 History 8812 is committed before Cache 8811 with X-Correlation-Id"
+
+  - number: 3
+    id: "busy-comfy-returns-409-without-killing-render"
+    name: "Writer request returns HTTP 409 when ComfyUI is rendering unless forceModeSwitch is true"
+    status: "pending"
+    given:
+      - "ComfyUI has a running render job"
+    when:
+      - "POST /v1/writer/hemmingway is sent without forceModeSwitch"
+    then:
+      - "The edge returns HTTP 409 with a calm busy message"
+      - "The ComfyUI render is not interrupted"
+
+  - number: 4
+    id: "thinking-level-temperature-and-drive-save"
+    name: "thinkingLevel, temperature clamp, optional Drive save, and secret scrubbing"
+    status: "pending"
+    given:
+      - "Hemmingway is ready"
+    when:
+      - "A writer request sets thinkingLevel off, low, medium, or xhigh and temperature outside 0.1 to 1.5"
+    then:
+      - "thinkingLevel is forwarded, temperature is clamped, default temperature is 1.0, and default thinkingLevel is xhigh"
+      - "saveToDrive writes final prose through the D-058 jailed Asset Sink when requested"
+      - "Drive uploads containing HEMMINGWAY_VLLM_API_KEY fail closed"
+
+  - number: 5
+    id: "explicit-gpu-mode-toggle"
+    name: "POST /v1/gpu/mode switches hemmingway or comfyui and honours force"
+    status: "pending"
+    given:
+      - "The GPU box is online"
+    when:
+      - "POST /v1/gpu/mode sends mode hemmingway or comfyui with force false or true"
+    then:
+      - "ensureGpuMode runs, HTTP 409 busy is respected unless force is true, and /health plus /api/network/status report gpuMode"
+
+  - number: 6
+    id: "arc01-writer-surface-zero-tables"
+    name: "/ARC01 Writer tab renders Deep Reef controls with zero tables or grids"
+    status: "pending"
+    given:
+      - "SK is signed in to /ARC01"
+    when:
+      - "The Writer (Hemmingway-1.5) surface is opened"
+    then:
+      - "The HTML contains the Writer panel, licence badge, mode pills, thinking levels, temperature slider, source text, prompt, Drive toggle, and GPU mode switch"
+      - "The markup contains zero table tags and zero CSS grid or inline-grid"
+      - "HTTP 409 busy warnings leave draft text in place"
+      - "The Network card for comfy-render-1 shows gpuMode beside idle watchdog timer status"

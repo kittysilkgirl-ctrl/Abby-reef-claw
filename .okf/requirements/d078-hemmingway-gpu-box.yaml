@@ -1,0 +1,110 @@
+okf_version: "0.1"
+type: "requirement"
+id: "d078-hemmingway-gpu-box"
+project: "abby-reef"
+status: "approved"
+updated_at: "2026-12-28T14:00:00Z"
+jira: "AR-72"
+adr: "D-079"
+jira_adr_alias: "D-078"
+
+feature:
+  name: "Hemmingway-1.5 vLLM, GPU mode switcher, and idle watchdog on comfy-render-1"
+  description: >
+    Serve HemmingwayAI/Hemmingway-1.5 on the RTX PRO 6000 box comfy-render-1
+    through an OpenAI-compatible vLLM unit on port 8001, switch the GPU
+    atomically between ComfyUI and Hemmingway so the two stacks never share
+    VRAM, and keep the D-072 idle watchdog aware of both ComfyUI queue
+    activity and recent Hemmingway requests.
+
+context:
+  application_state: "gpu-box"
+  role: "principal architect (SK) via claw-vm abby-edge over Tailscale"
+
+invariants:
+  - "ComfyUI and Hemmingway-1.5 MUST NOT run at the same time on the 96 GB RTX PRO 6000."
+  - "hemmingway-vllm.service is disabled at boot so ComfyUI remains the default GPU occupant."
+  - "HEMMINGWAY_VLLM_API_KEY is loaded only from /etc/abby-reef/hemmingway.env mode 0600 and is never committed, echoed, or logged."
+  - "vLLM binds privately on Tailscale, never on the public internet."
+  - "D-051 remains in force: zero HTML tables, zero CSS grid, zero Markdown pipe tables, zero ASCII box art."
+  - "British English copy throughout docs and operator messages."
+
+scenarios:
+  - number: 1
+    id: "busy-comfy-queue-refuses-hemmingway-switch"
+    name: "Switching to hemmingway while ComfyUI is rendering returns HTTP 409 unless forced"
+    status: "pending"
+    given:
+      - "comfy-render-1 is running ComfyUI with at least one job in /api/queue queue_running"
+    when:
+      - "gpu-mode-switch hemmingway is invoked without --force, or the daemon receives POST /mode with mode hemmingway and force false"
+    then:
+      - "The switcher returns HTTP 409 busy"
+      - "comfyui.service stays running"
+      - "hemmingway-vllm.service is not started"
+
+  - number: 2
+    id: "idle-comfy-switches-to-hemmingway-after-vram-release"
+    name: "Idle ComfyUI switches to Hemmingway after VRAM drops under 2 GB and /health returns 200"
+    status: "pending"
+    given:
+      - "ComfyUI queue is empty"
+    when:
+      - "gpu-mode-switch hemmingway is invoked"
+    then:
+      - "comfyui.service is stopped"
+      - "nvidia-smi reports under 2 GB VRAM used before Hemmingway starts"
+      - "hemmingway-vllm.service starts with model HemmingwayAI/Hemmingway-1.5, served name hemmingway-1.5, dtype bfloat16, max-model-len 65536, gpu-memory-utilization 0.88, prefix caching, and reasoning-parser qwen3"
+      - "http://127.0.0.1:8001/health is polled for up to 180 seconds until HTTP 200"
+
+  - number: 3
+    id: "force-overrides-busy-comfy-queue"
+    name: "Forced switch to hemmingway proceeds even when ComfyUI is rendering"
+    status: "pending"
+    given:
+      - "ComfyUI has a running render job"
+    when:
+      - "gpu-mode-switch hemmingway --force is invoked, or the daemon receives force true"
+    then:
+      - "The busy guard is skipped"
+      - "ComfyUI is stopped, VRAM is released, and Hemmingway becomes healthy"
+
+  - number: 4
+    id: "switch-back-to-comfyui-restores-system-stats"
+    name: "Switching to comfyui unloads Hemmingway VRAM and restores ComfyUI /api/system_stats"
+    status: "pending"
+    given:
+      - "hemmingway-vllm.service is the active GPU mode"
+    when:
+      - "gpu-mode-switch comfyui is invoked"
+    then:
+      - "hemmingway-vllm.service is stopped"
+      - "VRAM release is awaited"
+      - "comfyui.service starts"
+      - "ComfyUI /api/system_stats returns HTTP 200"
+
+  - number: 5
+    id: "status-json-reports-mode-vram-and-health"
+    name: "status returns the canonical GPU mode JSON payload"
+    status: "pending"
+    given:
+      - "The GPU mode daemon is listening on port 8199 over Tailscale"
+    when:
+      - "gpu-mode-switch status or GET /status is requested"
+    then:
+      - "The JSON body contains activeMode, vramUsedMiB, vramTotalMiB, comfyHealthy, hemmingwayHealthy, and lastActivityIso"
+
+  - number: 6
+    id: "watchdog-respects-hemmingway-activity-for-fifteen-minutes"
+    name: "Idle watchdog checks ComfyUI queue and gpu-last-activity before a 15-minute shutdown"
+    status: "pending"
+    given:
+      - "comfy-idle-watchdog.timer fires on comfy-render-1"
+    when:
+      - "ComfyUI is idle or stopped, and /run/abby-reef/gpu-last-activity is newer than 15 minutes"
+    then:
+      - "The watchdog resets the idle count and does not shut the VM down"
+    when_idle:
+      - "ComfyUI queue is empty or unreachable because Hemmingway holds the GPU, and last activity is older than 15 minutes"
+    then_idle:
+      - "After 15 minutes of total idle time the watchdog shuts comfy-render-1 down"
