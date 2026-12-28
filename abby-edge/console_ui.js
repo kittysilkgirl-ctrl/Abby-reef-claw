@@ -127,10 +127,17 @@ function buildConsoleHtml(opts) {
     '</header>\n' +
     '<section class="card hidden" id="unlockSheet">\n' +
     '<h2>Unlock this phone</h2>\n' +
-    '<p class="muted">Use this phone\'s fingerprint or passkey when one is registered. The edge token remains the bootstrap and recovery path, exchanged for a sliding 30-day HttpOnly cookie and never stored in the page.</p>\n' +
+    '<p class="muted">Enter the console PIN, or use this phone\'s fingerprint or passkey when one is registered. The edge token remains the bootstrap and recovery path, exchanged for a sliding 30-day HttpOnly cookie and never stored in the page.</p>\n' +
+    '<div id="pinUnlockBlock" class="hidden">\n' +
+    '<label>Console PIN<input id="pinField" type="password" inputmode="numeric" autocomplete="one-time-code" placeholder="Enter 6–8 digit PIN" spellcheck="false"></label>\n' +
+    '<button type="button" class="primary" id="btnPinUnlock">Unlock with PIN</button>\n' +
+    '</div>\n' +
     '<button type="button" class="primary hidden" id="btnPasskeyLogin">Sign in with Fingerprint / Passkey</button>\n' +
+    '<details id="edgeTokenDetails">\n' +
+    '<summary>Use Edge token instead</summary>\n' +
     '<label>Edge token<input id="tokenField" type="password" autocomplete="off" spellcheck="false"></label>\n' +
     '<button type="button" class="primary" id="btnUnlock">Unlock console</button>\n' +
+    '</details>\n' +
     '<p class="status" id="unlockStatus"></p>\n' +
     '</section>\n' +
     '<main class="hidden" id="consoleMain">\n' +
@@ -469,7 +476,7 @@ function buildConsoleHtml(opts) {
     '    $("unlockStatus").textContent = msg || "";\n' +
     '    if ($("hdrActions")) $("hdrActions").classList.add("hidden");\n' +
     '    if ($("passkeyPanel")) $("passkeyPanel").classList.add("hidden");\n' +
-    '    refreshPasskeyLoginButton();\n' +
+    '    refreshUnlockMethods();\n' +
     '  }\n' +
     '  function showConsole() {\n' +
     '    $("unlockSheet").classList.add("hidden");\n' +
@@ -508,6 +515,48 @@ function buildConsoleHtml(opts) {
     '      btn.classList.toggle("hidden", !show);\n' +
     '    } catch (e) {\n' +
     '      btn.classList.add("hidden");\n' +
+    '    }\n' +
+    '  }\n' +
+    '  async function refreshUnlockMethods() {\n' +
+    '    var pinBlock = $("pinUnlockBlock");\n' +
+    '    try {\n' +
+    '      var res = await fetch(api("/v1/console/auth-methods"), { credentials: "same-origin" });\n' +
+    '      var json = res.ok ? await res.json() : {};\n' +
+    '      if (pinBlock) pinBlock.classList.toggle("hidden", !(json && json.pinEnabled));\n' +
+    '    } catch (e) {\n' +
+    '      if (pinBlock) pinBlock.classList.add("hidden");\n' +
+    '    }\n' +
+    '    refreshPasskeyLoginButton();\n' +
+    '  }\n' +
+    '  async function unlockWithPin() {\n' +
+    '    var field = $("pinField");\n' +
+    '    var pin = field ? String(field.value || "") : "";\n' +
+    '    if (field) field.value = "";\n' +
+    '    $("unlockStatus").textContent = "Checking PIN.";\n' +
+    '    try {\n' +
+    '      var res = await fetch(api("/v1/console/pin"), {\n' +
+    '        method: "POST",\n' +
+    '        credentials: "same-origin",\n' +
+    '        headers: { "Content-Type": "application/json" },\n' +
+    '        body: JSON.stringify({ pin: pin })\n' +
+    '      });\n' +
+    '      pin = "";\n' +
+    '      var json = null;\n' +
+    '      try { json = await res.json(); } catch (e) { json = {}; }\n' +
+    '      if (res.status === 429) {\n' +
+    '        var waitSec = Number((json && json.retryAfterSec) || res.headers.get("Retry-After") || 0);\n' +
+    '        $("unlockStatus").textContent = waitSec > 0 ? ("Too many PIN attempts. Try again in " + waitSec + " seconds.") : "Too many PIN attempts. Wait and try again.";\n' +
+    '        return;\n' +
+    '      }\n' +
+    '      if (!res.ok) {\n' +
+    '        $("unlockStatus").textContent = (json && json.error) === "pin_not_configured" ? "PIN unlock is not configured on this console." : "That PIN was not accepted.";\n' +
+    '        return;\n' +
+    '      }\n' +
+    '      $("unlockStatus").textContent = "Unlocked.";\n' +
+    '      await bootUnlocked();\n' +
+    '    } catch (e) {\n' +
+    '      pin = "";\n' +
+    '      $("unlockStatus").textContent = "PIN unlock failed. Try again.";\n' +
     '    }\n' +
     '  }\n' +
     '  function publicKeyFromOptions(options, creating) {\n' +
@@ -2345,6 +2394,10 @@ function buildConsoleHtml(opts) {
     '    } catch (e) {}\n' +
     '    showUnlock("");\n' +
     '  }\n' +
+    '  if ($("btnPinUnlock")) $("btnPinUnlock").addEventListener("click", function () { unlockWithPin(); });\n' +
+    '  if ($("pinField")) $("pinField").addEventListener("keydown", function (ev) {\n' +
+    '    if (ev.key === "Enter") { ev.preventDefault(); unlockWithPin(); }\n' +
+    '  });\n' +
     '  $("btnPasskeyLogin").addEventListener("click", function () { loginWithPasskey(); });\n' +
     '  $("btnPasskey").addEventListener("click", function () { openPasskeyPanel(); });\n' +
     '  $("btnPasskeyRegister").addEventListener("click", function () { registerPasskey(); });\n' +

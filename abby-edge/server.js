@@ -34,6 +34,10 @@ const {
   createPasskeyAuth
 } = require('./passkey_auth.js');
 const {
+  verifyConsolePin,
+  createPinRateLimiter
+} = require('./console_pin.js');
+const {
   DEFAULT_REEF_CHAT_SYSTEM_PROMPT,
   loadChatSystemPrompt,
   resolveLegSystemPrompt,
@@ -769,6 +773,9 @@ function buildConfig(env, overrides) {
     sessionSlideAfterSec: o.sessionSlideAfterSec || 86400,
     sessionFailMax: o.sessionFailMax || 5,
     sessionFailWindowMs: o.sessionFailWindowMs || 60000,
+    consolePinHash: String(o.consolePinHash !== undefined ? o.consolePinHash : (e.ABBY_CONSOLE_PIN_HASH || '')).trim(),
+    pinFailMax: o.pinFailMax || 5,
+    pinFailWindowMs: o.pinFailWindowMs || 900000,
     passkeysFile: o.passkeysFile !== undefined ? o.passkeysFile : (e.ABBY_PASSKEYS_FILE || '/etc/abby-reef/passkeys.json'),
     webauthnRpId: o.webauthnRpId || e.ABBY_WEBAUTHN_RP_ID || 'claw.codebabe.dev',
     webauthnOrigin: o.webauthnOrigin || e.ABBY_WEBAUTHN_ORIGIN || 'https://claw.codebabe.dev',
@@ -911,6 +918,11 @@ function createEdgeApp(overrides) {
   }
 
   const sessionFailByIp = new Map();
+  const pinRateLimiter = createPinRateLimiter({
+    maxAttempts: cfg.pinFailMax,
+    windowMs: cfg.pinFailWindowMs,
+    nowFn: cfg.nowFn
+  });
 
   function bearerAuthorised(req) {
     if (!cfg.clientToken) return false;
@@ -1355,7 +1367,8 @@ function createEdgeApp(overrides) {
         cfg.surrealPass,
         cfg.driveClientSecret,
         cfg.driveRefreshToken,
-        cfg.jiraApiToken
+        cfg.jiraApiToken,
+        cfg.consolePinHash
       ];
     }
   });
@@ -2783,6 +2796,64 @@ function createEdgeApp(overrides) {
 
     if (req.method === 'GET' && isArc01ManifestPath(cleanPath)) {
       sendConsoleManifest(req, res, originalPath, startedAt);
+      return;
+    }
+
+    if (req.method === 'GET' && cleanPath === '/v1/console/auth-methods') {
+      sendJson(res, 200, {
+        pinEnabled: Boolean(cfg.consolePinHash),
+        passkeyEnabled: passkeyAuth.count() > 0,
+        edgeTokenEnabled: Boolean(cfg.clientToken)
+      }, '', startedAt, { route: 'console_auth_methods' });
+      return;
+    }
+
+    if (req.method === 'POST' && cleanPath === '/v1/console/pin') {
+      if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
+        sendJson(res, 415, { error: 'json_only' }, '', startedAt);
+        return;
+      }
+      readJsonBody(req, cfg.maxBody).then(function (bodyRes) {
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
+          return;
+        }
+        if (!cfg.consolePinHash) {
+          sendJson(res, 404, { error: 'pin_not_configured' }, '', startedAt, { route: 'console_pin' });
+          return;
+        }
+        const ip = clientIp(req);
+        const limit = pinRateLimiter.check(ip);
+        if (limit.limited) {
+          const payload = JSON.stringify({ error: 'pin_rate_limited', retryAfterSec: limit.retryAfterSec });
+          res.writeHead(429, {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payload),
+            'Cache-Control': 'no-store',
+            'Retry-After': String(limit.retryAfterSec)
+          });
+          res.end(payload);
+          logLine(429, '', startedAt, { route: 'console_pin' });
+          return;
+        }
+        const candidate = bodyRes.parsed && typeof bodyRes.parsed.pin === 'string' ? bodyRes.parsed.pin : '';
+        if (!verifyConsolePin(candidate, cfg.consolePinHash)) {
+          pinRateLimiter.recordFailure(ip);
+          sendJson(res, 401, { error: 'invalid_pin' }, '', startedAt, { route: 'console_pin' });
+          return;
+        }
+        pinRateLimiter.clear(ip);
+        const signed = mintConsoleSessionValue();
+        const payload = JSON.stringify({ ok: true, mode: 'pin' });
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+          'Set-Cookie': buildSessionCookie(req, signed, cfg.sessionTtlSec),
+          'Cache-Control': 'no-store'
+        });
+        res.end(payload);
+        logLine(200, '', startedAt, { route: 'console_pin' });
+      });
       return;
     }
 
@@ -4468,7 +4539,7 @@ if (require.main === module) {
   app.server.listen(app.cfg.port, app.cfg.host, function () {
     console.log(JSON.stringify({
       ts: new Date().toISOString(),
-      msg: 'abby-edge listening (d075)',
+      msg: 'abby-edge listening (d077)',
       host: app.cfg.host,
       port: app.cfg.port,
       workflows: ['cr'],
