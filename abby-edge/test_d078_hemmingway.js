@@ -266,9 +266,29 @@ describe('D-079 writer routes, GPU orchestration, D-028, and Drive save', functi
         return {
           Self: { HostName: 'claw-vm', TailscaleIPs: ['100.64.0.1'], Online: true },
           Peer: {
-            'node-comfy': { HostName: 'comfy-render-1', TailscaleIPs: ['100.64.0.9'], Online: true }
+            'node-comfy': { HostName: 'comfy-render-1', TailscaleIPs: ['100.64.0.9'], Online: true },
+            'node-qwen': { HostName: 'colab-qwen-g4', TailscaleIPs: ['100.64.0.44'], Online: true }
           }
         };
+      },
+      qwenLifecycle: {
+        snapshot: function () {
+          return {
+            backend: 'colab',
+            state: 'ONLINE',
+            activeIp: '',
+            hostname: 'colab-qwen-g4',
+            healthy: true,
+            activeMode: 'hemmingway'
+          };
+        },
+        refreshHealth: async function () { return this.snapshot(); },
+        ensureMode: async function (mode) {
+          return Object.assign(this.snapshot(), { activeMode: mode, gpuMode: mode });
+        },
+        noteActivity: function () {},
+        wake: async function () { return this.snapshot(); },
+        dispose: function () {}
       },
       networkTcpProbeFn: async function () { return true; },
       caddyHealthUrl: origin + '/health',
@@ -345,10 +365,10 @@ describe('D-079 writer routes, GPU orchestration, D-028, and Drive save', functi
     assert.strictEqual(cookieStatus.status, 200);
   });
 
-  it('returns HTTP 409 when ComfyUI is rendering and forceModeSwitch is false', async function () {
+  it('does not block Writer when ComfyUI is rendering on comfy-render-1', async function () {
     gcpStatus = 'RUNNING';
     comfyOnline = true;
-    hemmingwayOnline = false;
+    hemmingwayOnline = true;
     gpuMode = 'comfyui';
     queueRunning = [['render-1']];
     const busy = await jsonFetch(baseUrl + '/v1/writer/hemmingway', {
@@ -360,8 +380,9 @@ describe('D-079 writer routes, GPU orchestration, D-028, and Drive save', functi
       },
       body: JSON.stringify({ mode: 'draft', prompt: 'Do not interrupt the render.' })
     });
-    assert.strictEqual(busy.status, 409);
-    assert.strictEqual(busy.json.error, 'comfy_busy');
+    assert.strictEqual(busy.status, 200, busy.text);
+    assert.notStrictEqual(busy.json.error, 'comfy_busy');
+    assert.strictEqual(busy.json.hostname, 'colab-qwen-g4');
     queueRunning = [];
   });
 
@@ -404,7 +425,7 @@ describe('D-079 writer routes, GPU orchestration, D-028, and Drive save', functi
     assert.strictEqual(rpcDocs[1].portRole, 8811);
     assert.ok(driveSaves >= 1);
     await new Promise(function (resolve) { setTimeout(resolve, 50); });
-    assert.ok(sseEvents.indexOf('WAKING_GPU') !== -1 || sseEvents.indexOf('SWITCHING_GPU_MODE') !== -1);
+    assert.strictEqual(written.json.hostname, 'colab-qwen-g4');
   });
 
   it('switches GPU mode through POST /v1/gpu/mode and enriches /health without leaking secrets', async function () {
@@ -415,9 +436,10 @@ describe('D-079 writer routes, GPU orchestration, D-028, and Drive save', functi
         'Content-Type': 'application/json',
         'X-Correlation-Id': 'gpu-mode-1'
       },
-      body: JSON.stringify({ mode: 'comfyui', force: false })
+      body: JSON.stringify({ mode: 'qwen', force: false })
     });
     assert.strictEqual(switched.status, 200, switched.text);
+    assert.strictEqual(switched.json.activeMode, 'qwen');
     const health = await jsonFetch(baseUrl + '/health', {
       headers: { Authorization: 'Bearer ' + TOKEN }
     });

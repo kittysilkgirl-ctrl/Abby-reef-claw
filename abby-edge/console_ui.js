@@ -325,6 +325,7 @@ function buildConsoleHtml(opts) {
     '<button type="button" class="primary" id="btnNetworkVerify">Verify Ping Now</button>\n' +
     '<div class="card" id="gpuPowerCard">\n' +
     '<h3>comfy-render-1 power</h3>\n' +
+    '<p class="caption">ComfyUI only. Hemmingway does not run on this box.</p>\n' +
     '<p class="badge" id="gpuPowerBadge">GCP UNKNOWN</p>\n' +
     '<p class="caption" id="gpuLifecycleCaption">Lifecycle: UNKNOWN</p>\n' +
     '<p class="caption" id="gpuActiveZoneCaption">Active zone: unknown</p>\n' +
@@ -346,6 +347,8 @@ function buildConsoleHtml(opts) {
     '<p class="caption" id="qwenIpCaption">Tailscale IP: none</p>\n' +
     '<p class="caption" id="qwenIdleCaption">Idle sleep: idle</p>\n' +
     '<p class="caption" id="qwenCircuitCaption">Circuit breaker: closed</p>\n' +
+    '<p class="caption" id="qwenModeCaption">Active mode: stopped</p>\n' +
+    '<p class="caption">Hosts Qwen and Hemmingway one at a time on the 96 GB card.</p>\n' +
     '<div class="row">\n' +
     '<button type="button" class="primary" id="btnQwenWake">Wake Qwen</button>\n' +
     '<button type="button" class="danger" id="btnQwenSleep">Stop Qwen</button>\n' +
@@ -360,7 +363,7 @@ function buildConsoleHtml(opts) {
     '<p class="badge" id="writerStatusPill">Asleep</p>\n' +
     '<p class="badge" id="writerLicenceBadge">Hemmingway-1.5 • Personal / Non-Commercial (CC BY-NC 4.0)</p>\n' +
     '<div class="row" id="writerModelPills"></div>\n' +
-    '<p class="muted">Personal drafting, rewriting, humanising, and dialogue. Temperature 1.0 is recommended for natural prose.</p>\n' +
+    '<p class="muted">Personal drafting, rewriting, humanising, and dialogue on colab-qwen-g4. Temperature 1.0 is recommended for natural prose. comfy-render-1 stays ComfyUI only.</p>\n' +
     '<div class="row" id="writerModePills"></div>\n' +
     '<div class="row" id="writerThinkPills"></div>\n' +
     '<label>Temperature <span id="writerTempValue">1.0</span><input id="writerTemp" type="range" min="0.1" max="1.5" step="0.1" value="1.0"></label>\n' +
@@ -374,9 +377,9 @@ function buildConsoleHtml(opts) {
     '<label class="hidden" id="writerDrivePathWrap">Drive relative path<input id="writerDrivePath" type="text" placeholder="writing/draft.md" autocomplete="off"></label>\n' +
     '<div class="row">\n' +
     '<button type="button" class="primary" id="btnWriterSend">Write with Hemmingway</button>\n' +
-    '<button type="button" id="btnWriterGpuSwitch">Switch GPU Mode (Hemmingway / ComfyUI)</button>\n' +
+    '<button type="button" id="btnWriterGpuSwitch">Switch colab-qwen-g4 mode (Qwen / Hemmingway)</button>\n' +
     '</div>\n' +
-    '<p class="warnBanner hidden" id="writerBusyBanner">ComfyUI is rendering. Your draft is still here. Wait until the render finishes, or switch GPU mode with force if you mean to interrupt.</p>\n' +
+    '<p class="warnBanner hidden" id="writerBusyBanner">colab-qwen-g4 is switching models. Your draft is still here. Qwen chat falls back to Gemini or Grok until the card is free.</p>\n' +
     '<p class="status" id="writerStatusLine"></p>\n' +
     '<details id="writerThinkingWrap" class="hidden">\n' +
     '<summary>Thinking Trace</summary>\n' +
@@ -1358,7 +1361,6 @@ function buildConsoleHtml(opts) {
     '      if ($("studioJobStatus") && state.route === "studio") $("studioJobStatus").textContent = msg;\n' +
     '      if ($("gpuPowerStatus")) $("gpuPowerStatus").textContent = msg;\n' +
     '      if ($("studioStatusBadge")) $("studioStatusBadge").textContent = "WAKING GPU";\n' +
-    '      if ($("writerStatusPill")) $("writerStatusPill").textContent = "Waking GPU...";\n' +
     '      refreshStudioStatus().catch(function () {});\n' +
     '      if (state.surface === "network") refreshNetworkStatus(false).catch(function () {});\n' +
     '    });\n' +
@@ -1366,10 +1368,16 @@ function buildConsoleHtml(opts) {
     '      var data = {};\n' +
     '      try { data = JSON.parse(ev.data); } catch (e) {}\n' +
     '      var toMode = data.to || data.gpuMode || "";\n' +
+    '      if ($("writerStatusLine") && state.surface === "writer") $("writerStatusLine").textContent = "ComfyUI wake is separate from Writer. Writer runs on colab-qwen-g4.";\n' +
+    '    });\n' +
+    '    state.sse.addEventListener("qwen.mode.switching", function (ev) {\n' +
+    '      var data = {};\n' +
+    '      try { data = JSON.parse(ev.data); } catch (e) {}\n' +
+    '      var toMode = data.to || data.activeMode || "";\n' +
     '      if ($("writerStatusPill")) {\n' +
-    '        $("writerStatusPill").textContent = toMode === "comfyui" ? "Switching to ComfyUI..." : "Switching to Hemmingway...";\n' +
+    '        $("writerStatusPill").textContent = toMode === "qwen" ? "Switching to Qwen..." : "Switching to Hemmingway...";\n' +
     '      }\n' +
-    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = "Switching GPU mode" + (toMode ? (" to " + toMode) : "") + ".";\n' +
+    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = "Switching colab-qwen-g4" + (toMode ? (" to " + toMode) : "") + ".";\n' +
     '    });\n' +
 
     '    ["jira.issue.created", "jira.issue.commented", "jira.issue.transitioned", "jira.gem.reviewed"].forEach(function (evtName) {\n' +
@@ -2328,10 +2336,11 @@ function buildConsoleHtml(opts) {
     '  }\n' +
     '  function writerStatusLabel(data) {\n' +
     '    var d = data || {};\n' +
-    '    if (d.queue_running > 0) return "Busy: ComfyUI Rendering";\n' +
-    '    if (d.lifecycle_state === "STARTING") return "Waking GPU...";\n' +
-    '    if (d.hemmingwayHealthy || d.gpuMode === "hemmingway") return "Hemmingway Ready";\n' +
-    '    if (d.lifecycle_state === "STOPPED" || d.gpuMode === "idle" || !d.gpuMode || d.gpuMode === "unknown") return "Asleep";\n' +
+    '    if (d.activeMode === "switching" || d.gpuMode === "switching") return "Switching models...";\n' +
+    '    if (d.lifecycle_state === "WAKING" || d.lifecycle_state === "STARTING") return "Waking colab-qwen-g4...";\n' +
+    '    if (d.hemmingwayHealthy || d.activeMode === "hemmingway" || d.gpuMode === "hemmingway") return "Hemmingway Ready";\n' +
+    '    if (d.activeMode === "qwen") return "Qwen loaded";\n' +
+    '    if (d.lifecycle_state === "STOPPED" || d.activeMode === "stopped" || !d.activeMode) return "Asleep";\n' +
     '    return "Asleep";\n' +
     '  }\n' +
     '  function renderWriterChrome() {\n' +
@@ -2379,9 +2388,9 @@ function buildConsoleHtml(opts) {
     '      return;\n' +
     '    }\n' +
     '    var data = r.json || {};\n' +
-    '    state.writerGpuMode = data.gpuMode || "idle";\n' +
+    '    state.writerGpuMode = data.activeMode || data.gpuMode || "stopped";\n' +
     '    if ($("writerStatusPill")) $("writerStatusPill").textContent = writerStatusLabel(data);\n' +
-    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "GPU mode: " + (data.gpuMode || "unknown") + (data.hemmingwayConfigured ? "" : " · Hemmingway is not configured on claw-vm.");\n' +
+    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "colab-qwen-g4 mode: " + (data.activeMode || data.gpuMode || "unknown") + (data.hemmingwayConfigured ? "" : " · Hemmingway is not configured on claw-vm.");\n' +
     '  }\n' +
     '  async function sendWriterRequest() {\n' +
     '    if ($("writerBusyBanner")) $("writerBusyBanner").classList.add("hidden");\n' +
@@ -2398,10 +2407,10 @@ function buildConsoleHtml(opts) {
     '      body.saveToDrive = { relativePath: ($("writerDrivePath") && $("writerDrivePath").value) || "writing/hemmingway-draft.md" };\n' +
     '    }\n' +
     '    var r = await postJson("/v1/writer/hemmingway", body, false);\n' +
-    '    if (r.status === 409) {\n' +
+    '    if (r.status === 409 || r.status === 503) {\n' +
     '      if ($("writerBusyBanner")) $("writerBusyBanner").classList.remove("hidden");\n' +
-    '      if ($("writerStatusPill")) $("writerStatusPill").textContent = "Busy: ComfyUI Rendering";\n' +
-    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = (r.json && r.json.message) || "ComfyUI is rendering. Your draft is still here.";\n' +
+    '      if ($("writerStatusPill")) $("writerStatusPill").textContent = "Switching models...";\n' +
+    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = (r.json && (r.json.message || r.json.error)) || "colab-qwen-g4 is switching models. Your draft is still here.";\n' +
     '      return;\n' +
     '    }\n' +
     '    if (!r.ok) {\n' +
@@ -2423,13 +2432,13 @@ function buildConsoleHtml(opts) {
     '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "Prose ready. Licence " + (data.license || "CC-BY-NC-4.0") + ".";\n' +
     '  }\n' +
     '  async function switchWriterGpuMode() {\n' +
-    '    var next = state.writerGpuMode === "hemmingway" ? "comfyui" : "hemmingway";\n' +
-    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "Switching GPU mode to " + next + ".";\n' +
+    '    var next = state.writerGpuMode === "hemmingway" ? "qwen" : "hemmingway";\n' +
+    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "Switching colab-qwen-g4 to " + next + ".";\n' +
     '    var r = await postJson("/v1/gpu/mode", { mode: next, force: false }, false);\n' +
-    '    if (r.status === 409) {\n' +
+    '    if (r.status === 409 || r.status === 503) {\n' +
     '      if ($("writerBusyBanner")) $("writerBusyBanner").classList.remove("hidden");\n' +
-    '      if ($("writerStatusPill")) $("writerStatusPill").textContent = "Busy: ComfyUI Rendering";\n' +
-    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = (r.json && r.json.message) || "ComfyUI is rendering. GPU mode was left unchanged.";\n' +
+    '      if ($("writerStatusPill")) $("writerStatusPill").textContent = "Switching models...";\n' +
+    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = (r.json && (r.json.message || r.json.error)) || "colab-qwen-g4 is switching models. Mode was left unchanged.";\n' +
     '      return;\n' +
     '    }\n' +
     '    if (!r.ok) {\n' +
@@ -2490,11 +2499,17 @@ function buildConsoleHtml(opts) {
     '        seen.textContent = "LastSeen: " + node.last_seen;\n' +
     '        card.appendChild(seen);\n' +
     '      }\n' +
-    '      if (node.hostname === "comfy-render-1" || node.gpuMode) {\n' +
+    '      if (node.hostname === "colab-qwen-g4") {\n' +
+    '        var qwenModeLine = document.createElement("p");\n' +
+    '        qwenModeLine.className = "caption";\n' +
+    '        qwenModeLine.textContent = "Active mode: " + (node.activeMode || node.gpuMode || "stopped") + " · Qwen and Hemmingway share this card one at a time.";\n' +
+    '        card.appendChild(qwenModeLine);\n' +
+    '      }\n' +
+    '      if (node.hostname === "comfy-render-1") {\n' +
     '        var gpuLine = document.createElement("p");\n' +
     '        gpuLine.className = "caption";\n' +
     '        var coolSec = Number(node.cooldown_remaining_sec || 0);\n' +
-    '        gpuLine.textContent = "GPU mode: " + (node.gpuMode || "unknown") + " · idle watchdog: " + (coolSec > 0 ? (coolSec + " s remaining") : "idle");\n' +
+    '        gpuLine.textContent = "ComfyUI only · GPU mode: " + (node.gpuMode || "comfyui") + " · idle watchdog: " + (coolSec > 0 ? (coolSec + " s remaining") : "idle");\n' +
     '        card.appendChild(gpuLine);\n' +
     '        var placeLine = document.createElement("p");\n' +
     '        placeLine.className = "caption";\n' +
@@ -2577,6 +2592,7 @@ function buildConsoleHtml(opts) {
     '    }\n' +
     '    var circuit = data.circuitBreaker || {};\n' +
     '    if ($("qwenCircuitCaption")) $("qwenCircuitCaption").textContent = "Circuit breaker: " + (circuit.state || "closed");\n' +
+    '    if ($("qwenModeCaption")) $("qwenModeCaption").textContent = "Active mode: " + (data.activeMode || "stopped");\n' +
     '  }\n' +
     '  async function refreshQwenPower() {\n' +
     '    var r = await getJson("/api/qwen/status");\n' +

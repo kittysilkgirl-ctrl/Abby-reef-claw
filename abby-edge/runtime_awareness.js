@@ -91,7 +91,8 @@ function formatRuntimeStateBlock(state) {
   const legs = Array.isArray(s.legs) ? s.legs : [];
   return [
     'RUNTIME_STATE (factual snapshot; not a permission to act):',
-    '- Attached Compute: comfy-render-1 (RTX PRO 6000 Blackwell, 96 GB VRAM over Tailscale).',
+    '- Attached Compute: comfy-render-1 (RTX PRO 6000 Blackwell, 96 GB VRAM over Tailscale) is ComfyUI-only.',
+    '- Writer and Qwen host: colab-qwen-g4 runs qwen4-35b-a3b or HemmingwayAI/Hemmingway-1.5, never both at once.',
     '- GPU power: ' + String(compute.gcp_status || 'UNKNOWN') + '; lifecycle: ' + String(compute.lifecycle_state || 'UNKNOWN') + '; online: ' + String(compute.online === true) + '.',
     '- Queue running: ' + String(compute.queue_running == null ? 'unknown' : compute.queue_running) + '; pending: ' + String(compute.queue_pending == null ? 'unknown' : compute.queue_pending) + '.',
     '- Pipelines: T2V, I2V, Image, Draft/Master via abby-edge /api/render/* only.',

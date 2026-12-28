@@ -135,6 +135,10 @@ function createColabBackend(deps) {
     if (fs.existsSync(bootstrapPath)) {
       await runCli(['upload', '-s', sessionName, bootstrapPath, remoteScript]);
     }
+    const daemonPath = String(cfg.qwenModeDaemonScript || path.join(path.dirname(bootstrapPath), 'qwen-mode-daemon.py'));
+    if (fs.existsSync(daemonPath)) {
+      await runCli(['upload', '-s', sessionName, daemonPath, '/content/qwen-mode-daemon.py']);
+    }
 
     const authKey = String(cfg.tailscaleAuthKeyQwen || '');
     const modelName = String(cfg.qwenModelName || cfg.qwenModel || 'qwen4-35b-a3b');
@@ -142,21 +146,38 @@ function createColabBackend(deps) {
     const port = String(cfg.qwenVllmPort || 8000);
     const hostname = String(cfg.qwenTailscaleHostname || 'colab-qwen-g4');
     const extraVllm = String(cfg.qwenVllmExtraArgs || '--enable-prefix-caching');
+    const hemmingwayPort = String(cfg.hemmingwayVllmPort || 8001);
+    const modePort = String(cfg.qwenModeDaemonPort || 8792);
+    const initialMode = String(cfg.qwenInitialMode || 'qwen');
+    const prepull = cfg.hemmingwayPrepullOnWake === false ? 'false' : 'true';
+    const hemmingwayGcs = String(cfg.hemmingwayGcsUri || '');
+    const qwenGcs = String(cfg.qwenGcsUri || '');
+    const modeToken = String(cfg.qwenModeDaemonToken || cfg.gpuModeDaemonToken || '');
+    const hemmingwayKey = String(cfg.hemmingwayApiKey || '');
 
     const remoteCmd = [
       'IFS= read -r TAILSCALE_AUTHKEY_QWEN',
-      'export TAILSCALE_AUTHKEY_QWEN',
+      'IFS= read -r HEMMINGWAY_VLLM_API_KEY',
+      'IFS= read -r QWEN_MODE_DAEMON_TOKEN',
+      'export TAILSCALE_AUTHKEY_QWEN HEMMINGWAY_VLLM_API_KEY QWEN_MODE_DAEMON_TOKEN',
       'export QWEN_MODEL_NAME=' + JSON.stringify(modelName),
       'export QWEN_HF_MODEL=' + JSON.stringify(hfModel),
       'export QWEN_VLLM_PORT=' + JSON.stringify(port),
       'export QWEN_TAILSCALE_HOSTNAME=' + JSON.stringify(hostname),
       'export QWEN_VLLM_EXTRA_ARGS=' + JSON.stringify(extraVllm),
+      'export HEMMINGWAY_VLLM_PORT=' + JSON.stringify(hemmingwayPort),
+      'export QWEN_MODE_DAEMON_PORT=' + JSON.stringify(modePort),
+      'export QWEN_INITIAL_MODE=' + JSON.stringify(initialMode),
+      'export HEMMINGWAY_PREPULL_ON_WAKE=' + JSON.stringify(prepull),
+      'export HEMMINGWAY_GCS_URI=' + JSON.stringify(hemmingwayGcs),
+      'export QWEN_GCS_URI=' + JSON.stringify(qwenGcs),
+      'export QWEN_MODE_DAEMON_PY=/content/qwen-mode-daemon.py',
       'bash ' + remoteScript
     ].join('; ');
 
     await runCli(['ssh', '-s', sessionName, '--', 'bash', '-lc', remoteCmd], {
       timeout: Number(cfg.qwenBootstrapTimeoutMs) > 0 ? Number(cfg.qwenBootstrapTimeoutMs) : 900000,
-      stdin: authKey + '\n'
+      stdin: authKey + '\n' + hemmingwayKey + '\n' + modeToken + '\n'
     });
 
     return { ok: true, backend: 'colab', sessionName: sessionName, hostname: hostname };

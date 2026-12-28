@@ -5,6 +5,7 @@ function matchWriterPath(cleanPath) {
   if (p === '/v1/writer/status') return { kind: 'status' };
   if (p === '/v1/writer/hemmingway') return { kind: 'write' };
   if (p === '/v1/gpu/mode') return { kind: 'gpu_mode' };
+  if (p === '/v1/qwen/mode') return { kind: 'gpu_mode' };
   return null;
 }
 
@@ -12,6 +13,7 @@ function createWriterRoutes(deps) {
   const d = deps || {};
   const cfg = d.cfg || {};
   const writer = d.writer;
+  const qwenLifecycle = d.qwenLifecycle;
   const gpuLifecycle = d.gpuLifecycle;
   const driveSink = d.driveSink;
   const authoriseRequest = d.authoriseRequest;
@@ -21,19 +23,31 @@ function createWriterRoutes(deps) {
   const emitSseEvent = typeof d.emitSseEvent === 'function' ? d.emitSseEvent : function () {};
   const nowFn = typeof d.nowFn === 'function' ? d.nowFn : Date.now;
 
+  function qwenSnap() {
+    return qwenLifecycle && typeof qwenLifecycle.snapshot === 'function'
+      ? qwenLifecycle.snapshot()
+      : { activeMode: 'stopped', state: 'STOPPED', healthy: false, hostname: 'colab-qwen-g4', activeIp: '' };
+  }
+
   async function statusPayload() {
-    const gpu = gpuLifecycle && typeof gpuLifecycle.getGpuModeSnapshot === 'function'
-      ? await gpuLifecycle.getGpuModeSnapshot()
-      : { gpuMode: 'unknown', hemmingwayHealthy: false };
+    if (qwenLifecycle && typeof qwenLifecycle.refreshHealth === 'function') {
+      try { await qwenLifecycle.refreshHealth(); } catch (e) {}
+    }
+    const snap = qwenSnap();
+    const gpu = gpuLifecycle && typeof gpuLifecycle.snapshot === 'function' ? gpuLifecycle.snapshot() : {};
     const health = writer && typeof writer.probeHealth === 'function'
       ? await writer.probeHealth()
       : { ok: false };
     const configured = writer && typeof writer.isConfigured === 'function' ? writer.isConfigured() : false;
+    const activeMode = snap.activeMode || 'stopped';
     return {
       ok: true,
-      gpuMode: gpu.gpuMode || 'unknown',
+      activeMode: activeMode,
+      gpuMode: activeMode,
+      hostname: snap.hostname || 'colab-qwen-g4',
+      backend: snap.backend || String(cfg.qwenBackend || 'colab'),
       hemmingwayConfigured: Boolean(configured),
-      hemmingwayHealthy: Boolean(health.ok || gpu.hemmingwayHealthy),
+      hemmingwayHealthy: Boolean(health.ok || activeMode === 'hemmingway'),
       license: 'CC-BY-NC-4.0',
       modelTarget: 'hemmingway-1.5',
       commercialSafeSeam: 'gemma-4-31b',
@@ -41,12 +55,37 @@ function createWriterRoutes(deps) {
       defaultThinkingLevel: 'xhigh',
       defaultTemperature: 1.0,
       modes: ['draft', 'rewrite', 'humanize', 'dialogue'],
-      lifecycle_state: gpu.lifecycle_state,
-      gcp_status: gpu.gcp_status,
-      activeZone: gpu.activeZone,
-      activeInstanceName: gpu.activeInstanceName,
-      activeIp: gpu.activeIp,
-      billingTier: gpu.billingTier
+      lifecycle_state: snap.state || 'STOPPED',
+      activeIp: snap.activeIp || '',
+      comfyHost: 'comfy-render-1',
+      comfyRole: 'comfyui-only',
+      activeZone: gpu.activeZone || '',
+      activeInstanceName: gpu.activeInstanceName || '',
+      billingTier: gpu.billingTier || ''
+    };
+  }
+
+  async function ensureWriterHost(modelTarget, correlationId) {
+    if (modelTarget === 'gemma-4-31b') {
+      return { activeMode: 'gemma', gpuMode: 'gemma', hostname: 'gemma' };
+    }
+    if (!qwenLifecycle || typeof qwenLifecycle.ensureMode !== 'function') {
+      const err = new Error('qwen_lifecycle_missing');
+      err.status = 503;
+      throw err;
+    }
+    emitSseEvent('qwen.mode.switching', {
+      correlationId: correlationId,
+      to: 'hemmingway',
+      hostname: 'colab-qwen-g4'
+    });
+    const snap = await qwenLifecycle.ensureMode('hemmingway', { correlationId: correlationId });
+    return {
+      activeMode: (snap && snap.activeMode) || 'hemmingway',
+      gpuMode: (snap && snap.activeMode) || 'hemmingway',
+      activeIp: snap && snap.activeIp,
+      hostname: (snap && snap.hostname) || 'colab-qwen-g4',
+      backend: snap && snap.backend
     };
   }
 
@@ -96,25 +135,23 @@ function createWriterRoutes(deps) {
 
       if (matched.kind === 'gpu_mode') {
         const mode = String(parsed.mode || '').trim().toLowerCase();
-        if (mode !== 'hemmingway' && mode !== 'comfyui') {
+        if (mode !== 'hemmingway' && mode !== 'qwen') {
           sendJson(res, 400, { ok: false, error: 'invalid_mode' }, correlationId, startedAt, { route: 'gpu_mode' });
           return true;
         }
         try {
-          const result = await gpuLifecycle.ensureGpuMode(mode, {
-            forceModeSwitch: Boolean(parsed.force || parsed.forceModeSwitch),
-            correlationId: correlationId
-          });
-          sendJson(res, 200, Object.assign({ ok: true, correlationId: correlationId }, result), correlationId, startedAt, { route: 'gpu_mode' });
+          if (!qwenLifecycle || typeof qwenLifecycle.ensureMode !== 'function') {
+            const err = new Error('qwen_lifecycle_missing');
+            err.status = 503;
+            throw err;
+          }
+          const result = await qwenLifecycle.ensureMode(mode, { correlationId: correlationId });
+          sendJson(res, 200, Object.assign({ ok: true, correlationId: correlationId, gpuMode: result.activeMode }, result), correlationId, startedAt, { route: 'gpu_mode' });
         } catch (err) {
           const status = (err && err.status) || 502;
           sendJson(res, status, {
             ok: false,
-            error: String((err && err.message) || 'gpu_mode_failed'),
-            message: err && err.status === 409
-              ? 'ComfyUI is rendering. The GPU mode was left unchanged.'
-              : undefined,
-            queue_running: err && err.queue_running
+            error: String((err && err.message) || 'gpu_mode_failed')
           }, correlationId, startedAt, { route: 'gpu_mode' });
         }
         return true;
@@ -122,17 +159,10 @@ function createWriterRoutes(deps) {
 
       try {
         const modelTarget = String(parsed.modelTarget || 'hemmingway-1.5');
-        const targetMode = 'hemmingway';
-        const gpu = await gpuLifecycle.ensureGpuMode(targetMode, {
-          forceModeSwitch: Boolean(parsed.forceModeSwitch || parsed.force),
-          correlationId: correlationId
-        });
+        const host = await ensureWriterHost(modelTarget, correlationId);
         const written = await writer.write(parsed);
-        if (gpuLifecycle && typeof gpuLifecycle.noteActivity === 'function') {
-          gpuLifecycle.noteActivity();
-        }
-        if (gpuLifecycle && typeof gpuLifecycle.noteHemmingwayActivity === 'function') {
-          await gpuLifecycle.noteHemmingwayActivity();
+        if (qwenLifecycle && typeof qwenLifecycle.noteActivity === 'function') {
+          qwenLifecycle.noteActivity();
         }
 
         let drive = null;
@@ -193,7 +223,9 @@ function createWriterRoutes(deps) {
 
         emitSseEvent('writer.hemmingway.completed', {
           correlationId: correlationId,
-          gpuMode: gpu.gpuMode || 'hemmingway',
+          gpuMode: host.gpuMode || 'hemmingway',
+          activeMode: host.activeMode || 'hemmingway',
+          hostname: host.hostname || 'colab-qwen-g4',
           license: written.license
         });
 
@@ -203,7 +235,10 @@ function createWriterRoutes(deps) {
           text: written.text,
           thinking: written.thinking,
           license: written.license,
-          gpuMode: gpu.gpuMode || 'hemmingway',
+          gpuMode: host.gpuMode || 'hemmingway',
+          activeMode: host.activeMode || 'hemmingway',
+          hostname: host.hostname || 'colab-qwen-g4',
+          activeIp: host.activeIp || '',
           modelTarget: written.modelTarget,
           mode: written.mode,
           thinkingLevel: written.thinkingLevel,
@@ -215,11 +250,7 @@ function createWriterRoutes(deps) {
         const status = (err && err.status) || 502;
         sendJson(res, status, {
           ok: false,
-          error: String((err && err.message) || 'writer_failed'),
-          message: err && err.status === 409
-            ? 'ComfyUI is rendering. The draft was left unchanged.'
-            : undefined,
-          queue_running: err && err.queue_running
+          error: String((err && err.message) || 'writer_failed')
         }, correlationId, startedAt, { route: 'writer_hemmingway' });
       }
       return true;
