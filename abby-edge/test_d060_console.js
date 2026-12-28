@@ -201,6 +201,7 @@ async function runTests() {
     assert.ok(html.indexOf('#pair=') !== -1);
     assert.ok(html.indexOf('Send Wrapped') !== -1);
     assert.ok(html.indexOf('Send Raw') !== -1);
+    assert.ok(html.indexOf('New Chat') !== -1);
     assert.ok(html.indexOf('STUDIO') !== -1);
     assert.ok(html.indexOf('Studio / Render') !== -1);
     assert.ok(/authoris|Unlock|colour|artefact/i.test(html) || html.indexOf('Unlock this phone') !== -1);

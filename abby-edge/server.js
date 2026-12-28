@@ -90,6 +90,19 @@ const {
 const {
   createNetworkStatus
 } = require('./network_status.js');
+const {
+  buildBrowserTaskPayload,
+  browserStartUrlFits,
+  fetchOpenWebPageText,
+  isCookieConsentSafetyBlock
+} = require('./browser_open_web.js');
+const {
+  normalizeSessionId,
+  createChatSessionStore,
+  formatLatestFactsBlock,
+  formatSessionHistoryBlock,
+  buildOpenClawMessages
+} = require('./chat_session.js');
 
 const STOP_WORDS = new Set([
   'about', 'after', 'again', 'against', 'also', 'because', 'been', 'before', 'being', 'between', 'both',
@@ -765,6 +778,7 @@ function buildConfig(env, overrides) {
     llmTimeoutMs: baseLlmTimeout,
     llmMaxTimeoutMs: Math.max(baseLlmTimeout, maxLlmTimeout),
     browserTimeoutMs: o.browserTimeoutMs || Number(e.ABBY_BROWSER_TIMEOUT_MS || 25000),
+    openWebFetchImpl: o.openWebFetchImpl || null,
     gatewayTimeoutMs: o.gatewayTimeoutMs || 45000,
     surrealTimeoutMs: o.surrealTimeoutMs || 5000,
     driveTimeoutMs: o.driveTimeoutMs || Number(e.ABBY_DRIVE_TIMEOUT_MS || 30000),
@@ -893,6 +907,7 @@ function createEdgeApp(overrides) {
   let eventSeq = 0;
   const sseClients = new Set();
   const qwenCircuit = { failures: 0, openUntil: 0, lastError: '' };
+  const chatSessions = createChatSessionStore();
 
   function logLine(status, correlationId, startedAt, extra) {
     if (cfg.quietLogs) return;
@@ -1428,8 +1443,10 @@ function createEdgeApp(overrides) {
       correlationId: correlationId,
       historyId: '',
       route: routeName,
+      sessionId: persist.sessionId || '',
       querySha256: qHash,
       query: queryText.slice(0, 2000),
+      replyPreview: String(stitchedReply || '').slice(0, 1200),
       subject: subjectNames[0] || 'general_turn',
       subjects: subjectNames,
       keywords: [],
@@ -2161,26 +2178,61 @@ function createEdgeApp(overrides) {
         const explicit = Boolean(spec && typeof spec === 'object' && typeof spec.start_url === 'string' && spec.start_url.trim());
         const candidates = explicit ? [target.url] : (autoUrls.length ? autoUrls.slice(0, 3) : [target.url]);
         const goal = (spec && typeof spec === 'object' && spec.goal) ? String(spec.goal) : prompt;
+        const openWebFetch = cfg.openWebFetchImpl || fetch;
         let lastError = 'browser_error';
+        let lastSafetyText = '';
         for (let i = 0; i < candidates.length; i += 1) {
           const startUrl = candidates[i];
           if (!explicit && (isGoogleSearchOrSorryUrl(startUrl) || !isFetchableOpenUrl(startUrl))) continue;
+          async function fallbackOpenWeb(reason) {
+            const fetched = await fetchOpenWebPageText(startUrl, openWebFetch, Math.min(timeoutMs, 8000));
+            if (fetched && fetched.ok && fetched.text) {
+              return {
+                leg: 'browser',
+                ok: true,
+                status: 'ok',
+                timeoutMs: timeoutMs,
+                durationMs: cfg.nowFn() - t0,
+                reply: fetched.text,
+                model: 'browser',
+                startUrl: startUrl,
+                fetchFallbackUsed: true,
+                fetchFallbackReason: reason,
+                groundingSources: [tagSource({ url: startUrl, title: startUrl })]
+              };
+            }
+            return null;
+          }
+          if (!browserStartUrlFits(startUrl)) {
+            const fitted = await fallbackOpenWeb('start_url_exceeds_browser_max_500');
+            if (fitted) return fitted;
+            lastError = 'browser_start_url_too_long';
+            continue;
+          }
           try {
+            const payload = buildBrowserTaskPayload(startUrl, goal);
             const r = await fetch(cfg.browserUrl, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', 'X-API-Key': cfg.browserToken, 'X-Correlation-Id': correlationId },
-              body: JSON.stringify({ start_url: startUrl, goal: goal }),
+              body: JSON.stringify(payload),
               signal: AbortSignal.timeout(timeoutMs)
             });
             if (!r.ok) {
               lastError = 'browser_http_' + r.status;
+              if (r.status === 422 || r.status === 400) {
+                const fitted = await fallbackOpenWeb(lastError);
+                if (fitted) return fitted;
+              }
               continue;
             }
             const d = await r.json();
             const out = (d && (d.final_response || d.result || d.answer || d.output)) || d;
             const text = typeof out === 'string' ? out.trim() : JSON.stringify(out);
             const rawDump = typeof d === 'string' ? d : JSON.stringify(d || {});
-            if (isBrowserSafetyBlocked(text) || isBrowserSafetyBlocked(rawDump)) {
+            if (isBrowserSafetyBlocked(text) || isBrowserSafetyBlocked(rawDump) || isCookieConsentSafetyBlock(text) || isCookieConsentSafetyBlock(rawDump)) {
+              lastSafetyText = text;
+              const fitted = await fallbackOpenWeb('browser_safety_confirmation_required');
+              if (fitted) return fitted;
               return {
                 leg: 'browser',
                 ok: false,
@@ -2206,7 +2258,21 @@ function createEdgeApp(overrides) {
           } catch (browserErr) {
             const isTo = Boolean(browserErr && (browserErr.name === 'TimeoutError' || browserErr.name === 'AbortError'));
             lastError = isTo ? ('branch_timeout_' + timeoutMs + 'ms') : String((browserErr && browserErr.message) || 'browser_error');
+            const fitted = await fallbackOpenWeb(lastError);
+            if (fitted) return fitted;
           }
+        }
+        if (lastSafetyText) {
+          return {
+            leg: 'browser',
+            ok: false,
+            status: 'safety_blocked',
+            timeoutMs: timeoutMs,
+            durationMs: cfg.nowFn() - t0,
+            error: 'browser_safety_confirmation_required',
+            reply: lastSafetyText,
+            model: 'browser'
+          };
         }
         throw new Error(lastError);
       }
@@ -2225,17 +2291,23 @@ function createEdgeApp(overrides) {
     }
   }
 
-  async function callOpenClawDirect(query, correlationId) {
+  async function callOpenClawDirect(query, correlationId, sessionOpts) {
     const t0 = cfg.nowFn();
+    const so = sessionOpts || {};
+    const sessionId = normalizeSessionId(so.sessionId);
+    const sessionKey = sessionId ? (cfg.sessionKey + ':' + sessionId) : cfg.sessionKey;
+    const messages = Array.isArray(so.messages) && so.messages.length
+      ? so.messages
+      : [{ role: 'user', content: query }];
     const r = await fetch(cfg.gatewayUrl, {
       method: 'POST',
       headers: {
         'Authorization': 'Bearer ' + cfg.gatewayToken,
         'Content-Type': 'application/json',
-        'x-openclaw-session-key': cfg.sessionKey,
+        'x-openclaw-session-key': sessionKey,
         'X-Correlation-Id': correlationId
       },
-      body: JSON.stringify({ model: 'openclaw', stream: false, messages: [{ role: 'user', content: query }] }),
+      body: JSON.stringify({ model: 'openclaw', stream: false, messages: messages }),
       signal: AbortSignal.timeout(cfg.gatewayTimeoutMs)
     });
     if (!r.ok) throw new Error('openclaw_http_' + r.status);
@@ -2248,7 +2320,7 @@ function createEdgeApp(overrides) {
   async function callOpenClawWithFallback(query, correlationId, opts) {
     const o = opts || {};
     try {
-      return await callOpenClawDirect(query, correlationId);
+      return await callOpenClawDirect(query, correlationId, o);
     } catch (e) {
       if (!o.allowGeminiFallback) throw e;
       const gem = await runSingleLeg(
@@ -2281,7 +2353,8 @@ function createEdgeApp(overrides) {
     invokeGeminiCall: invokeGeminiCall,
     invokeQwenRaw: invokeQwenRaw,
     invokeGrokCall: invokeGrokCall,
-    isQwenCircuitOpen: function () { return cfg.nowFn() < qwenCircuit.openUntil; }
+    isQwenCircuitOpen: function () { return cfg.nowFn() < qwenCircuit.openUntil; },
+    openWebFetchImpl: cfg.openWebFetchImpl || fetch
   });
 
   const prequeryFacts = createPrequeryFacts({
@@ -4001,7 +4074,8 @@ function createEdgeApp(overrides) {
       // --- 3-STAGE GATED CR CODING WORKFLOW ---
       if (isCrWorkflow) {
         const crText = normalizeCrText(parsed && parsed.cr);
-        const rawReq = typeof (parsed && parsed.requirement) === 'string' ? parsed.requirement.trim() : '';
+        let rawReq = typeof (parsed && parsed.requirement) === 'string' ? parsed.requirement.trim() : '';
+        if (!rawReq && crText) rawReq = crText;
         if (!crText || crText.length > cfg.maxCrChars) {
           sendJson(res, 400, { error: 'cr_invalid' }, correlationId, startedAt);
           return;
@@ -4076,6 +4150,57 @@ function createEdgeApp(overrides) {
                 opts.temperature,
                 opts.topP
               );
+            },
+            callFallbackCoder: async function (opts) {
+              const prompt = opts && opts.prompt;
+              const timeoutMs = (opts && opts.timeoutMs) || cfg.workflowStage2TimeoutMs || 180000;
+              const correlationId = (opts && opts.correlationId) || '';
+              if (cfg.xaiKey) {
+                try {
+                  const grok = await invokeGrokCall({
+                    prompt: prompt,
+                    maxTokens: 8192,
+                    timeoutMs: timeoutMs,
+                    correlationId: correlationId,
+                    model: cfg.grokModel || 'grok-4.3',
+                    webSearch: false,
+                    systemInstruction: 'You are the Abby Reef fallback coding leg. Output only the requested code. Obey D-051: no Markdown tables, HTML tables, or CSS grids.'
+                  });
+                  if (grok && grok.ok && (grok.text || grok.reply)) {
+                    return {
+                      ok: true,
+                      rawText: grok.text || grok.reply,
+                      reply: grok.text || grok.reply,
+                      provider: 'grok',
+                      model: grok.model || cfg.grokModel || 'grok-4.3'
+                    };
+                  }
+                } catch (grokErr) {}
+              }
+              if (cfg.geminiKey) {
+                try {
+                  const gem = await invokeGeminiCall({
+                    prompt: prompt,
+                    maxTokens: 8192,
+                    timeoutMs: timeoutMs,
+                    correlationId: correlationId,
+                    temperature: 0.2,
+                    webSearch: false,
+                    model: cfg.geminiModel,
+                    systemInstruction: 'You are the Abby Reef fallback coding leg. Output only the requested code. Obey D-051: no Markdown tables, HTML tables, or CSS grids.'
+                  });
+                  if (gem && gem.ok && gem.text) {
+                    return {
+                      ok: true,
+                      rawText: gem.text,
+                      reply: gem.text,
+                      provider: 'gemini',
+                      model: gem.model || cfg.geminiModel
+                    };
+                  }
+                } catch (gemErr) {}
+              }
+              return { ok: false, error: 'coding_fallback_unavailable' };
             }
           });
           let jiraReceipt = null;
@@ -4435,9 +4560,36 @@ function createEdgeApp(overrides) {
             });
           } catch (planErr) {}
         }
+        const sessionId = normalizeSessionId(parsed.sessionId);
+        if (sessionId) {
+          chatSessions.mergeClientTurns(sessionId, parsed.sessionTurns);
+          const existing = chatSessions.get(sessionId);
+          if (!existing.turns.length && typeof surrealQuery === 'function' && cfg.surrealPass) {
+            try {
+              const hist = await surrealQuery(
+                'SELECT query, replyPreview, sessionId, committedIso FROM adhesive_token WHERE facet = $facet AND portRole = 8812 AND sessionId = $sessionId ORDER BY committedIso ASC LIMIT 24;',
+                { facet: 'history', sessionId: sessionId }
+              );
+              const last = hist && hist.length ? hist[hist.length - 1] : null;
+              const rows = (last && Array.isArray(last.result)) ? last.result : [];
+              const hydrated = [];
+              rows.forEach(function (row) {
+                if (!row || String(row.sessionId || '') !== sessionId) return;
+                if (row.query) hydrated.push({ role: 'user', text: String(row.query) });
+                if (row.replyPreview) hydrated.push({ role: 'assistant', text: String(row.replyPreview) });
+              });
+              if (hydrated.length) chatSessions.replaceTurns(sessionId, hydrated);
+            } catch (hydrateErr) {}
+          }
+        }
+        const sessionRec = sessionId ? chatSessions.get(sessionId) : { turns: [], facts: {} };
+        const sessionHistoryBlock = formatSessionHistoryBlock(sessionRec.turns);
+        const latestFactsBlock = formatLatestFactsBlock(sessionRec.facts);
         const preparedQuery = injectRuntimeContext(query, {
           runtimeState: turnCtx.runtimeBlock,
           todayLedger: turnCtx.ledgerBlock,
+          sessionHistory: sessionHistoryBlock,
+          latestSessionFacts: latestFactsBlock,
           shapedFacts: factBlock
         });
         const gw = await callOpenClawWithFallback(preparedQuery, correlationId, {
@@ -4447,7 +4599,9 @@ function createEdgeApp(overrides) {
           allowGeminiFallback: allowGeminiFallback,
           webSearch: queryWebSearch,
           shapedFactList: queryPre.shapedFactList || [],
-          queryPlan: queryPlan
+          queryPlan: queryPlan,
+          sessionId: sessionId,
+          messages: buildOpenClawMessages(sessionRec.turns, preparedQuery)
         });
         let researchAugmentation = { ran: false, reason: queryWebSearch ? 'not_run' : 'web_search_off' };
         if (queryWebSearch) {
@@ -4476,7 +4630,13 @@ function createEdgeApp(overrides) {
         }];
         let reef = { committed: false };
         try {
-          reef = await commitD028Reef(correlationId, 'query', query, branchWrap, gw.reply, mediaPointers, parsed.subjects);
+          reef = await commitD028Reef(correlationId, 'query', query, branchWrap, gw.reply, mediaPointers, parsed.subjects, {
+            sessionId: sessionId
+          });
+          if (sessionId) {
+            chatSessions.appendTurn(sessionId, { role: 'user', text: query });
+            chatSessions.appendTurn(sessionId, { role: 'assistant', text: gw.reply });
+          }
         } catch (re) {
           reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
         }
@@ -4496,6 +4656,9 @@ function createEdgeApp(overrides) {
             ledger_status: (turnCtx.todayLedger && turnCtx.todayLedger.ledger_status) || 'unavailable'
           },
           todayLedger: turnCtx.todayLedger,
+          sessionId: sessionId || '',
+          sessionTurnCount: sessionId ? chatSessions.get(sessionId).turns.length : 0,
+          latestSessionFacts: sessionId ? chatSessions.get(sessionId).facts : {},
           researchAugmentation: researchAugmentation,
           qwenCircuit: snapshotQwenCircuit(qwenCircuit, cfg.nowFn())
         }, correlationId, startedAt, { route: 'query', fallbackUsed: Boolean(gw.fallbackUsed), reefCommitted: reef.committed });
@@ -4539,7 +4702,7 @@ if (require.main === module) {
   app.server.listen(app.cfg.port, app.cfg.host, function () {
     console.log(JSON.stringify({
       ts: new Date().toISOString(),
-      msg: 'abby-edge listening (d077)',
+      msg: 'abby-edge listening (d078)',
       host: app.cfg.host,
       port: app.cfg.port,
       workflows: ['cr'],

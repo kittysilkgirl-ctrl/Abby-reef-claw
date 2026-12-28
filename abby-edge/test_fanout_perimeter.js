@@ -198,7 +198,10 @@ async function runTests() {
     surrealRpcUrl: 'http://127.0.0.1:' + upPort + '/rpc',
     surrealPass: 'surreal-p',
     qwenConnectTimeoutMs: 400,
-    quietLogs: true
+    quietLogs: true,
+    openWebFetchImpl: async function () {
+      return { ok: false, status: 502, text: async function () { return ''; }, arrayBuffer: async function () { return new ArrayBuffer(0); } };
+    }
   });
   const edgePort = await listenEphemeral(app.server);
   const baseUrl = 'http://127.0.0.1:' + edgePort;
