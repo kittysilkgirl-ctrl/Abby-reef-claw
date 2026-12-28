@@ -117,17 +117,36 @@ describe('D-079 writer routes, GPU orchestration, D-028, and Drive save', functi
           return;
         }
         if (parsedUrl.pathname.indexOf('/compute/v1/projects/') === 0) {
-          if (req.method === 'GET') {
+          if (parsedUrl.pathname.indexOf('/global/snapshots') !== -1 && req.method === 'GET') {
+            jsonRes(res, 200, { items: [] });
+            return;
+          }
+          const instMatch = parsedUrl.pathname.match(/\/zones\/([^/]+)\/instances\/([^/]+)(?:\/(start|stop))?$/);
+          const zone = instMatch ? decodeURIComponent(instMatch[1]) : '';
+          const name = instMatch ? decodeURIComponent(instMatch[2]) : '';
+          const action = instMatch ? instMatch[3] : '';
+          const known = zone === 'europe-west1-b' && name === 'comfy-render-1';
+          if (req.method === 'GET' && instMatch && !action) {
+            if (!known) {
+              jsonRes(res, 404, { error: 'not_found' });
+              return;
+            }
             jsonRes(res, 200, { name: 'comfy-render-1', status: gcpStatus });
             return;
           }
-          if (parsedUrl.pathname.slice(-6) === '/start') {
+          if (action === 'start' && req.method === 'POST') {
+            if (!known) {
+              jsonRes(res, 404, { error: 'not_found' });
+              return;
+            }
             gcpStatus = 'RUNNING';
             comfyOnline = true;
             gpuMode = 'comfyui';
             jsonRes(res, 200, { name: 'op-start' });
             return;
           }
+          jsonRes(res, 404, { error: 'not_found' });
+          return;
         }
         if (parsedUrl.pathname === '/api/system_stats' || parsedUrl.pathname === '/system_stats') {
           if (!comfyOnline) {

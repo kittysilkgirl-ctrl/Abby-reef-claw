@@ -777,6 +777,20 @@ function buildConfig(env, overrides) {
     gpuWakePollMs: o.gpuWakePollMs || Number(e.ABBY_GPU_WAKE_POLL_MS || 2000),
     gpuIdlePollMs: o.gpuIdlePollMs || Number(e.ABBY_GPU_IDLE_POLL_MS || 15000),
     gcpTimeoutMs: o.gcpTimeoutMs || Number(e.ABBY_GCP_TIMEOUT_MS || 4000),
+    comfyFallbackZones: o.comfyFallbackZones !== undefined
+      ? o.comfyFallbackZones
+      : (e.COMFY_FALLBACK_ZONES || 'europe-west1-d,europe-west1-c,europe-west1-b,europe-west2-a,europe-west2-b,europe-west2-c,europe-north1-a,europe-north1-b,europe-north1-c,europe-west8-b,europe-west8-c,europe-west10-b'),
+    comfyAllowOndemandFallback: o.comfyAllowOndemandFallback !== undefined
+      ? o.comfyAllowOndemandFallback
+      : (e.COMFY_ALLOW_ONDEMAND_FALLBACK === undefined || e.COMFY_ALLOW_ONDEMAND_FALLBACK === ''
+        ? true
+        : !/^(false|0|no|off)$/i.test(String(e.COMFY_ALLOW_ONDEMAND_FALLBACK).trim())),
+    comfyGoldenSnapshotPrefix: o.comfyGoldenSnapshotPrefix || e.COMFY_GOLDEN_SNAPSHOT_PREFIX || 'comfy-render-golden-snap',
+    comfyNetwork: o.comfyNetwork || e.COMFY_NETWORK || 'global/networks/default',
+    comfySubnetName: o.comfySubnetName !== undefined ? o.comfySubnetName : (e.COMFY_SUBNET_NAME || ''),
+    gpuRuntimeStateFile: o.gpuRuntimeStateFile !== undefined
+      ? o.gpuRuntimeStateFile
+      : (e.ABBY_GPU_RUNTIME_STATE_FILE || ''),
     gcpFetch: o.gcpFetch || null,
     networkStatusCacheMs: o.networkStatusCacheMs || Number(e.ABBY_NETWORK_STATUS_CACHE_MS || 20000),
     surrealCachePort: o.surrealCachePort || Number(e.ABBY_SURREAL_CACHE_PORT || 8811),
@@ -2477,7 +2491,8 @@ function createEdgeApp(overrides) {
   const hemmingwayWriter = (overrides && overrides.hemmingwayWriter) || createHemmingwayWriter({
     cfg: cfg,
     fetchFn: cfg.gpuFetch || cfg.comfyFetch || fetch,
-    nowFn: cfg.nowFn
+    nowFn: cfg.nowFn,
+    gpuLifecycle: gpuLifecycle
   });
 
   const writerRoutes = createWriterRoutes({
@@ -2635,6 +2650,10 @@ function createEdgeApp(overrides) {
       gpuMode: gpuSnap.gpuMode || 'unknown',
       hemmingwayConfigured: Boolean(cfg.hemmingwayApiKey && cfg.hemmingwayVllmUrl),
       hemmingwayHealthy: Boolean(gpuSnap.hemmingwayHealthy),
+      activeZone: gpuSnap.activeZone || cfg.gcpZone || 'europe-west1-b',
+      activeInstanceName: gpuSnap.activeInstanceName || cfg.gcpVmName || 'comfy-render-1',
+      activeIp: gpuSnap.activeIp || '',
+      billingTier: gpuSnap.billingTier || 'SPOT',
       workflows: ['cr'],
       models: buildHealthModels(cfg),
       promptBuilder: promptBuilder.healthSnapshot(),

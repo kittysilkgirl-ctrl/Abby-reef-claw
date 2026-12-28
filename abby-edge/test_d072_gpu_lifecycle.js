@@ -79,11 +79,28 @@ describe('D-072 GPU lifecycle, auto-wake, network status, and /ARC01 Network tab
 
         if (parsedUrl.pathname.indexOf('/compute/v1/projects/') === 0) {
           assert.ok(String(req.headers.authorization || '').indexOf('Bearer ') === 0);
-          if (req.method === 'GET') {
+          if (parsedUrl.pathname.indexOf('/global/snapshots') !== -1 && req.method === 'GET') {
+            jsonRes(res, 200, { items: [] });
+            return;
+          }
+          const instMatch = parsedUrl.pathname.match(/\/zones\/([^/]+)\/instances\/([^/]+)(?:\/(start|stop))?$/);
+          const zone = instMatch ? decodeURIComponent(instMatch[1]) : '';
+          const name = instMatch ? decodeURIComponent(instMatch[2]) : '';
+          const action = instMatch ? instMatch[3] : '';
+          const known = zone === 'europe-west1-b' && name === 'comfy-render-1';
+          if (req.method === 'GET' && instMatch && !action) {
+            if (!known) {
+              jsonRes(res, 404, { error: 'not_found' });
+              return;
+            }
             jsonRes(res, 200, { name: 'comfy-render-1', status: gcpStatus });
             return;
           }
-          if (parsedUrl.pathname.slice(-6) === '/start' && req.method === 'POST') {
+          if (action === 'start' && req.method === 'POST') {
+            if (!known) {
+              jsonRes(res, 404, { error: 'not_found' });
+              return;
+            }
             startCalls += 1;
             if (startHttp >= 500) {
               jsonRes(res, startHttp, { error: 'backend' });
@@ -97,7 +114,11 @@ describe('D-072 GPU lifecycle, auto-wake, network status, and /ARC01 Network tab
             }, 40);
             return;
           }
-          if (parsedUrl.pathname.slice(-5) === '/stop' && req.method === 'POST') {
+          if (action === 'stop' && req.method === 'POST') {
+            if (!known) {
+              jsonRes(res, 404, { error: 'not_found' });
+              return;
+            }
             stopCalls += 1;
             if (stopHttp >= 500) {
               jsonRes(res, stopHttp, { error: 'backend' });
@@ -109,6 +130,8 @@ describe('D-072 GPU lifecycle, auto-wake, network status, and /ARC01 Network tab
             setTimeout(function () { gcpStatus = 'TERMINATED'; }, 20);
             return;
           }
+          jsonRes(res, 404, { error: 'not_found' });
+          return;
         }
 
         if (parsedUrl.pathname === '/api/system_stats' || parsedUrl.pathname === '/system_stats') {
@@ -232,7 +255,7 @@ describe('D-072 GPU lifecycle, auto-wake, network status, and /ARC01 Network tab
     assert.ok(lifeSrc.indexOf('Metadata-Flavor') !== -1);
     assert.ok(lifeSrc.indexOf('GOOGLE_APPLICATION_CREDENTIALS') === -1);
     assert.ok(lifeSrc.indexOf('serviceAccountKey') === -1);
-    assert.ok(lifeSrc.indexOf('readFileSync') === -1);
+    assert.ok(lifeSrc.indexOf('gpu-runtime-state') !== -1 || lifeSrc.indexOf('runtimeStateFile') !== -1);
     const ui = fs.readFileSync(path.join(__dirname, 'console_ui.js'), 'utf8');
     assert.ok(ui.indexOf('compute.googleapis.com') === -1);
     assert.ok(ui.indexOf('100.69.169.101') === -1);
@@ -472,6 +495,7 @@ describe('D-072 GPU lifecycle, auto-wake, network status, and /ARC01 Network tab
     assert.strictEqual(idemJson.ok, true);
 
     stopHttp = 502;
+    await new Promise(function (r) { setTimeout(r, 50); });
     gcpStatus = 'RUNNING';
     comfyOnline = true;
     queueRunning = [];

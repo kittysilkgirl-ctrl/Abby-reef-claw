@@ -1,0 +1,145 @@
+okf_version: "0.1"
+type: "requirement"
+id: "d079-multi-region-spot-ondemand-gpu-failover"
+project: "abby-reef"
+status: "approved"
+updated_at: "2026-12-28T14:10:00Z"
+jira: "AR-77"
+adr: "D-080"
+jira_adr_alias: "D-079"
+
+feature:
+  name: "Multi-zone Spot to Standard On-Demand GPU failover and EU Hyperdisk snapshot recovery for comfy-render-1"
+  description: >
+    Keep Chloe and Abby able to wake the RTX PRO 6000 render and writer box
+    when a single EU zone is out of Spot stock. Discovery adopts any already
+    running comfy-render-1 or comfy-render-1-od. Wake tries the last-known
+    Spot VM first, then Spot across configured EU G4 zones, then Standard
+    On-Demand pay-per-second when every Spot zone is exhausted and fallback
+    is allowed. G4 Hyperdisk Balanced volumes cannot become Machine Images,
+    so recovery uses multi-region EU Standard Disk Snapshots plus
+    instances.insert with sourceSnapshot and hyperdisk-balanced.
+
+context:
+  application_state: "edge-communication"
+  role: "principal architect (SK) via /ARC01, OpenClaw, Hemmingway writer, or Bearer API clients"
+  gcp_project: "heroic-grove-515423-t1"
+  gpu_vm: "comfy-render-1"
+  machine_type: "g4-standard-48"
+  accelerator: "1x nvidia-rtx-pro-6000"
+
+invariants:
+  - "GCP project is strictly heroic-grove-515423-t1. No other GCP project is referenced or touched."
+  - "OAuth tokens come only from metadata.google.internal on claw-vm. Zero service-account JSON key files on disk."
+  - "G4 requires hyperdisk-balanced. GCP blocks Machine Images for hyperdisk-balanced volumes. Failover never calls compute.machineImages."
+  - "Recovery snapshots are compute.snapshots with storageLocations eu. instances.insert uses initializeParams.sourceSnapshot and diskType zones/<zone>/diskTypes/hyperdisk-balanced."
+  - "Never allow two g4-standard-48 VMs named comfy-render-1 or comfy-render-1-od to run at the same time."
+  - "Browser JavaScript never calls ComfyUI, GCP Compute, the metadata server, or Tailscale."
+  - "D-051 remains in force: zero HTML tables, zero CSS grid or inline-grid, zero Markdown pipe tables, zero ASCII art."
+  - "British English copy throughout UI and docs."
+  - "Zero new npm dependencies."
+
+settings:
+  - name: "COMFY_FALLBACK_ZONES"
+    default: "europe-west1-d,europe-west1-c,europe-west1-b,europe-west2-a,europe-west2-b,europe-west2-c,europe-north1-a,europe-north1-b,europe-north1-c,europe-west8-b,europe-west8-c,europe-west10-b"
+  - name: "COMFY_ALLOW_ONDEMAND_FALLBACK"
+    default: "true"
+  - name: "COMFY_GOLDEN_SNAPSHOT_PREFIX"
+    default: "comfy-render-golden-snap"
+  - name: "COMFY_NETWORK"
+    default: "global/networks/default"
+  - name: "COMFY_SUBNET_NAME"
+    default: ""
+    note: "When set, maps to projects/<project>/regions/<region>/subnetworks/<subnet> derived from the zone region."
+
+scenarios:
+  - number: 1
+    id: "hyperdisk-snapshot-insert-payload"
+    name: "Hyperdisk Standard Disk Snapshot disk-creation payload"
+    status: "pending"
+    given:
+      - "A READY EU Standard Disk Snapshot matching COMFY_GOLDEN_SNAPSHOT_PREFIX exists"
+    when:
+      - "Failover creates a g4-standard-48 in a fallback zone"
+    then:
+      - "The insert payload uses diskType zones/<zone>/diskTypes/hyperdisk-balanced and initializeParams.sourceSnapshot"
+      - "The payload never references compute.machineImages"
+
+  - number: 2
+    id: "spot-zone-to-zone-failover"
+    name: "Spot zone-to-zone failover on capacity exhaustion"
+    status: "pending"
+    given:
+      - "instances.start or instances.insert in the last-known zone returns ZONE_RESOURCE_POOL_EXHAUSTED or ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"
+    when:
+      - "Wake runs"
+    then:
+      - "Tier 1 iterates COMFY_FALLBACK_ZONES with Spot scheduling"
+      - "A stopped Spot VM is started when present, otherwise a Spot VM is inserted from the golden snapshot"
+      - "SSE WAKING_GPU names each attempted zone and billingTier SPOT"
+
+  - number: 3
+    id: "ondemand-fallback-when-spot-exhausted"
+    name: "Automatic Tier 2 Standard On-Demand fallback"
+    status: "pending"
+    given:
+      - "Every EU Spot zone fails with capacity or exhaustion errors"
+    when:
+      - "COMFY_ALLOW_ONDEMAND_FALLBACK is true"
+    then:
+      - "Wake iterates COMFY_FALLBACK_ZONES with provisioningModel STANDARD, instance name comfy-render-1-od, pay-per-second, and no 24/7 reservation"
+      - "SSE WAKING_GPU names billingTier STANDARD_ON_DEMAND and the winning zone"
+    when_disabled:
+      - "COMFY_ALLOW_ONDEMAND_FALLBACK is false"
+    then_disabled:
+      - "Wake does not insert or start comfy-render-1-od"
+
+  - number: 4
+    id: "single-running-vm-guard"
+    name: "Adopt an already running GPU VM and refuse a second launch"
+    status: "pending"
+    given:
+      - "comfy-render-1 or comfy-render-1-od is already RUNNING, STAGING, or PROVISIONING in a configured zone"
+    when:
+      - "Wake, auto-wake, or ensureGpuMode runs"
+    then:
+      - "The lifecycle adopts activeZone, activeInstanceName, activeIp, and billingTier and returns ready"
+      - "No second g4-standard-48 is started or inserted"
+
+  - number: 5
+    id: "sse-status-and-arc01-visibility"
+    name: "SSE, runtime state, health, writer status, network status, and /ARC01 Network tab"
+    status: "pending"
+    given:
+      - "A wake attempt or successful failover has occurred"
+    when:
+      - "Clients read GET /abby-edge/api/network/status, GET /v1/writer/status, GET /health, or open the /ARC01 Network tab"
+    then:
+      - "activeZone, activeInstanceName, activeIp, and billingTier are exposed"
+      - "The Network tab shows those fields in British English with a clear visual indicator when STANDARD_ON_DEMAND fallback is active"
+      - "The markup contains zero table tags and zero CSS grid or inline-grid"
+
+  - number: 6
+    id: "sleep-stops-active-instance"
+    name: "Sleep stops whichever Spot or On-Demand VM is active"
+    status: "pending"
+    given:
+      - "The active GPU VM may be Spot or Standard On-Demand in any fallback zone"
+    when:
+      - "POST /abby-edge/api/render/sleep runs, including when in-memory state is cold"
+    then:
+      - "The edge stops activeInstanceName in activeZone"
+      - "Configured zones are scanned so an On-Demand VM is never orphaned"
+
+  - number: 7
+    id: "snapshot-refresh-helper"
+    name: "ops/refresh-gpu-snapshots.sh creates EU Standard Disk Snapshots"
+    status: "pending"
+    given:
+      - "An operator runs the helper against the active comfy-render-1 Hyperdisk volume"
+    when:
+      - "The script creates snapshots"
+    then:
+      - "Snapshots use --storage-location=eu and the prefix comfy-render-golden-snap"
+      - "Optional cleanup can remove stale stopped duplicate VMs in old zones"
+      - "The script never creates Machine Images"

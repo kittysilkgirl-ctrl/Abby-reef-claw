@@ -81,16 +81,24 @@ function createHemmingwayWriter(deps) {
   const cfg = d.cfg || {};
   const fetchFn = typeof d.fetchFn === 'function' ? d.fetchFn : fetch;
   const nowFn = typeof d.nowFn === 'function' ? d.nowFn : Date.now;
+  const gpuLifecycle = d.gpuLifecycle || null;
   const defaultUrl = String(cfg.hemmingwayVllmUrl || 'http://comfy-render-1:8001/v1/chat/completions');
   const gemmaUrl = String(cfg.gemmaVllmUrl || '');
   const timeoutMs = Number(cfg.hemmingwayTimeoutMs) > 0 ? Number(cfg.hemmingwayTimeoutMs) : 180000;
   const defaultMaxTokens = Number(cfg.hemmingwayMaxTokens) > 0 ? Number(cfg.hemmingwayMaxTokens) : 32768;
 
+  function liveGpuUrl(url) {
+    if (gpuLifecycle && typeof gpuLifecycle.rewriteGpuServiceUrl === 'function') {
+      return gpuLifecycle.rewriteGpuServiceUrl(url) || url;
+    }
+    return url;
+  }
+
   function resolveEndpoint(modelTarget) {
     if (modelTarget === 'gemma-4-31b') {
       return gemmaUrl;
     }
-    return defaultUrl;
+    return liveGpuUrl(defaultUrl);
   }
 
   function healthUrlFromChat(chatUrl) {
@@ -107,7 +115,7 @@ function createHemmingwayWriter(deps) {
   }
 
   async function probeHealth() {
-    const healthUrl = String(cfg.hemmingwayHealthUrl || '');
+    const healthUrl = liveGpuUrl(String(cfg.hemmingwayHealthUrl || ''));
     if (!healthUrl) return { ok: false, status: 0 };
     try {
       const headers = {};
