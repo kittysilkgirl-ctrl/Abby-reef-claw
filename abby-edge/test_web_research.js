@@ -51,6 +51,9 @@ describe('D-066 web research augmenter helpers', function () {
     assert.strictEqual(shouldRunBrowserAugmentation('FACT_CHECK', {}), true);
     assert.strictEqual(shouldRunBrowserAugmentation('DOCS', {}), true);
     assert.strictEqual(shouldRunBrowserAugmentation('', {}), true);
+    assert.strictEqual(shouldRunBrowserAugmentation('CHAT', { webSearch: true }), true);
+    assert.strictEqual(shouldRunBrowserAugmentation('DEV', { webSearch: true }), true);
+    assert.strictEqual(shouldRunBrowserAugmentation('STUDIO', { webSearch: true }), true);
   });
 
   it('builds a manufactured prompt whose source is the actual leg returns', function () {
@@ -217,20 +220,22 @@ describe('D-066 /v1/fanout live search and post-return research', function () {
           return;
         }
 
-        if (parsedUrl.pathname === '/grok/chat/completions') {
+        if (parsedUrl.pathname === '/grok/chat/completions' || parsedUrl.pathname === '/grok/responses') {
           llmPayloads.grok.push(body);
-          if (body.search_parameters) grokSawSearch += 1;
-          if (grokRejectSearchOnce && body.search_parameters) {
-            grokRejectSearchOnce = false;
-            res.writeHead(grokRejectSearchStatus, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'unsupported search_parameters' }));
+          const searching = parsedUrl.pathname === '/grok/responses' || Array.isArray(body.tools);
+          if (searching) grokSawSearch += 1;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          if (parsedUrl.pathname === '/grok/responses') {
+            res.end(JSON.stringify({
+              output_text: 'Grok return: Tresiba needs named GP review.',
+              citations: searching ? ['https://www.gov.uk/grok-cite'] : [],
+              server_side_tool_usage: { web_search_calls: 1, x_search_calls: 1 }
+            }));
             return;
           }
-          if (!body.search_parameters && grokSawSearch > 0) grokSawRetryWithoutSearch += 1;
-          res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
             choices: [{ message: { content: 'Grok return: Tresiba needs named GP review.' } }],
-            citations: body.search_parameters ? ['https://www.gov.uk/grok-cite'] : []
+            citations: []
           }));
           return;
         }
@@ -284,7 +289,7 @@ describe('D-066 /v1/fanout live search and post-return research', function () {
     if (mockUpstream) await closeServer(mockUpstream);
   });
 
-  it('attaches Gemini google_search and Grok search_parameters on RESEARCH fanout', async function () {
+  it('attaches Gemini google_search and Grok Responses tools on RESEARCH fanout', async function () {
     llmPayloads.gemini.length = 0;
     llmPayloads.grok.length = 0;
     llmPayloads.browser.length = 0;
@@ -307,10 +312,11 @@ describe('D-066 /v1/fanout live search and post-return research', function () {
     });
     assert.ok(gemLegCall, 'Gemini leg call must be recorded');
     assert.deepStrictEqual(gemLegCall.tools, [{ google_search: {} }]);
-    const grokSearchCall = llmPayloads.grok.find(function (p) { return p.search_parameters; });
+    const grokSearchCall = llmPayloads.grok.find(function (p) { return Array.isArray(p.tools); });
     assert.ok(grokSearchCall);
-    assert.strictEqual(grokSearchCall.search_parameters.mode, 'auto');
-    assert.strictEqual(grokSearchCall.search_parameters.return_citations, true);
+    assert.strictEqual(grokSearchCall.search_parameters, undefined);
+    assert.ok(grokSearchCall.tools.some(function (t) { return t && t.type === 'x_search'; }));
+    assert.ok(grokSearchCall.tools.some(function (t) { return t && t.type === 'web_search'; }));
     const gemBranch = json.branches.find(function (b) { return b.leg === 'gemini'; });
     const grokBranch = json.branches.find(function (b) { return b.leg === 'grok'; });
     assert.ok(gemBranch.groundingSources.some(function (s) { return s.uri === 'https://www.nhs.uk/gemini-cite'; }));
@@ -318,18 +324,15 @@ describe('D-066 /v1/fanout live search and post-return research', function () {
     assert.strictEqual(json.webSearch, true);
   });
 
-  it('retries Grok once without search_parameters after HTTP 400', async function () {
+  it('sends Grok search through /v1/responses without search_parameters', async function () {
     llmPayloads.grok.length = 0;
-    grokRejectSearchOnce = true;
-    grokRejectSearchStatus = 400;
     grokSawSearch = 0;
-    grokSawRetryWithoutSearch = 0;
     const res = await fetch(baseUrl + '/v1/fanout', {
       method: 'POST',
       headers: bearer,
       body: JSON.stringify({
-        correlationId: 'd066-grok-400',
-        query: 'Grok fallback check for Oxford insulin.',
+        correlationId: 'd066-grok-responses',
+        query: 'Grok responses check for Oxford insulin.',
         mode: 'RESEARCH',
         legs: ['grok'],
         skipBrowserAugmentation: true
@@ -338,37 +341,10 @@ describe('D-066 /v1/fanout live search and post-return research', function () {
     assert.strictEqual(res.status, 200);
     const json = await res.json();
     assert.strictEqual(json.branches[0].ok, true);
-    const grokSearchIdx = llmPayloads.grok.findIndex(function (p) { return p.search_parameters; });
-    assert.ok(grokSearchIdx !== -1);
-    assert.ok(llmPayloads.grok.length >= grokSearchIdx + 2);
-    assert.strictEqual(llmPayloads.grok[grokSearchIdx + 1].search_parameters, undefined);
-    assert.ok(grokSawRetryWithoutSearch >= 1);
-  });
-
-  it('retries Grok once without search_parameters after HTTP 422', async function () {
-    llmPayloads.grok.length = 0;
-    grokRejectSearchOnce = true;
-    grokRejectSearchStatus = 422;
-    grokSawSearch = 0;
-    grokSawRetryWithoutSearch = 0;
-    const res = await fetch(baseUrl + '/v1/fanout', {
-      method: 'POST',
-      headers: bearer,
-      body: JSON.stringify({
-        correlationId: 'd066-grok-422',
-        query: 'Grok 422 fallback check.',
-        mode: 'FACT_CHECK',
-        legs: ['grok'],
-        skipBrowserAugmentation: true
-      })
-    });
-    assert.strictEqual(res.status, 200);
-    const json = await res.json();
-    assert.strictEqual(json.branches[0].ok, true);
-    const grokSearchIdx422 = llmPayloads.grok.findIndex(function (p) { return p.search_parameters; });
-    assert.ok(grokSearchIdx422 !== -1);
-    assert.ok(llmPayloads.grok.length >= grokSearchIdx422 + 2);
-    assert.strictEqual(llmPayloads.grok[grokSearchIdx422 + 1].search_parameters, undefined);
+    const grokSearchCall = llmPayloads.grok.find(function (p) { return Array.isArray(p.tools); });
+    assert.ok(grokSearchCall);
+    assert.strictEqual(grokSearchCall.search_parameters, undefined);
+    assert.ok(grokSawSearch >= 1);
   });
 
   it('runs Google browser research from leg returns on non-CHAT fanout and skips CHAT', async function () {
@@ -422,7 +398,10 @@ describe('D-066 /v1/fanout live search and post-return research', function () {
     assert.strictEqual(chatRes.status, 200);
     const chatJson = await chatRes.json();
     assert.strictEqual(chatJson.researchAugmentation.ran, false);
-    assert.ok(String(chatJson.researchAugmentation.reason).indexOf('chat') !== -1);
+    assert.ok(
+      String(chatJson.researchAugmentation.reason).indexOf('chat') !== -1 ||
+      String(chatJson.researchAugmentation.reason).indexOf('web_search_off') !== -1
+    );
     assert.strictEqual(llmPayloads.browser.length, 0);
     assert.strictEqual(chatJson.webSearch, false);
     const chatGem = llmPayloads.gemini.find(function (p) {
@@ -437,6 +416,7 @@ describe('D-066 /v1/fanout live search and post-return research', function () {
     });
     assert.ok(chatGrok);
     assert.strictEqual(chatGrok.search_parameters, undefined);
+    assert.strictEqual(chatGrok.tools, undefined);
 
     const chatSearchRes = await fetch(baseUrl + '/v1/fanout', {
       method: 'POST',
@@ -451,7 +431,7 @@ describe('D-066 /v1/fanout live search and post-return research', function () {
     });
     const chatSearchJson = await chatSearchRes.json();
     assert.strictEqual(chatSearchJson.webSearch, true);
-    assert.strictEqual(chatSearchJson.researchAugmentation.ran, false);
+    assert.strictEqual(chatSearchJson.researchAugmentation.ran, true);
   });
 
   it('omits Gemini google_search tools on JSON CR workflow calls', async function () {
@@ -483,7 +463,7 @@ describe('D-066 /ARC01 D-051 research UI', function () {
     assert.ok(html.indexOf('Web Search') !== -1);
     assert.ok(html.indexOf('GOOGLE RESEARCH & AUGMENTATION') !== -1);
     assert.ok(html.indexOf('webSearch: state.webSearch === true') !== -1);
-    assert.ok(html.indexOf('Google Browser Research and Augmentation') !== -1);
+    assert.ok(html.indexOf('Google, X, TikTok, and Facebook') !== -1);
     assert.ok(html.indexOf('groundingSources') !== -1);
     assert.ok(html.indexOf('<table') === -1);
     assert.ok(html.indexOf('display:grid') === -1 && html.indexOf('display: grid') === -1);

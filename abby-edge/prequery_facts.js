@@ -193,6 +193,8 @@ function createPrequeryFacts(deps) {
   const invokeGeminiCall = d.invokeGeminiCall;
   const surrealQuery = d.surrealQuery;
   const isQwenCircuitOpen = typeof d.isQwenCircuitOpen === 'function' ? d.isQwenCircuitOpen : function () { return false; };
+  const logFn = typeof d.logFn === 'function' ? d.logFn : function () {};
+  const retrieveShapedFacts = typeof d.retrieveShapedFacts === 'function' ? d.retrieveShapedFacts : null;
 
   function timeoutMs() {
     const n = Number(cfg.prequeryTimeoutMs || 5000);
@@ -281,18 +283,41 @@ function createPrequeryFacts(deps) {
     };
   }
 
-  async function loadReefSubjectFacts() {
-    if (typeof surrealQuery !== 'function') return [];
+  async function loadReefSubjectFacts(queryText) {
+    if (retrieveShapedFacts) {
+      try {
+        const retrieved = await retrieveShapedFacts(queryText || '');
+        return {
+          facts: Array.isArray(retrieved && retrieved.shapedFactList) ? retrieved.shapedFactList : [],
+          retrievalMode: (retrieved && retrieved.retrievalMode) || 'matched'
+        };
+      } catch (e) {
+        return { facts: [], retrievalMode: 'pinned_fallback' };
+      }
+    }
+    if (typeof surrealQuery !== 'function') return { facts: [], retrievalMode: 'matched' };
     try {
       const stmts = await surrealQuery(
-        'SELECT subject, facts, facet, quarantined FROM adhesive_token WHERE portRole = 8811 AND facet = $facet AND (quarantined IS NONE OR quarantined = false) LIMIT 40;',
+        'SELECT subject, facts, facet, quarantined, gravity, tier, keywords, searchText FROM adhesive_token WHERE facet = $facet AND (quarantined IS NONE OR quarantined = false) LIMIT 80;',
         { facet: 'subject_fact' }
       );
       const last = stmts && stmts.length ? stmts[stmts.length - 1] : null;
       const rows = last && Array.isArray(last.result) ? last.result : [];
-      return factsFromReefRows(rows);
+      const tokens = String(queryText || '').toLowerCase().match(/[a-z0-9][a-z0-9._-]{2,}/g) || [];
+      const matched = rows.filter(function (row) {
+        const hay = [row.subject, row.searchText, (row.facts || []).join(' '), (row.keywords || []).join(' ')].join(' ').toLowerCase();
+        return tokens.some(function (tok) { return hay.indexOf(tok) !== -1; });
+      });
+      if (matched.length) {
+        return { facts: factsFromReefRows(matched), retrievalMode: 'matched' };
+      }
+      const pinned = rows.filter(function (row) {
+        const g = String((row && (row.gravity || row.tier)) || '').toUpperCase();
+        return g === 'PINNED' || !g;
+      });
+      return { facts: factsFromReefRows(pinned.length ? pinned : rows).slice(0, 16), retrievalMode: 'pinned_fallback' };
     } catch (e) {
-      return [];
+      return { facts: [], retrievalMode: 'pinned_fallback' };
     }
   }
 
@@ -315,9 +340,15 @@ function createPrequeryFacts(deps) {
     }
 
     const extractedPack = await extractWithFailover(a.userPrompt || '', a.correlationId || '');
-    const reefFacts = await loadReefSubjectFacts();
+    const reefPack = await loadReefSubjectFacts(a.userPrompt || '');
+    const reefFacts = Array.isArray(reefPack.facts) ? reefPack.facts : [];
     const extracted = extractedPack.extracted || deterministicExtract(a.userPrompt || '');
     const shapedFactList = mergeShapedFactList(reefFacts, extracted.userFacts);
+    logFn({
+      msg: 'reef.shaped_facts',
+      shapedFactListLength: shapedFactList.length,
+      retrievalMode: reefPack.retrievalMode || 'matched'
+    });
     const result = {
       ran: true,
       provider: extractedPack.provider,
@@ -328,6 +359,7 @@ function createPrequeryFacts(deps) {
       claimsToVerify: extracted.claimsToVerify.slice(),
       searchHints: extracted.searchHints.slice(),
       reefFactCount: reefFacts.length,
+      retrievalMode: reefPack.retrievalMode || 'matched',
       fallbackUsed: Boolean(extractedPack.fallbackUsed),
       durationMs: nowFn() - t0
     };

@@ -5,7 +5,7 @@
 set -u
 
 COUNT_FILE="/run/comfy-idle-count"
-QUEUE_URL="http://127.0.0.1:8188/queue"
+QUEUE_URL="http://127.0.0.1:8188/api/queue"
 MIN_UPTIME_SEC=900
 IDLE_LIMIT=4
 
@@ -21,7 +21,7 @@ fi
 
 queue_json="$(curl -fsS --max-time 5 "${QUEUE_URL}" 2>/dev/null || true)"
 if [ -z "${queue_json}" ]; then
-  log "fail-safe: curl /queue failed; leaving idle count unchanged"
+  log "fail-safe: curl /api/queue failed; leaving idle count unchanged"
   exit 0
 fi
 

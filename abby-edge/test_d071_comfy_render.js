@@ -123,7 +123,7 @@ describe('D-071 ADR, Grok media deprecation, Qwen Prompt Director, Comfy proxy, 
           return;
         }
 
-        if (parsedUrl.pathname === '/system_stats') {
+        if (parsedUrl.pathname === '/api/system_stats' || parsedUrl.pathname === '/system_stats') {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
             devices: [{
@@ -135,20 +135,20 @@ describe('D-071 ADR, Grok media deprecation, Qwen Prompt Director, Comfy proxy, 
           return;
         }
 
-        if (parsedUrl.pathname === '/queue') {
+        if (parsedUrl.pathname === '/api/queue' || parsedUrl.pathname === '/queue') {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ queue_running: [], queue_pending: [] }));
           return;
         }
 
-        if (parsedUrl.pathname === '/upload/image' && req.method === 'POST') {
+        if ((parsedUrl.pathname === '/api/upload/image' || parsedUrl.pathname === '/upload/image') && req.method === 'POST') {
           uploadCalls.push({ contentType: req.headers['content-type'] || '', bytes: raw.length });
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ name: 'wan22_i2v_source.png', subfolder: '', type: 'input' }));
           return;
         }
 
-        if (parsedUrl.pathname === '/prompt' && req.method === 'POST') {
+        if ((parsedUrl.pathname === '/api/prompt' || parsedUrl.pathname === '/prompt') && req.method === 'POST') {
           let body = {};
           try { body = JSON.parse(raw.toString('utf8') || '{}'); } catch (e) { body = {}; }
           promptSeq += 1;
@@ -158,7 +158,8 @@ describe('D-071 ADR, Grok media deprecation, Qwen Prompt Director, Comfy proxy, 
             status: { status_str: 'success', completed: true },
             outputs: {
               '14': {
-                videos: [{ filename: 'wan22_t2v_0001.mp4', subfolder: 'video', type: 'output' }]
+                images: [{ filename: 'wan22_t2v_0001.mp4', subfolder: '', type: 'output' }],
+                videos: [{ filename: 'wan22_t2v_0001.mp4', subfolder: '', type: 'output' }]
               }
             },
             graph: body.prompt
@@ -168,14 +169,14 @@ describe('D-071 ADR, Grok media deprecation, Qwen Prompt Director, Comfy proxy, 
           return;
         }
 
-        if (parsedUrl.pathname === '/interrupt' && req.method === 'POST') {
+        if ((parsedUrl.pathname === '/api/interrupt' || parsedUrl.pathname === '/interrupt') && req.method === 'POST') {
           interruptCalls.push(true);
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true }));
           return;
         }
 
-        const hist = parsedUrl.pathname.match(/^\/history\/([^/]+)$/);
+        const hist = parsedUrl.pathname.match(/^\/(?:api\/)?history\/([^/]+)$/);
         if (hist) {
           const id = decodeURIComponent(hist[1]);
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -183,7 +184,7 @@ describe('D-071 ADR, Grok media deprecation, Qwen Prompt Director, Comfy proxy, 
           return;
         }
 
-        if (parsedUrl.pathname === '/view') {
+        if (parsedUrl.pathname === '/api/view' || parsedUrl.pathname === '/view') {
           viewCalls.push({
             filename: parsedUrl.searchParams.get('filename'),
             range: req.headers.range || ''
@@ -369,6 +370,13 @@ describe('D-071 ADR, Grok media deprecation, Qwen Prompt Director, Comfy proxy, 
     assert.ok(String(t2vGraph['1'].inputs.unet_name).indexOf('14B_fp16') !== -1);
     assert.strictEqual(t2vGraph['7'].inputs.width, 832);
     assert.strictEqual(t2vGraph['10'].inputs.steps, 8);
+    assert.strictEqual(t2vGraph['13'].class_type, 'CreateVideo');
+    assert.strictEqual(t2vGraph['13'].inputs.fps, 16);
+    assert.strictEqual(t2vGraph['14'].class_type, 'SaveVideo');
+    assert.strictEqual(t2vGraph['14'].inputs.format, 'mp4');
+    assert.strictEqual(t2vGraph['14'].inputs.codec, 'h264');
+    assert.strictEqual(t2vGraph['14'].inputs.filename_prefix, 'wan22_t2v');
+    assert.strictEqual(t2vGraph['15'], undefined);
 
     const reroll = await fetch(baseUrl + '/api/render/command', {
       method: 'POST',
@@ -419,6 +427,11 @@ describe('D-071 ADR, Grok media deprecation, Qwen Prompt Director, Comfy proxy, 
     assert.strictEqual(i2vGraph['5'].class_type, 'LoadImage');
     assert.strictEqual(i2vGraph['5'].inputs.image, 'wan22_i2v_source.png');
     assert.ok(String(i2vGraph['1'].inputs.unet_name).indexOf('i2v_high_noise_14B_fp16') !== -1);
+    assert.strictEqual(i2vGraph['14'].class_type, 'CreateVideo');
+    assert.strictEqual(i2vGraph['15'].class_type, 'SaveVideo');
+    assert.strictEqual(i2vGraph['15'].inputs.format, 'mp4');
+    assert.strictEqual(i2vGraph['15'].inputs.codec, 'h264');
+    assert.strictEqual(i2vGraph['15'].inputs.filename_prefix, 'wan22_i2v');
 
     interruptCalls.length = 0;
     const halt = await fetch(baseUrl + '/api/render/command', {
@@ -450,7 +463,7 @@ describe('D-071 ADR, Grok media deprecation, Qwen Prompt Director, Comfy proxy, 
     });
     assert.strictEqual(bad.status, 400);
 
-    const ranged = await fetch(baseUrl + '/api/render/media?filename=wan22_t2v_0001.mp4&subfolder=video&type=output', {
+    const ranged = await fetch(baseUrl + '/api/render/media?filename=wan22_t2v_0001.mp4&subfolder=&type=output', {
       headers: { Authorization: 'Bearer ' + TOKEN, Range: 'bytes=0-3' }
     });
     assert.strictEqual(ranged.status, 206);
