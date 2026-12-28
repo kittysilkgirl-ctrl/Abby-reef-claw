@@ -1,0 +1,7 @@
+[Unit]
+Description=ComfyUI idle watchdog for comfy-render-1
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/comfy-idle-watchdog.sh

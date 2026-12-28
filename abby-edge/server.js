@@ -62,6 +62,12 @@ const {
 const {
   createComfyRender
 } = require('./comfy_render.js');
+const {
+  createGpuLifecycle
+} = require('./gpu_lifecycle.js');
+const {
+  createNetworkStatus
+} = require('./network_status.js');
 
 const STOP_WORDS = new Set([
   'about', 'after', 'again', 'against', 'also', 'because', 'been', 'before', 'being', 'between', 'both',
@@ -617,6 +623,25 @@ function buildConfig(env, overrides) {
     grokVideoTimeoutMs: o.grokVideoTimeoutMs || Number(e.ABBY_GROK_VIDEO_TIMEOUT_MS || 60000),
     comfyRenderUrl: o.comfyRenderUrl !== undefined ? o.comfyRenderUrl : (e.COMFY_RENDER_URL || ''),
     promptAssistTimeoutMs: o.promptAssistTimeoutMs || Number(e.ABBY_PROMPT_ASSIST_TIMEOUT_MS || 30000),
+    gcpProject: o.gcpProject || e.ABBY_GCP_PROJECT || 'heroic-grove-515423-t1',
+    gcpZone: o.gcpZone || e.ABBY_GCP_ZONE || 'europe-west1-b',
+    gcpVmName: o.gcpVmName || e.ABBY_GCP_VM_NAME || 'comfy-render-1',
+    gcpMetadataTokenUrl: o.gcpMetadataTokenUrl || e.ABBY_GCP_METADATA_TOKEN_URL || 'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
+    gcpComputeBase: o.gcpComputeBase || e.ABBY_GCP_COMPUTE_BASE || 'https://compute.googleapis.com/compute/v1',
+    gpuIdleCooldownMs: o.gpuIdleCooldownMs || Number(e.ABBY_GPU_IDLE_COOLDOWN_MS || 900000),
+    gpuWakeTimeoutMs: o.gpuWakeTimeoutMs || Number(e.ABBY_GPU_WAKE_TIMEOUT_MS || 180000),
+    gpuWakePollMs: o.gpuWakePollMs || Number(e.ABBY_GPU_WAKE_POLL_MS || 2000),
+    gpuIdlePollMs: o.gpuIdlePollMs || Number(e.ABBY_GPU_IDLE_POLL_MS || 15000),
+    gcpTimeoutMs: o.gcpTimeoutMs || Number(e.ABBY_GCP_TIMEOUT_MS || 4000),
+    gcpFetch: o.gcpFetch || null,
+    networkStatusCacheMs: o.networkStatusCacheMs || Number(e.ABBY_NETWORK_STATUS_CACHE_MS || 20000),
+    surrealCachePort: o.surrealCachePort || Number(e.ABBY_SURREAL_CACHE_PORT || 8811),
+    surrealHistoryPort: o.surrealHistoryPort || Number(e.ABBY_SURREAL_HISTORY_PORT || 8812),
+    caddyHealthUrl: o.caddyHealthUrl || e.ABBY_CADDY_HEALTH_URL || 'http://127.0.0.1/',
+    tailscaleStatusFn: o.tailscaleStatusFn || null,
+    networkExecFileFn: o.networkExecFileFn || null,
+    networkPingFn: o.networkPingFn || null,
+    networkTcpProbeFn: o.networkTcpProbeFn || null,
     maxRenderBody: o.maxRenderBody || (16 * 1024 * 1024),
     surrealRpcUrl: o.surrealRpcUrl || ('http://' + surrealBind + '/rpc'),
     surrealNs: o.surrealNs || 'abby_reef',
@@ -2005,10 +2030,46 @@ function createEdgeApp(overrides) {
     isQwenCircuitOpen: function () { return cfg.nowFn() < qwenCircuit.openUntil; }
   });
 
+  let comfyRenderRef = null;
+  const gpuLifecycle = (overrides && overrides.gpuLifecycle) || createGpuLifecycle({
+    cfg: cfg,
+    fetchFn: cfg.gcpFetch || fetch,
+    comfyFetch: cfg.comfyFetch || fetch,
+    nowFn: cfg.nowFn,
+    emitSseEvent: emitSseEvent,
+    dispatchParked: async function (job) {
+      if (!comfyRenderRef) throw new Error('comfy_render_unready');
+      return comfyRenderRef.runCommand(job.action, job.payload || {}, job.correlationId, { skipWake: true });
+    }
+  });
+
   const comfyRender = (overrides && overrides.comfyRender) || createComfyRender({
     cfg: cfg,
-    fetchFn: cfg.comfyFetch || fetch
+    fetchFn: cfg.comfyFetch || fetch,
+    gpuLifecycle: gpuLifecycle
   });
+  comfyRenderRef = comfyRender;
+
+  const networkStatus = (overrides && overrides.networkStatus) || createNetworkStatus({
+    cfg: cfg,
+    nowFn: cfg.nowFn,
+    fetchFn: cfg.comfyFetch || fetch,
+    gpuLifecycle: gpuLifecycle,
+    tailscaleStatusFn: cfg.tailscaleStatusFn,
+    execFileFn: cfg.networkExecFileFn,
+    pingFn: cfg.networkPingFn,
+    tcpProbeFn: cfg.networkTcpProbeFn
+  });
+
+  function sendUnknownOutcome(res, err, correlationId, startedAt, routeName) {
+    sendJson(res, (err && err.status) || 502, {
+      ok: false,
+      error: 'unknown_outcome',
+      outcome: 'unknown',
+      retryable: true,
+      detail: String((err && (err.detail || err.message)) || 'upstream_5xx')
+    }, correlationId, startedAt, { route: routeName, error: 'unknown_outcome' });
+  }
 
   function sendGrokMediaGone(res, correlationId, startedAt, routeName) {
     sendJson(res, 410, {
@@ -2024,6 +2085,8 @@ function createEdgeApp(overrides) {
     if (cleanPath === '/api/render/prompt-assist') return { kind: 'assist' };
     if (cleanPath === '/api/render/command') return { kind: 'command' };
     if (cleanPath === '/api/render/media') return { kind: 'media' };
+    if (cleanPath === '/api/render/wake') return { kind: 'wake' };
+    if (cleanPath === '/api/render/sleep') return { kind: 'sleep' };
     const job = String(cleanPath || '').match(/^\/api\/render\/jobs\/([^/]+)$/);
     if (job) return { kind: 'job', promptId: decodeURIComponent(job[1] || '') };
     return null;
@@ -2135,7 +2198,7 @@ function createEdgeApp(overrides) {
     const now = cfg.nowFn();
     sendJson(res, 200, {
       status: 'ok',
-      version: 'd071',
+      version: 'd072',
       workflows: ['cr'],
       models: buildHealthModels(cfg),
       promptBuilder: promptBuilder.healthSnapshot(),
@@ -2155,7 +2218,11 @@ function createEdgeApp(overrides) {
       },
       comfyRender: {
         configured: Boolean(cfg.comfyRenderUrl),
-        successor: '/abby-edge/api/render/status'
+        successor: '/abby-edge/api/render/status',
+        lifecycle: '/abby-edge/api/render/wake'
+      },
+      networkStatus: {
+        successor: '/abby-edge/api/network/status'
       },
       driveAssetSink: {
         adapterMode: driveSink.adapterMode,
@@ -2665,7 +2732,7 @@ function createEdgeApp(overrides) {
 
     const renderMatch = matchRenderPath(cleanPath);
     if (renderMatch) {
-      const mutating = renderMatch.kind === 'assist' || renderMatch.kind === 'command';
+      const mutating = renderMatch.kind === 'assist' || renderMatch.kind === 'command' || renderMatch.kind === 'wake' || renderMatch.kind === 'sleep';
       const gate = authoriseRequest(req, mutating);
       if (!gate.ok) {
         sendJson(res, gate.status, { error: gate.error }, '', startedAt);
@@ -2712,6 +2779,57 @@ function createEdgeApp(overrides) {
         return;
       }
 
+      if ((renderMatch.kind === 'wake' || renderMatch.kind === 'sleep') && req.method === 'POST') {
+        if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
+          sendJson(res, 415, { error: 'json_only' }, '', startedAt);
+          return;
+        }
+        readJsonBody(req, cfg.maxBody).then(async function (bodyRes) {
+          if (!bodyRes.ok) {
+            sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
+            return;
+          }
+          const parsed = bodyRes.parsed || {};
+          const correlationId = hdrCid
+            || ((typeof parsed.correlationId === 'string' && parsed.correlationId) ? parsed.correlationId : ('gpu-' + cfg.nowFn()));
+          const clientRequestId = (typeof req.headers['x-client-request-id'] === 'string' && req.headers['x-client-request-id'])
+            || (typeof parsed.clientRequestId === 'string' ? parsed.clientRequestId : '');
+          try {
+            if (renderMatch.kind === 'wake') {
+              const woke = await gpuLifecycle.wake({ correlationId: correlationId, clientRequestId: clientRequestId });
+              if (typeof networkStatus.clearCache === 'function') networkStatus.clearCache();
+              sendJson(res, 200, woke, correlationId, startedAt, { route: 'render_wake' });
+              return;
+            }
+            const slept = await gpuLifecycle.sleep({
+              correlationId: correlationId,
+              clientRequestId: clientRequestId,
+              force: parsed.force === true
+            });
+            if (typeof networkStatus.clearCache === 'function') networkStatus.clearCache();
+            sendJson(res, 200, slept, correlationId, startedAt, { route: 'render_sleep' });
+          } catch (err) {
+            if (err && err.status === 409) {
+              sendJson(res, 409, {
+                ok: false,
+                error: 'queue_running',
+                queue_running: err.queue_running || 1,
+                message: 'comfy-render-1 still has a running job. Pass force: true to stop anyway.'
+              }, correlationId, startedAt, { route: 'render_sleep' });
+              return;
+            }
+            if (err && (err.outcome === 'unknown' || (err.status && err.status >= 500))) {
+              sendUnknownOutcome(res, err, correlationId, startedAt, renderMatch.kind === 'wake' ? 'render_wake' : 'render_sleep');
+              return;
+            }
+            sendJson(res, err.status || 502, { ok: false, error: String((err && err.message) || 'gpu_lifecycle_failed') }, correlationId, startedAt, {
+              route: renderMatch.kind === 'wake' ? 'render_wake' : 'render_sleep'
+            });
+          }
+        });
+        return;
+      }
+
       if ((renderMatch.kind === 'assist' || renderMatch.kind === 'command') && req.method === 'POST') {
         if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
           sendJson(res, 415, { error: 'json_only' }, '', startedAt);
@@ -2746,6 +2864,10 @@ function createEdgeApp(overrides) {
             const result = await comfyRender.runCommand(action, parsed.payload || {}, correlationId);
             sendJson(res, 200, result, correlationId, startedAt, { route: 'render_command', action: action });
           } catch (err) {
+            if (err && err.outcome === 'unknown') {
+              sendUnknownOutcome(res, err, correlationId, startedAt, 'render_command');
+              return;
+            }
             sendJson(res, err.status || 502, { ok: false, error: String((err && err.message) || 'render_command_failed') }, correlationId, startedAt, { route: 'render_command' });
           } finally {
             inFlight = Math.max(0, inFlight - 1);
@@ -2755,6 +2877,25 @@ function createEdgeApp(overrides) {
       }
 
       sendJson(res, 405, { error: 'method_not_allowed' }, hdrCid, startedAt, { route: 'render' });
+      return;
+    }
+
+    if (cleanPath === '/api/network/status') {
+      const gate = authoriseRequest(req, false);
+      if (!gate.ok) {
+        sendJson(res, gate.status, { error: gate.error }, '', startedAt);
+        return;
+      }
+      if (req.method !== 'GET') {
+        sendJson(res, 405, { error: 'method_not_allowed' }, '', startedAt, { route: 'network_status' });
+        return;
+      }
+      const verify = url.searchParams.get('verify') === '1' || url.searchParams.get('verify') === 'true';
+      networkStatus.getStatus({ verify: verify }).then(function (body) {
+        sendJson(res, 200, body, '', startedAt, { route: 'network_status', verify: verify });
+      }).catch(function (err) {
+        sendJson(res, err.status || 503, { ok: false, error: String((err && err.message) || 'network_status_failed') }, '', startedAt, { route: 'network_status' });
+      });
       return;
     }
 
@@ -3856,7 +3997,7 @@ if (require.main === module) {
   app.server.listen(app.cfg.port, app.cfg.host, function () {
     console.log(JSON.stringify({
       ts: new Date().toISOString(),
-      msg: 'abby-edge listening (d071)',
+      msg: 'abby-edge listening (d072)',
       host: app.cfg.host,
       port: app.cfg.port,
       workflows: ['cr'],

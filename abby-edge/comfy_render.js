@@ -157,6 +157,7 @@ function createComfyRender(deps) {
   const d = deps || {};
   const cfg = d.cfg || {};
   const fetchFn = typeof d.fetchFn === 'function' ? d.fetchFn : fetch;
+  const gpuLifecycle = d.gpuLifecycle || null;
   const jobs = new Map();
   const t2vTemplate = d.t2vTemplate || loadWorkflow(T2V_FILE);
   const i2vTemplate = d.i2vTemplate || loadWorkflow(I2V_FILE);
@@ -174,27 +175,50 @@ function createComfyRender(deps) {
     return fetchFn(url, opts || {});
   }
 
+  async function lifecycleFields() {
+    if (!gpuLifecycle || typeof gpuLifecycle.getPublicSnapshot !== 'function') {
+      return {
+        gcp_status: 'UNKNOWN',
+        lifecycle_state: 'UNKNOWN',
+        cooldown_remaining_sec: 0,
+        pending_wake_jobs: 0
+      };
+    }
+    try {
+      return await gpuLifecycle.getPublicSnapshot();
+    } catch (e) {
+      const snap = typeof gpuLifecycle.snapshot === 'function' ? gpuLifecycle.snapshot() : {};
+      return {
+        gcp_status: snap.gcp_status || 'UNKNOWN',
+        lifecycle_state: snap.lifecycle_state || 'UNKNOWN',
+        cooldown_remaining_sec: snap.cooldown_remaining_sec || 0,
+        pending_wake_jobs: snap.pending_wake_jobs || 0
+      };
+    }
+  }
+
   async function getStatus() {
-    if (!configured()) return { online: false };
+    const life = await lifecycleFields();
+    if (!configured()) return Object.assign({ online: false }, life);
     try {
       const timeout = { signal: AbortSignal.timeout(3000) };
       const statsRes = await comfyFetch('/system_stats', timeout);
       const queueRes = await comfyFetch('/queue', timeout);
-      if (!statsRes.ok || !queueRes.ok) return { online: false };
+      if (!statsRes.ok || !queueRes.ok) return Object.assign({ online: false }, life);
       const stats = await statsRes.json();
       const queue = await queueRes.json();
       const device = Array.isArray(stats.devices) && stats.devices[0] ? stats.devices[0] : {};
       const gpuName = String(device.name || stats.gpu_name || 'RTX PRO 6000');
-      return {
+      return Object.assign({
         online: true,
         gpu_name: gpuName,
         vram_total_mb: bytesToMb(device.vram_total || device.vramTotal || stats.vram_total),
         vram_free_mb: bytesToMb(device.vram_free || device.vramFree || stats.vram_free),
         queue_running: Array.isArray(queue.queue_running) ? queue.queue_running.length : 0,
         queue_pending: Array.isArray(queue.queue_pending) ? queue.queue_pending.length : 0
-      };
+      }, life);
     } catch (e) {
-      return { online: false };
+      return Object.assign({ online: false }, life);
     }
   }
 
@@ -279,7 +303,48 @@ function createComfyRender(deps) {
     return promptId;
   }
 
-  async function runCommand(action, payload, correlationId) {
+  async function comfyOnline() {
+    if (!configured()) return false;
+    try {
+      const statsRes = await comfyFetch('/system_stats', { signal: AbortSignal.timeout(3000) });
+      return Boolean(statsRes && statsRes.ok);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  async function dispatchResolved(action, spec, correlationId) {
+    const useI2v = spec.mode === 'i2v';
+    const graph = cloneJson(useI2v ? i2vTemplate : t2vTemplate);
+    if (useI2v) {
+      if (!spec.image) {
+        const err = new Error('i2v_image_required');
+        err.status = 400;
+        throw err;
+      }
+      const uploaded = await uploadImage(spec.image, correlationId);
+      graph['5'].inputs.image = uploaded;
+    }
+    applyCommon(graph, spec);
+    const promptId = await dispatchPrompt(graph, correlationId);
+    jobs.set(promptId, {
+      seed: spec.seed,
+      preset: spec.preset,
+      mode: spec.mode,
+      createdAt: Date.now()
+    });
+    if (gpuLifecycle && typeof gpuLifecycle.noteActivity === 'function') {
+      gpuLifecycle.noteActivity();
+    }
+    return {
+      prompt_id: promptId,
+      seed: spec.seed,
+      preset: spec.preset,
+      status: 'queued'
+    };
+  }
+
+  async function runCommand(action, payload, correlationId, opts) {
     if (!configured()) {
       const err = new Error('comfy_render_unconfigured');
       err.status = 503;
@@ -304,31 +369,26 @@ function createComfyRender(deps) {
       err.status = 400;
       throw err;
     }
-    const useI2v = spec.mode === 'i2v';
-    const graph = cloneJson(useI2v ? i2vTemplate : t2vTemplate);
-    if (useI2v) {
-      if (!spec.image) {
-        const err = new Error('i2v_image_required');
-        err.status = 400;
-        throw err;
-      }
-      const uploaded = await uploadImage(spec.image, correlationId);
-      graph['5'].inputs.image = uploaded;
+    if (spec.mode === 'i2v' && !spec.image) {
+      const err = new Error('i2v_image_required');
+      err.status = 400;
+      throw err;
     }
-    applyCommon(graph, spec);
-    const promptId = await dispatchPrompt(graph, correlationId);
-    jobs.set(promptId, {
-      seed: spec.seed,
-      preset: spec.preset,
-      mode: spec.mode,
-      createdAt: Date.now()
-    });
-    return {
-      prompt_id: promptId,
-      seed: spec.seed,
-      preset: spec.preset,
-      status: 'queued'
-    };
+    const skipWake = Boolean(opts && opts.skipWake);
+    if (!skipWake && gpuLifecycle && typeof gpuLifecycle.parkAndWake === 'function') {
+      const online = await comfyOnline();
+      if (!online) {
+        return gpuLifecycle.parkAndWake({
+          action: action,
+          payload: payload || {},
+          correlationId: correlationId,
+          seed: spec.seed,
+          preset: spec.preset,
+          mode: spec.mode
+        });
+      }
+    }
+    return dispatchResolved(action, spec, correlationId);
   }
 
   async function getJob(promptId) {
@@ -336,6 +396,17 @@ function createComfyRender(deps) {
       const err = new Error('prompt_id_invalid');
       err.status = 400;
       throw err;
+    }
+    if (gpuLifecycle && typeof gpuLifecycle.getWakeJob === 'function' && String(promptId).indexOf('wake-') === 0) {
+      const parked = gpuLifecycle.getWakeJob(promptId);
+      if (parked && parked.dispatched && parked.prompt_id) {
+        const real = await getJob(parked.prompt_id);
+        return Object.assign({}, real, {
+          wake_id: parked.wake_id,
+          prompt_id: parked.prompt_id
+        });
+      }
+      if (parked) return parked;
     }
     const meta = jobs.get(promptId) || { seed: null, preset: null, mode: null };
     if (!configured()) {
@@ -420,7 +491,9 @@ function createComfyRender(deps) {
     configured: configured,
     getStatus: getStatus,
     runCommand: runCommand,
+    dispatchResolved: dispatchResolved,
     getJob: getJob,
+    comfyOnline: comfyOnline,
     streamMedia: streamMedia,
     validateMediaParams: validateMediaParams,
     jobs: jobs

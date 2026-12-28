@@ -84,6 +84,8 @@ function buildConsoleHtml(opts) {
     '.turn{border-top:1px solid var(--line);padding-top:10px;display:flex;flex-direction:column;gap:8px}\n' +
     '.caption{min-height:20px;font-size:13px;color:var(--muted)}\n' +
     '.badge{display:inline-flex;align-items:center;min-height:32px;padding:4px 10px;border-radius:999px;border:1px solid var(--line);color:var(--cyan);font-size:13px}\n' +
+    '.badgeDown{border-color:#6A3A3A;color:var(--bad)}\n' +
+    '.badgeWarn{border-color:#8A6A2A;color:var(--warn)}\n' +
     '.issueCard{width:100%;text-align:left;display:flex;flex-direction:column;gap:8px;background:#182131;margin-top:8px}\n' +
     '#jiraIssueList{display:flex;flex-direction:column;gap:8px}\n' +
     '.issueMeta{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n' +
@@ -101,6 +103,7 @@ function buildConsoleHtml(opts) {
     '.factPills,.searchChips{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n' +
     '.factPill,.searchChip{display:inline-flex;align-items:center;min-height:var(--tap);padding:8px 12px;border-radius:999px;border:1px solid var(--line);color:var(--cyan);background:#182131;text-decoration:none;overflow-wrap:anywhere}\n' +
     '.factCard{display:flex;flex-direction:column;gap:8px;border:1px solid var(--line);border-radius:14px;padding:10px;background:#101722}\n' +
+    '#networkNodeList{display:flex;flex-direction:column;gap:8px}\n' +
     '.composerRow{display:flex;flex-wrap:nowrap;gap:8px;align-items:stretch}\n' +
     '.composerRow label{flex:1 1 auto;min-width:0}\n' +
     '#btnVoice,#btnPbVoice{flex:0 0 auto;align-self:stretch}\n' +
@@ -297,6 +300,31 @@ function buildConsoleHtml(opts) {
     '<video class="preview hidden" id="studioPlayer" controls playsinline preload="metadata"></video>\n' +
     '<a class="citeLink tap hidden" id="studioDownload" rel="noreferrer">Download</a>\n' +
     '</section>\n' +
+    '<section class="card hidden" id="networkCard">\n' +
+    '<h2>Network</h2>\n' +
+    '<p class="muted">Tailnet status is collected on claw-vm. This phone never pings peers or calls GCP directly.</p>\n' +
+    '<div class="row" id="networkSummaryBar">\n' +
+    '<span class="badge" id="networkTotalBadge">Nodes: 0</span>\n' +
+    '<span class="badge" id="networkUpBadge">Verified up: 0</span>\n' +
+    '<span class="badge" id="networkDownBadge">Down: 0</span>\n' +
+    '</div>\n' +
+    '<p class="caption" id="networkVerifiedAt">Last verified: not yet</p>\n' +
+    '<button type="button" class="primary" id="btnNetworkVerify">Verify Ping Now</button>\n' +
+    '<div class="card" id="gpuPowerCard">\n' +
+    '<h3>comfy-render-1 power</h3>\n' +
+    '<p class="badge" id="gpuPowerBadge">GCP UNKNOWN</p>\n' +
+    '<p class="caption" id="gpuLifecycleCaption">Lifecycle: UNKNOWN</p>\n' +
+    '<p class="caption" id="gpuCooldownCaption">Idle cooldown: idle</p>\n' +
+    '<div class="row">\n' +
+    '<button type="button" class="primary" id="btnGpuWake">Wake GPU</button>\n' +
+    '<button type="button" class="danger" id="btnGpuSleep">Sleep GPU</button>\n' +
+    '</div>\n' +
+    '<p class="status" id="gpuPowerStatus"></p>\n' +
+    '</div>\n' +
+    '<div id="networkNodeList"></div>\n' +
+    '<p class="status" id="networkStatusLine"></p>\n' +
+    '</section>\n' +
+
     '<section class="card hidden" id="driveCard">\n' +
     '<h2>Direct Drive upload</h2>\n' +
     '<p class="muted">The 25 MB asset cap is enforced on this phone before upload.</p>\n' +
@@ -392,7 +420,8 @@ function buildConsoleHtml(opts) {
     '    studioPollTimer: null,\n' +
     '    studioGenSeq: 0,\n' +
     '    studioHistory: [],\n' +
-    '    studioImageData: ""\n' +
+    '    studioImageData: "",\n' +
+    '    networkPollTimer: null\n' +
     '  };\n' +
     '  var MODES = ["CHAT", "DEV", "DOCS", "RESEARCH", "STUDIO"];\n' +
     '  var ROUTES = [\n' +
@@ -1196,6 +1225,18 @@ function buildConsoleHtml(opts) {
     '      try { data = JSON.parse(ev.data); } catch (e) {}\n' +
     '      setStatus("Drive asset saved: " + (data.relativePath || data.driveUri || ""));\n' +
     '    });\n' +
+    '    state.sse.addEventListener("WAKING_GPU", function (ev) {\n' +
+    '      var data = {};\n' +
+    '      try { data = JSON.parse(ev.data); } catch (e) {}\n' +
+    '      var phase = data.phase || "starting";\n' +
+    '      var msg = "Waking GPU: " + phase + (data.wake_id ? (" · " + data.wake_id) : "") + ".";\n' +
+    '      if ($("studioJobStatus") && state.route === "studio") $("studioJobStatus").textContent = msg;\n' +
+    '      if ($("gpuPowerStatus")) $("gpuPowerStatus").textContent = msg;\n' +
+    '      if ($("studioStatusBadge")) $("studioStatusBadge").textContent = "WAKING GPU";\n' +
+    '      refreshStudioStatus().catch(function () {});\n' +
+    '      if (state.surface === "network") refreshNetworkStatus(false).catch(function () {});\n' +
+    '    });\n' +
+
     '    ["jira.issue.created", "jira.issue.commented", "jira.issue.transitioned", "jira.gem.reviewed"].forEach(function (evtName) {\n' +
     '      state.sse.addEventListener(evtName, function () {\n' +
     '        if (state.surface !== "jira") return;\n' +
@@ -1270,10 +1311,12 @@ function buildConsoleHtml(opts) {
     '    var pbOn = state.promptBuilderOpen === true;\n' +
     '    if ($("promptBuilderCard")) $("promptBuilderCard").classList.toggle("hidden", !pbOn);\n' +
     '    var jiraOn = state.surface === "jira" && !pbOn;\n' +
+    '    var netOn = state.surface === "network" && !pbOn;\n' +
     '    $("jiraBoardCard").classList.toggle("hidden", !jiraOn || Boolean(state.jiraIssueKey));\n' +
     '    $("jiraTicketCard").classList.toggle("hidden", !jiraOn || !state.jiraIssueKey);\n' +
-    '    $("modeCard").classList.toggle("hidden", jiraOn || pbOn);\n' +
-    '    if (jiraOn || pbOn) {\n' +
+    '    if ($("networkCard")) $("networkCard").classList.toggle("hidden", !netOn);\n' +
+    '    $("modeCard").classList.toggle("hidden", jiraOn || pbOn || netOn);\n' +
+    '    if (jiraOn || pbOn || netOn) {\n' +
     '      $("fanoutCard").classList.add("hidden");\n' +
     '      $("crCard").classList.add("hidden");\n' +
     '      if ($("studioCard")) $("studioCard").classList.add("hidden");\n' +
@@ -1283,6 +1326,7 @@ function buildConsoleHtml(opts) {
     '    } else if ($("ledgerCard")) {\n' +
     '      $("ledgerCard").classList.remove("hidden");\n' +
     '    }\n' +
+
     '  }\n' +
     '  async function refreshJiraBoard() {\n' +
     '    if (!state.jiraConfigured) {\n' +
@@ -1391,6 +1435,15 @@ function buildConsoleHtml(opts) {
     '      renderChrome();\n' +
     '      refreshJiraBoard();\n' +
     '    }));\n' +
+    '    surfaceHost.appendChild(pill("Network", state.surface === "network" && !state.promptBuilderOpen, function () {\n' +
+    '      state.surface = "network";\n' +
+    '      state.promptBuilderOpen = false;\n' +
+    '      state.jiraIssueKey = "";\n' +
+    '      renderChrome();\n' +
+    '      refreshNetworkStatus(false).catch(function () {});\n' +
+    '      refreshGpuPower().catch(function () {});\n' +
+    '    }));\n' +
+
     '    surfaceHost.appendChild(pill("Prompt Builder", state.promptBuilderOpen === true, function () {\n' +
     '      openPromptBuilder();\n' +
     '    }));\n' +
@@ -1430,7 +1483,12 @@ function buildConsoleHtml(opts) {
     '    if ($("studioCard")) $("studioCard").classList.toggle("hidden", !showStudio);\n' +
     '    if (showStudio) renderStudioChrome();\n' +
     '    $("driveCard").classList.toggle("hidden", state.route !== "drive");\n' +
-    '    $("composerCard").classList.toggle("hidden", state.surface === "jira" || state.route === "drive" || state.route === "cr" || state.route === "studio");\n' +
+    '    $("composerCard").classList.toggle("hidden", state.surface === "jira" || state.surface === "network" || state.route === "drive" || state.route === "cr" || state.route === "studio");\n' +
+    '    if (state.surface === "network") {\n' +
+    '      if ($("studioCard")) $("studioCard").classList.add("hidden");\n' +
+    '      if ($("networkCard")) $("networkCard").classList.remove("hidden");\n' +
+    '    }\n' +
+
     '    var legHost = $("legPills");\n' +
     '    legHost.innerHTML = "";\n' +
     '    LEGS.forEach(function (leg) {\n' +
@@ -1966,11 +2024,116 @@ function buildConsoleHtml(opts) {
     '    if (r.json && r.json.online === true) {\n' +
     '      badge.textContent = "RTX PRO 6000 · ONLINE";\n' +
     '      if (caption) caption.textContent = (r.json.gpu_name || "RTX PRO 6000") + " · VRAM " + (r.json.vram_free_mb || 0) + " / " + (r.json.vram_total_mb || 0) + " MB free · queue " + (r.json.queue_running || 0) + " running, " + (r.json.queue_pending || 0) + " pending.";\n' +
+    '    } else if (r.json && (r.json.lifecycle_state === "STARTING" || (r.json.pending_wake_jobs || 0) > 0)) {\n' +
+    '      badge.textContent = "WAKING GPU";\n' +
+    '      if (caption) caption.textContent = "comfy-render-1 is starting. Parked jobs dispatch automatically when ComfyUI answers.";\n' +
     '    } else {\n' +
     '      badge.textContent = "RENDER BOX OFFLINE";\n' +
     '      if (caption) caption.textContent = "The Spot render box is off or unreachable. Drafts wait until it is back.";\n' +
     '    }\n' +
+    '    renderGpuPower(r.json || {});\n' +
     '  }\n' +
+    '  function renderGpuPower(info) {\n' +
+    '    var data = info || {};\n' +
+    '    if ($("gpuPowerBadge")) $("gpuPowerBadge").textContent = "GCP " + (data.gcp_status || "UNKNOWN");\n' +
+    '    if ($("gpuLifecycleCaption")) $("gpuLifecycleCaption").textContent = "Lifecycle: " + (data.lifecycle_state || "UNKNOWN");\n' +
+    '    if ($("gpuCooldownCaption")) {\n' +
+    '      var cool = Number(data.cooldown_remaining_sec || 0);\n' +
+    '      $("gpuCooldownCaption").textContent = cool > 0 ? ("Idle cooldown: " + cool + " s remaining") : "Idle cooldown: idle";\n' +
+    '    }\n' +
+    '  }\n' +
+    '  async function refreshGpuPower() {\n' +
+    '    var r = await getJson("/api/render/status");\n' +
+    '    renderGpuPower(r.json || {});\n' +
+    '  }\n' +
+    '  function renderNetworkCards(payload) {\n' +
+    '    var data = payload || {};\n' +
+    '    if ($("networkTotalBadge")) $("networkTotalBadge").textContent = "Nodes: " + (data.total_nodes || 0);\n' +
+    '    if ($("networkUpBadge")) $("networkUpBadge").textContent = "Verified up: " + (data.verified_up || 0);\n' +
+    '    if ($("networkDownBadge")) $("networkDownBadge").textContent = "Down: " + (data.down || 0);\n' +
+    '    if ($("networkVerifiedAt")) $("networkVerifiedAt").textContent = "Last verified: " + (data.last_verified_at || "not yet");\n' +
+    '    var host = $("networkNodeList");\n' +
+    '    if (!host) return;\n' +
+    '    host.innerHTML = "";\n' +
+    '    (data.nodes || []).forEach(function (node) {\n' +
+    '      var card = document.createElement("div");\n' +
+    '      card.className = "legCard";\n' +
+    '      var badge = document.createElement("span");\n' +
+    '      badge.className = "badge" + (node.classification === "DOWN" ? " badgeDown" : ((node.classification === "STARTING / STOPPING") ? " badgeWarn" : ""));\n' +
+    '      badge.textContent = node.classification || "DOWN";\n' +
+    '      var title = document.createElement("h3");\n' +
+    '      title.textContent = node.hostname || "unknown";\n' +
+    '      var ip = document.createElement("p");\n' +
+    '      ip.className = "caption";\n' +
+    '      ip.textContent = "Tailscale IP: " + (node.tailscale_ip || "none");\n' +
+    '      var ping = document.createElement("p");\n' +
+    '      ping.className = "caption";\n' +
+    '      ping.textContent = "Ping: " + (node.rtt_ms === null || node.rtt_ms === undefined ? "n/a" : (node.rtt_ms + " ms")) + " · " + (node.path || "unreachable");\n' +
+    '      card.appendChild(badge);\n' +
+    '      card.appendChild(title);\n' +
+    '      card.appendChild(ip);\n' +
+    '      card.appendChild(ping);\n' +
+    '      if (node.classification === "DOWN" && node.last_seen) {\n' +
+    '        var seen = document.createElement("p");\n' +
+    '        seen.className = "caption";\n' +
+    '        seen.textContent = "LastSeen: " + node.last_seen;\n' +
+    '        card.appendChild(seen);\n' +
+    '      }\n' +
+    '      if (node.services) {\n' +
+    '        var svc = document.createElement("div");\n' +
+    '        svc.className = "row";\n' +
+    '        Object.keys(node.services).forEach(function (key) {\n' +
+    '          var b = document.createElement("span");\n' +
+    '          b.className = "badge";\n' +
+    '          b.textContent = key + ": " + String(node.services[key]);\n' +
+    '          svc.appendChild(b);\n' +
+    '        });\n' +
+    '        card.appendChild(svc);\n' +
+    '      }\n' +
+    '      host.appendChild(card);\n' +
+    '    });\n' +
+    '  }\n' +
+    '  async function refreshNetworkStatus(verify) {\n' +
+    '    if ($("networkStatusLine")) $("networkStatusLine").textContent = verify ? "Running verified pings." : "Refreshing tailnet status.";\n' +
+    '    var r = await getJson("/api/network/status" + (verify ? "?verify=1" : ""));\n' +
+    '    if (!r.ok) {\n' +
+    '      if ($("networkStatusLine")) $("networkStatusLine").textContent = (r.json && r.json.error) || "Network status failed.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    renderNetworkCards(r.json || {});\n' +
+    '    if ($("networkStatusLine")) $("networkStatusLine").textContent = verify ? "Verified ping complete." : "Tailnet snapshot loaded.";\n' +
+    '  }\n' +
+    '  async function wakeGpu() {\n' +
+    '    if ($("gpuPowerStatus")) $("gpuPowerStatus").textContent = "Waking comfy-render-1.";\n' +
+    '    var r = await postJson("/api/render/wake", {}, true);\n' +
+    '    if (!r.ok) {\n' +
+    '      var err = (r.json && (r.json.error || r.json.detail)) || "Wake failed.";\n' +
+    '      if (r.json && r.json.outcome === "unknown") err = "Wake outcome is unknown. Retry with the same request id.";\n' +
+    '      if ($("gpuPowerStatus")) $("gpuPowerStatus").textContent = err;\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    renderGpuPower(r.json || {});\n' +
+    '    if ($("gpuPowerStatus")) $("gpuPowerStatus").textContent = "Wake accepted. Lifecycle " + ((r.json && r.json.lifecycle_state) || "") + ".";\n' +
+    '    refreshNetworkStatus(false).catch(function () {});\n' +
+    '  }\n' +
+    '  async function sleepGpu() {\n' +
+    '    if ($("gpuPowerStatus")) $("gpuPowerStatus").textContent = "Checking the render queue before sleep.";\n' +
+    '    var r = await postJson("/api/render/sleep", {}, true);\n' +
+    '    if (r.status === 409) {\n' +
+    '      if ($("gpuPowerStatus")) $("gpuPowerStatus").textContent = "Sleep refused: a ComfyUI job is still running. Halt the job or retry with force.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    if (!r.ok) {\n' +
+    '      var err = (r.json && (r.json.error || r.json.detail)) || "Sleep failed.";\n' +
+    '      if (r.json && r.json.outcome === "unknown") err = "Sleep outcome is unknown. Retry with the same request id.";\n' +
+    '      if ($("gpuPowerStatus")) $("gpuPowerStatus").textContent = err;\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    renderGpuPower(r.json || {});\n' +
+    '    if ($("gpuPowerStatus")) $("gpuPowerStatus").textContent = "Sleep accepted. GCP " + ((r.json && r.json.gcp_status) || "") + ".";\n' +
+    '    refreshNetworkStatus(false).catch(function () {});\n' +
+    '  }\n' +
+
     '  function readStudioPhoto() {\n' +
     '    var input = $("studioPhoto");\n' +
     '    if (!input || !input.files || !input.files[0]) { state.studioImageData = ""; return; }\n' +
@@ -2052,7 +2215,11 @@ function buildConsoleHtml(opts) {
     '    var r = await getJson("/api/render/jobs/" + encodeURIComponent(promptId) + "?_ts=" + Date.now() + "&seq=" + seq);\n' +
     '    if (seq !== state.studioGenSeq || promptId !== state.studioPromptId) return;\n' +
     '    var job = r.json || {};\n' +
-    '    $("studioJobStatus").textContent = "Job " + promptId + " is " + (job.state || "unknown") + (job.seed !== null && job.seed !== undefined ? (" · seed " + job.seed) : "") + ".";\n' +
+    '    if (job.prompt_id && job.prompt_id !== promptId) {\n' +
+    '      state.studioPromptId = job.prompt_id;\n' +
+    '      promptId = job.prompt_id;\n' +
+    '    }\n' +
+    '    $("studioJobStatus").textContent = (job.status === "waking" ? "WAKING_GPU · " : "") + "Job " + promptId + " is " + (job.state || "unknown") + (job.seed !== null && job.seed !== undefined ? (" · seed " + job.seed) : "") + ".";\n' +
     '    if (job.state === "completed") {\n' +
     '      showStudioMedia(job.media || []);\n' +
     '      refreshStudioStatus().catch(function () {});\n' +
@@ -2093,7 +2260,12 @@ function buildConsoleHtml(opts) {
     '    if (r.json.seed !== undefined) state.studioSeed = r.json.seed;\n' +
     '    if (r.json.preset) state.studioPreset = r.json.preset;\n' +
     '    renderStudioChrome();\n' +
-    '    $("studioJobStatus").textContent = "Queued " + state.studioPromptId + " · seed " + state.studioSeed + " · " + (r.json.preset || state.studioPreset) + ".";\n' +
+    '    if (r.json.status === "waking" || String(state.studioPromptId).indexOf("wake-") === 0) {\n' +
+    '      $("studioJobStatus").textContent = "WAKING_GPU · parked " + state.studioPromptId + " · seed " + state.studioSeed + ".";\n' +
+    '      if ($("studioStatusBadge")) $("studioStatusBadge").textContent = "WAKING GPU";\n' +
+    '    } else {\n' +
+    '      $("studioJobStatus").textContent = "Queued " + state.studioPromptId + " · seed " + state.studioSeed + " · " + (r.json.preset || state.studioPreset) + ".";\n' +
+    '    }\n' +
     '    pollStudioJob(state.studioPromptId, seq);\n' +
     '  }\n' +
     '  async function haltStudio() {\n' +
@@ -2377,6 +2549,10 @@ function buildConsoleHtml(opts) {
     '  if ($("btnStudioMaster")) $("btnStudioMaster").addEventListener("click", function () { sendStudioCommand("promote_master"); });\n' +
     '  if ($("btnStudioHalt")) $("btnStudioHalt").addEventListener("click", function () { haltStudio(); });\n' +
     '  if ($("studioPhoto")) $("studioPhoto").addEventListener("change", function () { readStudioPhoto(); });\n' +
+    '  if ($("btnNetworkVerify")) $("btnNetworkVerify").addEventListener("click", function () { refreshNetworkStatus(true); });\n' +
+    '  if ($("btnGpuWake")) $("btnGpuWake").addEventListener("click", function () { wakeGpu(); });\n' +
+    '  if ($("btnGpuSleep")) $("btnGpuSleep").addEventListener("click", function () { sleepGpu(); });\n' +
+
     '  restoreStoredModels();\n' +
     '  $("perLegToggle").addEventListener("change", renderChrome);\n' +
     '  $("saveDriveToggle").addEventListener("change", function () {\n' +
