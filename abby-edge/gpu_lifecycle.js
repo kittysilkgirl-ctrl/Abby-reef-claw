@@ -23,7 +23,6 @@ const DEFAULT_FALLBACK_ZONES = [
   'europe-west1-d',
   'europe-west1-c',
   'europe-west1-b',
-  'europe-west2-a',
   'europe-west2-b',
   'europe-west2-c',
   'europe-north1-a',

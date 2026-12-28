@@ -59,6 +59,15 @@ describe('D-080 (Jira D-079 / AR-77) GPU Spot to On-Demand failover', function (
     assert.ok(req.indexOf('hyperdisk-balanced') !== -1);
     assert.ok(req.indexOf('machineImages') !== -1);
     assert.ok(req.indexOf('|---') === -1);
+    assert.ok(req.indexOf('europe-west2-a') === -1);
+    assert.ok(req.indexOf('europe-north1-c') !== -1);
+    assert.strictEqual(DEFAULT_FALLBACK_ZONES.length, 11);
+    assert.strictEqual(DEFAULT_FALLBACK_ZONES.indexOf('europe-west2-a'), -1);
+    assert.ok(DEFAULT_FALLBACK_ZONES.indexOf('europe-west1-d') !== -1);
+    assert.ok(DEFAULT_FALLBACK_ZONES.indexOf('europe-north1-c') !== -1);
+    const envExample = fs.readFileSync(path.join(__dirname, '..', 'infra', 'claw-vm', 'env', 'abby-reef.env.example'), 'utf8');
+    assert.ok(envExample.indexOf('europe-west2-a') === -1);
+    assert.ok(envExample.indexOf('COMFY_FALLBACK_ZONES=europe-west1-d,europe-west1-c,europe-west1-b,europe-west2-b,europe-west2-c,europe-north1-a,europe-north1-b,europe-north1-c,europe-west8-b,europe-west8-c,europe-west10-b') !== -1);
     const lifeSrc = fs.readFileSync(path.join(__dirname, 'gpu_lifecycle.js'), 'utf8');
     assert.ok(lifeSrc.indexOf('machineImages') === -1);
     assert.ok(lifeSrc.indexOf('mayaguideme-codebabe') === -1);
@@ -93,7 +102,7 @@ describe('D-080 (Jira D-079 / AR-77) GPU Spot to On-Demand failover', function (
     assert.ok(encoded.indexOf('hyperdisk-balanced') !== -1);
     const od = buildHyperdiskInsertPayload({
       project: 'heroic-grove-515423-t1',
-      zone: 'europe-west2-a',
+      zone: 'europe-west2-b',
       name: 'comfy-render-1-od',
       billingTier: 'STANDARD_ON_DEMAND',
       bootSnapshot: 'comfy-render-golden-snap-boot-1'
@@ -495,6 +504,48 @@ describe('D-080 SSE, network status, and /ARC01 Network tab', function () {
     assert.ok(html.indexOf('id="gpuBillingTierBadge"') !== -1);
     assert.ok(html.indexOf('Standard On-Demand fallback is active') !== -1);
     assert.ok(html.indexOf('Active zone:') !== -1);
+    assert.ok(html.indexOf('function comfyPowerNode') !== -1);
+    assert.ok(html.indexOf('node.gcp_status') !== -1);
+    assert.ok(html.indexOf('node.lifecycle_state') !== -1);
+    assert.ok(html.indexOf('services.gcp_status') !== -1);
+    assert.ok(html.indexOf('gpu.gcp_status') !== -1);
+    assert.ok(html.indexOf('gpu.lifecycle_state') !== -1);
+    const powerStart = html.indexOf('function comfyPowerNode');
+    const powerEnd = html.indexOf('async function refreshGpuPower');
+    assert.ok(powerStart !== -1);
+    assert.ok(powerEnd > powerStart);
+    const powerSrc = html.slice(powerStart, powerEnd);
+    const badge = { textContent: 'GCP UNKNOWN' };
+    const caption = { textContent: 'Lifecycle: UNKNOWN' };
+    const els = {
+      gpuPowerBadge: badge,
+      gpuLifecycleCaption: caption,
+      gpuActiveZoneCaption: { textContent: '' },
+      gpuActiveInstanceCaption: { textContent: '' },
+      gpuBillingTierBadge: { textContent: '', className: 'badge' },
+      gpuOnDemandBanner: { classList: { remove: function () {}, add: function () {} } },
+      gpuCooldownCaption: { textContent: '' }
+    };
+    const renderGpuPower = new Function('$', powerSrc + '\nreturn renderGpuPower;')(function (id) { return els[id]; });
+    renderGpuPower({
+      activeZone: 'europe-north1-c',
+      activeInstanceName: 'comfy-render-1',
+      billingTier: 'SPOT',
+      nodes: [{
+        hostname: 'comfy-render-1',
+        gcp_status: 'TERMINATED',
+        lifecycle_state: 'STOPPED',
+        services: { gcp_status: 'TERMINATED' }
+      }]
+    });
+    assert.strictEqual(badge.textContent, 'GCP TERMINATED');
+    assert.strictEqual(caption.textContent, 'Lifecycle: STOPPED');
+    renderGpuPower({
+      gcp_status: 'RUNNING',
+      lifecycle_state: 'ONLINE'
+    });
+    assert.strictEqual(badge.textContent, 'GCP RUNNING');
+    assert.strictEqual(caption.textContent, 'Lifecycle: ONLINE');
     assert.strictEqual(html.indexOf('<table'), -1);
     assert.strictEqual(html.indexOf('display:grid'), -1);
     assert.strictEqual(html.indexOf('display: grid'), -1);
