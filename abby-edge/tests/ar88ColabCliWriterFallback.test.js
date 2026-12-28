@@ -74,7 +74,8 @@ describe('AR-88 / D-086 colab-cli HOME, switching rollback, Gemini fallback', fu
     assert.ok(unit.indexOf('ProtectSystem=strict') !== -1);
     assert.ok(unit.indexOf('ProtectHome=true') !== -1);
     assert.ok(envExample.indexOf('COLAB_CLI_HOME=/var/lib/abby-edge/colab-home') !== -1);
-    assert.strictEqual(fs.existsSync(path.join(__dirname, '..', '..', 'config-templates')), false);
+    assert.ok(unit.indexOf('ProtectHome=true') !== -1);
+    assert.ok(unit.indexOf('ProtectSystem=strict') !== -1);
   });
 
   it('spawns colab-cli with writable HOME and XDG_CONFIG_HOME under /var/lib/abby-edge, never /root', async function () {

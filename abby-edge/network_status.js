@@ -7,6 +7,8 @@ const DEFAULT_CACHE_MS = 20000;
 const PING_CONCURRENCY = 4;
 const PING_TIMEOUT = '2s';
 const PROBE_TIMEOUT_MS = 2000;
+const DEFAULT_CADDY_HEALTH_URL = 'http://127.0.0.1:2019/config/';
+const DEFAULT_SURREAL_HEALTH_URL = 'http://127.0.0.1:8000/health';
 
 function isoNow(nowFn) {
   return new Date(nowFn()).toISOString();
@@ -164,7 +166,8 @@ function createNetworkStatus(deps) {
   const comfyUrl = String(cfg.comfyRenderUrl || '').replace(/\/+$/, '');
   const cachePort = Number(cfg.surrealCachePort || 8811);
   const historyPort = Number(cfg.surrealHistoryPort || 8812);
-  const caddyUrl = String(cfg.caddyHealthUrl || 'http://127.0.0.1/');
+  const caddyUrl = String(cfg.caddyHealthUrl || DEFAULT_CADDY_HEALTH_URL);
+  const surrealHealthUrl = String(cfg.surrealHealthUrl || DEFAULT_SURREAL_HEALTH_URL);
 
   let cache = { at: 0, verify: false, body: null };
 
@@ -198,8 +201,13 @@ function createNetworkStatus(deps) {
 
   async function httpOk(url) {
     try {
-      const res = await fetchFn(url, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
-      return { ok: Boolean(res && (res.ok || (res.status > 0 && res.status < 500))), status: res.status };
+      const res = await fetchFn(url, {
+        signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+        redirect: 'manual'
+      });
+      const status = res && res.status ? Number(res.status) : 0;
+      const ok = Boolean(res && (res.ok || (status >= 200 && status < 300)));
+      return { ok: ok, status: status };
     } catch (e) {
       return { ok: false, status: 0 };
     }
@@ -238,13 +246,16 @@ function createNetworkStatus(deps) {
 
   async function probeClawServices() {
     const caddy = await httpOk(caddyUrl);
-    const cacheOk = await tcpProbeFn('127.0.0.1', cachePort, PROBE_TIMEOUT_MS);
-    const historyOk = await tcpProbeFn('127.0.0.1', historyPort, PROBE_TIMEOUT_MS);
+    const surrealHealth = await httpOk(surrealHealthUrl);
+    // D-028: probe History (8812) before Cache (8811) when split ports are in use.
+    const historyTcp = await tcpProbeFn('127.0.0.1', historyPort, PROBE_TIMEOUT_MS);
+    const cacheTcp = await tcpProbeFn('127.0.0.1', cachePort, PROBE_TIMEOUT_MS);
+    const healthOk = Boolean(surrealHealth.ok);
     return {
       abby_edge: true,
-      caddy: Boolean(caddy.ok || caddy.status),
-      surrealkv_cache_8811: Boolean(cacheOk),
-      surrealkv_history_8812: Boolean(historyOk)
+      caddy: Boolean(caddy.ok),
+      surrealkv_cache_8811: Boolean(cacheTcp || healthOk),
+      surrealkv_history_8812: Boolean(historyTcp || healthOk)
     };
   }
 
@@ -347,5 +358,7 @@ module.exports = {
   parseTailscaleStatus: parseTailscaleStatus,
   parsePingOutput: parsePingOutput,
   classifyNode: classifyNode,
-  nodeFromPeer: nodeFromPeer
+  nodeFromPeer: nodeFromPeer,
+  DEFAULT_CADDY_HEALTH_URL: DEFAULT_CADDY_HEALTH_URL,
+  DEFAULT_SURREAL_HEALTH_URL: DEFAULT_SURREAL_HEALTH_URL
 };

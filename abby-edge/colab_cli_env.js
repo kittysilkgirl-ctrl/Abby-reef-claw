@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 
 const DEFAULT_COLAB_CLI_HOME = '/var/lib/abby-edge/colab-home';
+const DEFAULT_PYTHON_KEYRING_BACKEND = 'keyrings.alt.file.PlaintextKeyring';
 const TRACEBACK_RE = /Traceback \(most recent call last\)|File "[^"]+", line \d+|^\s*OSError:|^\s*\w+Error:/m;
 
 function isRootHome(value) {
@@ -41,6 +42,12 @@ function ensureColabCliHome(colabHome, mkdirFn) {
   }
 }
 
+function resolvePythonKeyringBackend(env, explicitBackend) {
+  const source = env && typeof env === 'object' ? env : {};
+  const raw = String(explicitBackend || source.PYTHON_KEYRING_BACKEND || DEFAULT_PYTHON_KEYRING_BACKEND).trim();
+  return raw || DEFAULT_PYTHON_KEYRING_BACKEND;
+}
+
 function buildColabCliEnv(baseEnv, opts) {
   const options = opts || {};
   const source = baseEnv && typeof baseEnv === 'object' ? baseEnv : process.env;
@@ -49,6 +56,7 @@ function buildColabCliEnv(baseEnv, opts) {
   env.HOME = home;
   env.XDG_CONFIG_HOME = path.join(home, '.config');
   env.COLAB_CLI_HOME = home;
+  env.PYTHON_KEYRING_BACKEND = resolvePythonKeyringBackend(source, options.pythonKeyringBackend);
   return env;
 }
 
@@ -97,7 +105,9 @@ function prepareColabCliSpawn(opts) {
 
 module.exports = {
   DEFAULT_COLAB_CLI_HOME: DEFAULT_COLAB_CLI_HOME,
+  DEFAULT_PYTHON_KEYRING_BACKEND: DEFAULT_PYTHON_KEYRING_BACKEND,
   resolveColabCliHome: resolveColabCliHome,
+  resolvePythonKeyringBackend: resolvePythonKeyringBackend,
   colabCliConfigDir: colabCliConfigDir,
   ensureColabCliHome: ensureColabCliHome,
   buildColabCliEnv: buildColabCliEnv,

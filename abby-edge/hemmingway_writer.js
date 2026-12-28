@@ -136,7 +136,7 @@ function createHemmingwayWriter(deps) {
   }
 
   function isConfigured() {
-    return Boolean(String(cfg.hemmingwayApiKey || ''));
+    return Boolean(String(cfg.hemmingwayVllmUrl || defaultUrl || '').trim());
   }
 
   async function probeHealth() {
