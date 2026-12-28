@@ -3,6 +3,10 @@
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const {
+  prepareColabCliSpawn,
+  sanitizeColabCliFailure
+} = require('./colab_cli_env.js');
 
 const SECRET_PATTERNS = [
   /tskey-[0-9A-Za-z_-]{8,}/g,
@@ -44,10 +48,18 @@ function firstTailscaleIpv4(statusJson, hostname) {
 
 function defaultExecFile(bin, args, opts) {
   const options = opts || {};
+  const prepared = prepareColabCliSpawn({
+    env: options.env || process.env,
+    colabCliHome: options.colabCliHome,
+    mkdirFn: options.mkdirFn
+  });
+  if (!prepared.ok) {
+    return Promise.reject(prepared.error);
+  }
   return new Promise(function (resolve, reject) {
     const child = spawn(bin, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: options.env || process.env
+      env: prepared.env
     });
     let stdout = '';
     let stderr = '';
@@ -66,10 +78,19 @@ function defaultExecFile(bin, args, opts) {
     child.on('close', function (code) {
       clearTimeout(timer);
       if (code !== 0) {
-        const err = new Error(redactSecrets(stderr || ('exit_' + code)));
-        err.code = code;
+        const structured = sanitizeColabCliFailure({
+          stderr: redactSecrets(stderr),
+          stdout: redactSecrets(stdout),
+          exitCode: code
+        });
+        const err = new Error(structured.message);
+        err.code = structured.error;
+        err.error = structured.error;
+        err.exitCode = structured.exitCode;
+        err.status = 502;
         err.stdout = stdout;
         err.stderr = stderr;
+        err.structured = structured;
         reject(err);
         return;
       }
@@ -113,11 +134,21 @@ function createColabBackend(deps) {
     const args = cliArgs(rest);
     logFn({ msg: 'qwen_colab_cli', bin: cliBin, args: args.filter(function (a) { return String(a).indexOf('tskey-') === -1; }) });
     try {
-      return await execFileFn(cliBin, args, opts || {});
+      const spawnOpts = Object.assign({}, opts || {});
+      if (!spawnOpts.colabCliHome && cfg.colabCliHome) spawnOpts.colabCliHome = cfg.colabCliHome;
+      return await execFileFn(cliBin, args, spawnOpts);
     } catch (err) {
-      const wrapped = new Error(redactSecrets((err && (err.stderr || err.message)) || 'colab_cli_failed'));
-      wrapped.status = 502;
-      wrapped.code = err && err.code;
+      const structured = (err && err.structured) || sanitizeColabCliFailure({
+        stderr: err && err.stderr,
+        message: err && err.message,
+        exitCode: err && (err.exitCode !== undefined ? err.exitCode : err.code)
+      });
+      const wrapped = new Error(structured.message);
+      wrapped.status = (err && err.status) || 502;
+      wrapped.code = structured.error;
+      wrapped.error = structured.error;
+      wrapped.exitCode = structured.exitCode;
+      wrapped.structured = structured;
       throw wrapped;
     }
   }
@@ -261,5 +292,7 @@ module.exports = {
   createGcpSpotBackend: createGcpSpotBackend,
   firstTailscaleIpv4: firstTailscaleIpv4,
   redactSecrets: redactSecrets,
-  defaultExecFile: defaultExecFile
+  defaultExecFile: defaultExecFile,
+  prepareColabCliSpawn: prepareColabCliSpawn,
+  sanitizeColabCliFailure: sanitizeColabCliFailure
 };

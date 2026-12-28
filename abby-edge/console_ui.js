@@ -25,6 +25,22 @@ function defaultShaperEnabled(mode, route) {
   return String(mode || '').toUpperCase() !== 'CHAT';
 }
 
+function shouldShowWriterSwitchingBanner(status, payload) {
+  var httpStatus = Number(status || 0);
+  var body = payload && typeof payload === 'object' ? payload : {};
+  var code = String(body.error || body.reason || body.code || '').trim().toLowerCase();
+  if (code === 'gemma_not_configured' || code === 'writer_fallback_not_configured' || code === 'hemmingway_not_configured' || code === 'writer_primary_unavailable' || code === 'gemini_fallback_failed') {
+    return false;
+  }
+  if (code === 'switching' || code === 'qwen_mode_switching' || code === 'switching_to_qwen' || code === 'switching_to_hemmingway' || code === 'gpu_mode_busy' || code === 'mode_switching' || code === 'qwen_busy') {
+    return true;
+  }
+  if (String(body.activeMode || '').toLowerCase() === 'switching' || String(body.gpuMode || '').toLowerCase() === 'switching') {
+    return true;
+  }
+  return httpStatus === 409;
+}
+
 function buildManifest(startUrl) {
   const start = String(startUrl || '/ARC01');
   return {
@@ -379,7 +395,7 @@ function buildConsoleHtml(opts) {
     '<button type="button" class="primary" id="btnWriterSend">Write with Hemmingway</button>\n' +
     '<button type="button" id="btnWriterGpuSwitch">Switch colab-qwen-g4 mode (Qwen / Hemmingway)</button>\n' +
     '</div>\n' +
-    '<p class="warnBanner hidden" id="writerBusyBanner">colab-qwen-g4 is switching models. Your draft is still here. Qwen chat falls back to Gemini or Grok until the card is free.</p>\n' +
+    '<p class="warnBanner hidden" id="writerBusyBanner">colab-qwen-g4 is switching models. Your draft is still here. Writer falls back to Gemini until the card is free.</p>\n' +
     '<p class="status" id="writerStatusLine"></p>\n' +
     '<details id="writerThinkingWrap" class="hidden">\n' +
     '<summary>Thinking Trace</summary>\n' +
@@ -2334,6 +2350,7 @@ function buildConsoleHtml(opts) {
     '    var r = await getJson("/api/render/status");\n' +
     '    renderGpuPower(r.json || {});\n' +
     '  }\n' +
+    '  ' + shouldShowWriterSwitchingBanner.toString().replace(/\n/g, '\n  ') + '\n' +
     '  function writerStatusLabel(data) {\n' +
     '    var d = data || {};\n' +
     '    if (d.activeMode === "switching" || d.gpuMode === "switching") return "Switching models...";\n' +
@@ -2407,7 +2424,7 @@ function buildConsoleHtml(opts) {
     '      body.saveToDrive = { relativePath: ($("writerDrivePath") && $("writerDrivePath").value) || "writing/hemmingway-draft.md" };\n' +
     '    }\n' +
     '    var r = await postJson("/v1/writer/hemmingway", body, false);\n' +
-    '    if (r.status === 409 || r.status === 503) {\n' +
+    '    if (shouldShowWriterSwitchingBanner(r.status, r.json || {})) {\n' +
     '      if ($("writerBusyBanner")) $("writerBusyBanner").classList.remove("hidden");\n' +
     '      if ($("writerStatusPill")) $("writerStatusPill").textContent = "Switching models...";\n' +
     '      if ($("writerStatusLine")) $("writerStatusLine").textContent = (r.json && (r.json.message || r.json.error)) || "colab-qwen-g4 is switching models. Your draft is still here.";\n' +
@@ -2435,7 +2452,7 @@ function buildConsoleHtml(opts) {
     '    var next = state.writerGpuMode === "hemmingway" ? "qwen" : "hemmingway";\n' +
     '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "Switching colab-qwen-g4 to " + next + ".";\n' +
     '    var r = await postJson("/v1/gpu/mode", { mode: next, force: false }, false);\n' +
-    '    if (r.status === 409 || r.status === 503) {\n' +
+    '    if (shouldShowWriterSwitchingBanner(r.status, r.json || {})) {\n' +
     '      if ($("writerBusyBanner")) $("writerBusyBanner").classList.remove("hidden");\n' +
     '      if ($("writerStatusPill")) $("writerStatusPill").textContent = "Switching models...";\n' +
     '      if ($("writerStatusLine")) $("writerStatusLine").textContent = (r.json && (r.json.message || r.json.error)) || "colab-qwen-g4 is switching models. Mode was left unchanged.";\n' +
@@ -3222,6 +3239,7 @@ module.exports = {
   consoleSecurityHeaders: consoleSecurityHeaders,
   shouldBypassShaper: shouldBypassShaper,
   defaultShaperEnabled: defaultShaperEnabled,
+  shouldShowWriterSwitchingBanner: shouldShowWriterSwitchingBanner,
   buildManifest: buildManifest,
   buildConsoleHtml: buildConsoleHtml
 };
