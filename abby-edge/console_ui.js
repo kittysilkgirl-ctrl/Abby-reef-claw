@@ -311,6 +311,7 @@ function buildConsoleHtml(opts) {
     '<img class="preview hidden" id="studioImagePreview" alt="Rendered still preview">\n' +
     '<video class="preview hidden" id="studioPlayer" controls playsinline preload="metadata"></video>\n' +
     '<a class="citeLink tap hidden" id="studioDownload" rel="noreferrer">Download</a>\n' +
+    '<a class="citeLink tap hidden" id="studioDrive" rel="noreferrer">Drive</a>\n' +
     '</section>\n' +
     '<section class="card hidden" id="networkCard">\n' +
     '<h2>Network</h2>\n' +
@@ -2243,6 +2244,10 @@ function buildConsoleHtml(opts) {
     '      $("studioDownload").classList.add("hidden");\n' +
     '      $("studioDownload").removeAttribute("href");\n' +
     '    }\n' +
+    '    if ($("studioDrive")) {\n' +
+    '      $("studioDrive").classList.add("hidden");\n' +
+    '      $("studioDrive").removeAttribute("href");\n' +
+    '    }\n' +
     '  }\n' +
     '  function cancelStudioPoll() {\n' +
     '    if (state.studioPollTimer) {\n' +
@@ -2599,13 +2604,20 @@ function buildConsoleHtml(opts) {
     '    if (state.studioMode === "i2v" && state.studioImageData) payload.image_base64 = state.studioImageData;\n' +
     '    return payload;\n' +
     '  }\n' +
-    '  function showStudioMedia(media) {\n' +
+    '  function showStudioMedia(media, job) {\n' +
     '    resetStudioPlayer();\n' +
     '    if (!media || !media.length) return;\n' +
-    '    var item = media.filter(function (entry) { return /\\.mp4$/i.test(String((entry && entry.filename) || "")); })[0] || media[0];\n' +
+    '    var preferStill = state.studioMode === "image" || (job && job.mode === "image");\n' +
+    '    var still = media.filter(function (entry) { return /\\.(png|jpe?g|webp)$/i.test(String((entry && entry.filename) || "")); })[0];\n' +
+    '    var clip = media.filter(function (entry) { return /\\.mp4$/i.test(String((entry && entry.filename) || "")); })[0];\n' +
+    '    var item = preferStill ? (still || null) : (clip || media[0]);\n' +
+    '    if (!item) {\n' +
+    '      if ($("studioJobStatus") && preferStill) $("studioJobStatus").textContent = "Image mode finished without a still PNG or JPEG.";\n' +
+    '      return;\n' +
+    '    }\n' +
     '    var url = api(item.url) + (item.url.indexOf("?") === -1 ? "?" : "&") + "_ts=" + Date.now() + "&seq=" + state.studioGenSeq;\n' +
     '    var name = String(item.filename || "").toLowerCase();\n' +
-    '    var isVideo = /\\.(mp4|webm|mov|mkv)$/.test(name) || name.indexOf("video") !== -1;\n' +
+    '    var isVideo = !preferStill && (/\\.(mp4|webm|mov|mkv)$/.test(name) || name.indexOf("video") !== -1);\n' +
     '    if (isVideo && $("studioPlayer")) {\n' +
     '      $("studioPlayer").src = url;\n' +
     '      $("studioPlayer").classList.remove("hidden");\n' +
@@ -2619,6 +2631,11 @@ function buildConsoleHtml(opts) {
     '      $("studioDownload").setAttribute("download", item.filename || "wan-render");\n' +
     '      $("studioDownload").classList.remove("hidden");\n' +
     '    }\n' +
+    '    var driveHref = (job && (job.driveViewUrl || job.driveUri || (job.driveAsset && (job.driveAsset.viewUrl || job.driveAsset.driveUri)))) || "";\n' +
+    '    if ($("studioDrive") && driveHref) {\n' +
+    '      $("studioDrive").href = driveHref;\n' +
+    '      $("studioDrive").classList.remove("hidden");\n' +
+    '    }\n' +
     '  }\n' +
     '  async function pollStudioJob(promptId, seq) {\n' +
     '    if (seq !== state.studioGenSeq || promptId !== state.studioPromptId) return;\n' +
@@ -2631,7 +2648,7 @@ function buildConsoleHtml(opts) {
     '    }\n' +
     '    $("studioJobStatus").textContent = (job.status === "waking" ? "WAKING_GPU · " : "") + "Job " + promptId + " is " + (job.state || "unknown") + (job.seed !== null && job.seed !== undefined ? (" · seed " + job.seed) : "") + ".";\n' +
     '    if (job.state === "completed") {\n' +
-    '      showStudioMedia(job.media || []);\n' +
+    '      showStudioMedia(job.media || [], job);\n' +
     '      refreshStudioStatus().catch(function () {});\n' +
     '      return;\n' +
     '    }\n' +

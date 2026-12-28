@@ -8,6 +8,7 @@ const { presetFor, DEFAULT_NEGATIVE } = require('./prompt_assist.js');
 const WORKFLOW_DIR = path.join(__dirname, 'workflows');
 const T2V_FILE = path.join(WORKFLOW_DIR, 'wan22_t2v_14b_fp16.json');
 const I2V_FILE = path.join(WORKFLOW_DIR, 'wan22_i2v_14b_fp16.json');
+const T2I_FILE = path.join(WORKFLOW_DIR, 'wan22_t2i_14b_fp16.json');
 const SAFE_NAME_RE = /^[A-Za-z0-9._-]{1,180}$/;
 const SAFE_SUBFOLDER_RE = /^[A-Za-z0-9._-]{0,180}$/;
 const VALID_TYPES = { input: true, output: true, temp: true };
@@ -46,7 +47,21 @@ function isMp4Name(filename) {
   return /\.mp4$/i.test(String(filename || ''));
 }
 
-function collectMediaFromOutputs(outputs) {
+function isStillName(filename) {
+  return /\.(png|jpe?g|webp)$/i.test(String(filename || ''));
+}
+
+function mimeForFilename(filename, upstreamType) {
+  const upstream = String(upstreamType || '').trim();
+  if (upstream && upstream !== 'application/octet-stream') return upstream;
+  if (isMp4Name(filename)) return 'video/mp4';
+  if (/\.png$/i.test(String(filename || ''))) return 'image/png';
+  if (/\.jpe?g$/i.test(String(filename || ''))) return 'image/jpeg';
+  if (/\.webp$/i.test(String(filename || ''))) return 'image/webp';
+  return 'application/octet-stream';
+}
+
+function collectMediaFromOutputs(outputs, mode) {
   const media = [];
   const seen = {};
   if (!outputs || typeof outputs !== 'object') return media;
@@ -69,7 +84,11 @@ function collectMediaFromOutputs(outputs) {
       });
     });
   });
+  const stills = media.filter(function (item) { return isStillName(item.filename); });
   const mp4s = media.filter(function (item) { return isMp4Name(item.filename); });
+  if (String(mode || '').toLowerCase() === 'image') {
+    return stills.length ? stills : media.filter(function (item) { return !isMp4Name(item.filename); });
+  }
   return mp4s.length ? mp4s : media;
 }
 
@@ -171,6 +190,7 @@ function createComfyRender(deps) {
   const jobs = new Map();
   const t2vTemplate = d.t2vTemplate || loadWorkflow(T2V_FILE);
   const i2vTemplate = d.i2vTemplate || loadWorkflow(I2V_FILE);
+  const t2iTemplate = d.t2iTemplate || loadWorkflow(T2I_FILE);
 
   function baseUrl() {
     if (gpuLifecycle && typeof gpuLifecycle.getActiveComfyUrl === 'function') {
@@ -327,9 +347,15 @@ function createComfyRender(deps) {
     }
   }
 
+  function workflowForMode(mode) {
+    if (mode === 'i2v') return i2vTemplate;
+    if (mode === 'image') return t2iTemplate;
+    return t2vTemplate;
+  }
+
   async function dispatchResolved(action, spec, correlationId) {
     const useI2v = spec.mode === 'i2v';
-    const graph = cloneJson(useI2v ? i2vTemplate : t2vTemplate);
+    const graph = cloneJson(workflowForMode(spec.mode));
     if (useI2v) {
       if (!spec.image) {
         const err = new Error('i2v_image_required');
@@ -354,6 +380,7 @@ function createComfyRender(deps) {
       prompt_id: promptId,
       seed: spec.seed,
       preset: spec.preset,
+      mode: spec.mode,
       status: 'queued'
     };
   }
@@ -424,7 +451,7 @@ function createComfyRender(deps) {
     }
     const meta = jobs.get(promptId) || { seed: null, preset: null, mode: null };
     if (!configured()) {
-      return { state: 'failed', seed: meta.seed, preset: meta.preset, media: [] };
+      return { state: 'failed', seed: meta.seed, preset: meta.preset, mode: meta.mode, media: [] };
     }
     let history = {};
     let queue = {};
@@ -441,22 +468,30 @@ function createComfyRender(deps) {
     if (entry) {
       const statusStr = String((entry.status && (entry.status.status_str || entry.status.status)) || '').toLowerCase();
       if (statusStr === 'error' || (entry.status && entry.status.completed === false && statusStr === 'failed')) {
-        return { state: 'failed', seed: meta.seed, preset: meta.preset, media: [] };
+        return { state: 'failed', seed: meta.seed, preset: meta.preset, mode: meta.mode, media: [] };
       }
-      const media = collectMediaFromOutputs(entry.outputs).map(function (item) {
+      let jobMode = meta.mode;
+      if (!jobMode) {
+        const stillProbe = collectMediaFromOutputs(entry.outputs, 'image');
+        const videoProbe = collectMediaFromOutputs(entry.outputs);
+        const hasStill = stillProbe.some(function (item) { return isStillName(item.filename); });
+        const hasMp4 = videoProbe.some(function (item) { return isMp4Name(item.filename); });
+        if (hasStill && !hasMp4) jobMode = 'image';
+      }
+      const media = collectMediaFromOutputs(entry.outputs, jobMode).map(function (item) {
         return Object.assign({}, item, { url: mediaUrl(item) });
       });
       if (media.length || statusStr === 'success' || (entry.status && entry.status.completed === true)) {
-        return { state: 'completed', seed: meta.seed, preset: meta.preset, media: media };
+        return { state: 'completed', seed: meta.seed, preset: meta.preset, mode: jobMode, media: media };
       }
     }
     if (queueHasPrompt(queue.queue_running, promptId)) {
-      return { state: 'running', seed: meta.seed, preset: meta.preset, media: [] };
+      return { state: 'running', seed: meta.seed, preset: meta.preset, mode: meta.mode, media: [] };
     }
     if (queueHasPrompt(queue.queue_pending, promptId)) {
-      return { state: 'queued', seed: meta.seed, preset: meta.preset, media: [] };
+      return { state: 'queued', seed: meta.seed, preset: meta.preset, mode: meta.mode, media: [] };
     }
-    return { state: entry ? 'running' : 'queued', seed: meta.seed, preset: meta.preset, media: [] };
+    return { state: entry ? 'running' : 'queued', seed: meta.seed, preset: meta.preset, mode: meta.mode, media: [] };
   }
 
   async function fetchMediaBuffer(query) {
@@ -487,7 +522,7 @@ function createComfyRender(deps) {
     const buf = Buffer.from(await upstream.arrayBuffer());
     return {
       buffer: buf,
-      mimeType: String(upstream.headers.get('content-type') || (isMp4Name(checked.filename) ? 'video/mp4' : 'application/octet-stream')),
+      mimeType: mimeForFilename(checked.filename, upstream.headers.get('content-type')),
       filename: checked.filename
     };
   }
@@ -518,6 +553,9 @@ function createComfyRender(deps) {
       const value = upstream.headers.get(name);
       if (value) outHeaders[name] = value;
     });
+    if (!outHeaders['content-type'] || outHeaders['content-type'] === 'application/octet-stream') {
+      outHeaders['content-type'] = mimeForFilename(checked.filename, outHeaders['content-type']);
+    }
     res.writeHead(upstream.status, outHeaders);
     if (!upstream.body) {
       res.end();
@@ -544,6 +582,7 @@ function createComfyRender(deps) {
     streamMedia: streamMedia,
     fetchMediaBuffer: fetchMediaBuffer,
     validateMediaParams: validateMediaParams,
+    workflowForMode: workflowForMode,
     jobs: jobs
   };
 }
@@ -554,5 +593,7 @@ module.exports = {
   collectMediaFromOutputs: collectMediaFromOutputs,
   mediaUrl: mediaUrl,
   mintSeed: mintSeed,
-  isMp4Name: isMp4Name
+  isMp4Name: isMp4Name,
+  isStillName: isStillName,
+  mimeForFilename: mimeForFilename
 };

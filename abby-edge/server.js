@@ -3267,19 +3267,27 @@ function createEdgeApp(overrides) {
       if (renderMatch.kind === 'job' && req.method === 'GET') {
         comfyRender.getJob(renderMatch.promptId).then(async function (jobBody) {
           const media = Array.isArray(jobBody && jobBody.media) ? jobBody.media : [];
+          const imageMode = String((jobBody && jobBody.mode) || '').toLowerCase() === 'image';
+          const still = media.find(function (item) { return item && /\.(png|jpe?g|webp)$/i.test(String(item.filename || '')); });
           const mp4 = media.find(function (item) { return item && /\.mp4$/i.test(String(item.filename || '')); });
-          if (jobBody && jobBody.state === 'completed' && mp4 && driveSink && driveSink.isConfigured() && typeof comfyRender.fetchMediaBuffer === 'function') {
+          const driveItem = imageMode ? still : (mp4 || still);
+          if (jobBody && jobBody.state === 'completed' && driveItem && driveSink && driveSink.isConfigured() && typeof comfyRender.fetchMediaBuffer === 'function') {
             try {
-              const fetched = await comfyRender.fetchMediaBuffer(mp4);
+              const fetched = await comfyRender.fetchMediaBuffer(driveItem);
+              const stillName = String(driveItem.filename || '');
+              const mimeType = /\.png$/i.test(stillName)
+                ? 'image/png'
+                : (/\.jpe?g$/i.test(stillName) ? 'image/jpeg' : (/\.webp$/i.test(stillName) ? 'image/webp' : 'video/mp4'));
               const saved = await driveSink.saveAsset({
                 correlationId: hdrCid || renderMatch.promptId,
-                relativePath: 'renders/' + mp4.filename,
-                mimeType: 'video/mp4',
+                relativePath: 'renders/' + driveItem.filename,
+                mimeType: mimeType,
                 contentBase64: fetched.buffer.toString('base64'),
-                sourceRoute: 'render_mp4'
+                sourceRoute: mimeType.indexOf('image/') === 0 ? 'render_still' : 'render_mp4'
               });
               jobBody.driveAsset = saved;
               jobBody.driveUri = saved && saved.driveUri ? saved.driveUri : '';
+              jobBody.driveViewUrl = saved && saved.viewUrl ? saved.viewUrl : '';
             } catch (driveErr) {
               jobBody.driveAsset = {
                 ok: false,
