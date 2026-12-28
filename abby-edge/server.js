@@ -778,6 +778,7 @@ function buildConfig(env, overrides) {
     prequeryGrokModel: o.prequeryGrokModel || e.ABBY_PREQUERY_GROK_MODEL || 'grok-3-mini',
     prequeryTimeoutMs: o.prequeryTimeoutMs || Number(e.ABBY_PREQUERY_TIMEOUT_MS || 5000),
     slicerTimeoutMs: o.slicerTimeoutMs || Number(e.ABBY_SLICER_TIMEOUT_MS || 4000),
+    slicerActiveFactLimit: o.slicerActiveFactLimit || Number(e.ABBY_SLICER_ACTIVE_FACT_LIMIT || 500),
     slicerGeminiModel: o.slicerGeminiModel || e.ABBY_SLICER_GEMINI_MODEL || e.ABBY_PREQUERY_MODEL || 'gemini-2.5-flash-lite',
     slicerGrokModel: o.slicerGrokModel || e.ABBY_SLICER_GROK_MODEL || e.ABBY_PREQUERY_GROK_MODEL || 'grok-3-mini',
     hydratorTokenBudget: o.hydratorTokenBudget || Number(e.ABBY_HYDRATOR_TOKEN_BUDGET || 1200),

@@ -7,6 +7,8 @@ const SUBJECT_MAX = 80;
 const TEXT_MAX = 280;
 const EXTRACT_PROMPT_MAX = 4000;
 const DEFAULT_TIMEOUT_MS = 4000;
+const DEFAULT_ACTIVE_FACT_LIMIT = 500;
+const MAX_ACTIVE_FACT_LIMIT = 5000;
 
 const SMOKE_MARKERS = [
   'pr14-smoke',
@@ -217,6 +219,21 @@ function pushFact(out, seen, subject, factLine, gravity) {
   out.push(normalized);
 }
 
+function overlapsExtractedFacts(line, extracted) {
+  const low = String(line || '').toLowerCase();
+  if (!low) return false;
+  return (Array.isArray(extracted) ? extracted : []).some(function (fact) {
+    const subject = String((fact && fact.subject) || '').toLowerCase();
+    if (subject && low.indexOf(subject) !== -1) return true;
+    const key = String((fact && fact.subjectKey) || '').replace(/_/g, ' ').toLowerCase();
+    if (key && low.indexOf(key) !== -1) return true;
+    return (fact && Array.isArray(fact.facts) ? fact.facts : []).some(function (item) {
+      const body = String(item || '').toLowerCase().replace(/[.]+$/, '');
+      return body && low.indexOf(body) !== -1;
+    });
+  });
+}
+
 function attachTurnKeywords(facts, query) {
   const turnKeys = uniqueStrings(String(query || '').split(/\s+/), KEYWORD_MAX, normalizeKeyword)
     .filter(function (w) { return w.length >= 3; });
@@ -262,12 +279,16 @@ function deterministicSlice(query, reply) {
 
   const assertion = text.match(/\b([A-Z][A-Za-z0-9 .'-]{2,40})\s+(?:is|are)\s+([^.!?]{2,120})/);
   if (assertion && assertion[1] && assertion[2] && !looksLikeQuestion(text)) {
-    pushFact(out, seen, assertion[1].trim(), assertion[1].trim() + ' is ' + assertion[2].trim() + '.', 'DURABLE');
+    const assertionLine = assertion[1].trim() + ' is ' + assertion[2].trim() + '.';
+    if (!overlapsExtractedFacts(assertionLine, out) && !overlapsExtractedFacts(assertion[1], out)) {
+      pushFact(out, seen, assertion[1].trim(), assertionLine, 'DURABLE');
+    }
   }
 
   const stated = text.match(/\b(?:I(?:'m| am)|my name is|I live in|I use|we are|our)\b[^.!?]{3,160}/gi) || [];
   stated.forEach(function (line) {
     if (looksLikeQuestion(line)) return;
+    if (overlapsExtractedFacts(line, out)) return;
     pushFact(out, seen, line.split(/\s+/).slice(0, 3).join(' '), line, 'DURABLE');
   });
 
@@ -337,6 +358,74 @@ function isActiveConfirmedFact(row) {
   return true;
 }
 
+function resolveActiveFactLimit(raw, fallback) {
+  const n = Number(raw);
+  if (Number.isFinite(n) && n > 0) return Math.min(Math.floor(n), MAX_ACTIVE_FACT_LIMIT);
+  const d = Number(fallback);
+  if (Number.isFinite(d) && d > 0) return Math.min(Math.floor(d), MAX_ACTIVE_FACT_LIMIT);
+  return DEFAULT_ACTIVE_FACT_LIMIT;
+}
+
+function collectSubjectKeys(scope) {
+  const src = scope || {};
+  const keys = [];
+  const seen = {};
+  function pushKey(raw) {
+    const key = normalizeSubjectKey(raw);
+    if (!key || seen[key]) return;
+    seen[key] = true;
+    keys.push(key);
+  }
+  if (src.subjectKey) pushKey(src.subjectKey);
+  (Array.isArray(src.subjectKeys) ? src.subjectKeys : []).forEach(pushKey);
+  (Array.isArray(src.subjects) ? src.subjects : []).forEach(pushKey);
+  return keys;
+}
+
+function normalizeLoadScope(scope, cfg) {
+  const src = scope || {};
+  return {
+    subjectKeys: collectSubjectKeys(src),
+    serverId: String(src.serverId || src.server_id || '').trim(),
+    clientId: String(src.clientId || src.client_id || '').trim(),
+    sessionId: String(src.sessionId || '').trim(),
+    limit: resolveActiveFactLimit(src.limit, cfg && cfg.slicerActiveFactLimit)
+  };
+}
+
+function factRecencyValue(row) {
+  const stamp = String((row && (row.updatedAt || row.committedAt || row.createdAt || row.committedIso)) || '');
+  const t = Date.parse(stamp);
+  return Number.isFinite(t) ? t : 0;
+}
+
+function sortFactsNewestFirst(rows) {
+  return (Array.isArray(rows) ? rows.slice() : []).sort(function (a, b) {
+    const recency = factRecencyValue(b) - factRecencyValue(a);
+    if (recency !== 0) return recency;
+    return String(recordId(b)).localeCompare(String(recordId(a)));
+  });
+}
+
+function rowMatchesLoadScope(row, scope) {
+  if (!row) return false;
+  const scoped = scope || {};
+  if (scoped.subjectKeys && scoped.subjectKeys.length) {
+    const key = normalizeSubjectKey(row.subjectKey || row.subject);
+    if (scoped.subjectKeys.indexOf(key) === -1) return false;
+  }
+  if (scoped.serverId) {
+    const server = String(row.serverId || row.server_id || row.correlationId || '');
+    if (server !== scoped.serverId) return false;
+  }
+  if (scoped.clientId) {
+    const client = String(row.clientId || row.client_id || '');
+    if (client !== scoped.clientId) return false;
+  }
+  if (scoped.sessionId && String(row.sessionId || '') !== scoped.sessionId) return false;
+  return true;
+}
+
 function typedSubjectFactDoc(fact, meta) {
   const m = meta || {};
   const normalized = normalizeSlicedFact(fact) || fact;
@@ -344,6 +433,9 @@ function typedSubjectFactDoc(fact, meta) {
     .concat(normalized.canonicalKeywords || [], normalized.facts || [])
     .join(' ')
     .slice(0, 2000);
+  const committedAt = m.committedAt || new Date().toISOString();
+  const serverId = String(m.serverId || m.server_id || m.correlationId || '');
+  const clientId = String(m.clientId || m.client_id || '');
   return {
     facet: 'subject_fact',
     portRole: 8811,
@@ -351,6 +443,8 @@ function typedSubjectFactDoc(fact, meta) {
     correlationId: m.correlationId || '',
     historyId: m.historyId || '',
     sessionId: m.sessionId || '',
+    serverId: serverId,
+    clientId: clientId,
     querySha256: m.querySha256 || '',
     subject: normalized.subject,
     subjectKey: normalized.subjectKey,
@@ -363,7 +457,9 @@ function typedSubjectFactDoc(fact, meta) {
     searchText: searchText,
     assetKeys: m.assetKeys || [],
     mediaPointers: m.mediaPointers || [],
-    committedAt: m.committedAt || new Date().toISOString(),
+    committedAt: committedAt,
+    createdAt: m.createdAt || committedAt,
+    updatedAt: m.updatedAt || committedAt,
     source: m.source || 'reef_slicer'
   };
 }
@@ -448,13 +544,63 @@ function createReefSlicer(deps) {
     };
   }
 
-  async function loadActiveSubjectFacts() {
+  async function loadSupersedeTargetIds() {
+    const ids = {};
+    if (typeof surrealQuery !== 'function') return ids;
+    try {
+      const stmts = await surrealQuery('SELECT in, out FROM supersedes;', {});
+      lastSurrealRows(stmts).forEach(function (edge) {
+        const outId = recordId(edge && (edge.out || edge.outId));
+        if (outId) ids[outId] = true;
+      });
+    } catch (e) {}
+    return ids;
+  }
+
+  async function loadActiveSubjectFacts(scope) {
     if (typeof surrealQuery !== 'function') return [];
-    const stmts = await surrealQuery(
-      'SELECT id, subject, subjectKey, canonicalKeywords, keywords, facts, gravity, status, superseded, quarantined, sessionId, historyId, searchText, facet FROM adhesive_token WHERE facet = $facet AND (superseded IS NONE OR superseded = false) AND (quarantined IS NONE OR quarantined = false) LIMIT 200;',
-      { facet: 'subject_fact' }
-    );
-    return lastSurrealRows(stmts).filter(isActiveConfirmedFact);
+    const scoped = normalizeLoadScope(scope, cfg);
+    const vars = {
+      facet: 'subject_fact',
+      limit: scoped.limit
+    };
+    let sql = 'SELECT id, subject, subjectKey, canonicalKeywords, keywords, facts, gravity, status, superseded, quarantined, sessionId, historyId, searchText, facet, committedAt, createdAt, updatedAt, correlationId, serverId, clientId, server_id, client_id FROM adhesive_token WHERE facet = $facet AND (superseded IS NONE OR superseded = false) AND (quarantined IS NONE OR quarantined = false)';
+    if (scoped.subjectKeys.length) {
+      sql += ' AND subjectKey IN $subjectKeys';
+      vars.subjectKeys = scoped.subjectKeys;
+    }
+    if (scoped.serverId) {
+      sql += ' AND (serverId = $serverId OR server_id = $serverId OR correlationId = $serverId)';
+      vars.serverId = scoped.serverId;
+    }
+    if (scoped.clientId) {
+      sql += ' AND (clientId = $clientId OR client_id = $clientId)';
+      vars.clientId = scoped.clientId;
+    }
+    if (scoped.sessionId) {
+      sql += ' AND sessionId = $sessionId';
+      vars.sessionId = scoped.sessionId;
+    }
+    sql += ' AND id NOT IN (SELECT VALUE out FROM supersedes)';
+    sql += ' ORDER BY updatedAt DESC, committedAt DESC, createdAt DESC';
+    sql += ' LIMIT ' + String(scoped.limit) + ';';
+    let rows = [];
+    try {
+      const stmts = await surrealQuery(sql, vars);
+      rows = lastSurrealRows(stmts);
+    } catch (e) {
+      const fallbackSql = sql.replace(' AND id NOT IN (SELECT VALUE out FROM supersedes)', '');
+      const stmts = await surrealQuery(fallbackSql, vars);
+      rows = lastSurrealRows(stmts);
+    }
+    const supersededTargets = await loadSupersedeTargetIds();
+    return sortFactsNewestFirst(rows.filter(function (row) {
+      if (!isActiveConfirmedFact(row)) return false;
+      if (!rowMatchesLoadScope(row, scoped)) return false;
+      const id = recordId(row);
+      if (id && supersededTargets[id]) return false;
+      return true;
+    })).slice(0, scoped.limit);
   }
 
   async function relateIdempotent(table, fromId, toId) {
@@ -493,7 +639,11 @@ function createReefSlicer(deps) {
     if (typeof surrealQuery !== 'function' || !Array.isArray(facts) || !facts.length) {
       return { written: written, superseded: superseded, links: links };
     }
-    const existing = await loadActiveSubjectFacts();
+    const subjectKeys = collectSubjectKeys({
+      subjectKeys: facts.map(function (fact) { return fact && (fact.subjectKey || fact.subject); })
+    });
+    const existing = await loadActiveSubjectFacts({ subjectKeys: subjectKeys });
+    const graphPool = await loadActiveSubjectFacts({});
     for (let i = 0; i < facts.length; i += 1) {
       const doc = typedSubjectFactDoc(facts[i], Object.assign({}, meta, { sequence: 3 + i }));
       const created = await surrealQuery('CREATE adhesive_token CONTENT $doc;', { doc: doc });
@@ -508,7 +658,7 @@ function createReefSlicer(deps) {
       });
       for (let s = 0; s < sameKey.length; s += 1) {
         const oldId = recordId(sameKey[s]);
-        await surrealQuery('UPDATE $oldId SET superseded = true, supersededAt = $ts, supersededBy = $newId;', {
+        await surrealQuery('UPDATE $oldId SET superseded = true, supersededAt = $ts, supersededBy = $newId, updatedAt = $ts;', {
           oldId: oldId,
           ts: new Date(nowFn()).toISOString(),
           newId: newId
@@ -517,7 +667,7 @@ function createReefSlicer(deps) {
         superseded.push({ oldId: oldId, newId: newId, linked: rel.linked });
       }
 
-      const pool = existing.concat(written.map(function (w, idx) {
+      const pool = graphPool.concat(existing).concat(written.map(function (w, idx) {
         return {
           id: w.id,
           subjectKey: facts[idx] && facts[idx].subjectKey,
@@ -536,7 +686,7 @@ function createReefSlicer(deps) {
         const back = await relateIdempotent('adheres_to', matchId, newId);
         links.push({ from: matchId, to: newId, linked: back.linked, overlap: overlap });
       }
-      existing.push({
+      const liveRow = {
         id: newId,
         subject: doc.subject,
         subjectKey: doc.subjectKey,
@@ -544,8 +694,16 @@ function createReefSlicer(deps) {
         facts: doc.facts,
         status: 'confirmed',
         superseded: false,
-        facet: 'subject_fact'
-      });
+        facet: 'subject_fact',
+        committedAt: doc.committedAt,
+        createdAt: doc.createdAt,
+        updatedAt: doc.updatedAt,
+        sessionId: doc.sessionId,
+        serverId: doc.serverId,
+        clientId: doc.clientId
+      };
+      existing.push(liveRow);
+      graphPool.push(liveRow);
     }
     return { written: written, superseded: superseded, links: links };
   }
@@ -622,7 +780,13 @@ const REEF_D084_INDEX_STATEMENTS = [
 module.exports = {
   GRAVITY_VALUES: GRAVITY_VALUES,
   SMOKE_MARKERS: SMOKE_MARKERS,
+  DEFAULT_ACTIVE_FACT_LIMIT: DEFAULT_ACTIVE_FACT_LIMIT,
+  MAX_ACTIVE_FACT_LIMIT: MAX_ACTIVE_FACT_LIMIT,
   REEF_D084_INDEX_STATEMENTS: REEF_D084_INDEX_STATEMENTS,
+  resolveActiveFactLimit: resolveActiveFactLimit,
+  collectSubjectKeys: collectSubjectKeys,
+  normalizeLoadScope: normalizeLoadScope,
+  sortFactsNewestFirst: sortFactsNewestFirst,
   quarantineTurn: quarantineTurn,
   looksLikeQuestion: looksLikeQuestion,
   containsUnverified: containsUnverified,
@@ -633,6 +797,7 @@ module.exports = {
   normalizeSlicePayload: normalizeSlicePayload,
   deterministicSlice: deterministicSlice,
   attachTurnKeywords: attachTurnKeywords,
+  overlapsExtractedFacts: overlapsExtractedFacts,
   typedSubjectFactDoc: typedSubjectFactDoc,
   isActiveConfirmedFact: isActiveConfirmedFact,
   sharedKeywordCount: sharedKeywordCount,
