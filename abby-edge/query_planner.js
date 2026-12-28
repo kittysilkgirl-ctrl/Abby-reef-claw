@@ -32,8 +32,14 @@ const LOGIN_WALLED_HOSTS = [
   'www.x.com',
   'twitter.com',
   'www.twitter.com',
-  'mobile.twitter.com'
+  'mobile.twitter.com',
+  'instagram.com',
+  'www.instagram.com',
+  'linkedin.com',
+  'www.linkedin.com'
 ];
+
+const REDIRECT_RESOLVE_TIMEOUT_MS = 3000;
 
 function stripControl(text) {
   return String(text || '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -160,9 +166,57 @@ function hostnameOf(url) {
 function isLoginWalledUrl(url) {
   const host = hostnameOf(url);
   if (!host) return true;
-  return LOGIN_WALLED_HOSTS.some(function (walled) {
+  if (LOGIN_WALLED_HOSTS.some(function (walled) {
     return host === walled || host.endsWith('.' + walled);
-  });
+  })) return true;
+  try {
+    const parsed = new URL(String(url || ''));
+    const path = String(parsed.pathname || '').toLowerCase();
+    if ((host === 'facebook.com' || host.endsWith('.facebook.com')) && path.indexOf('/login') !== -1) return true;
+    if ((host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com')) && path.indexOf('/i/flow/login') !== -1) return true;
+  } catch (e) {
+    return true;
+  }
+  return false;
+}
+
+function isGoogleSearchOrSorryUrl(url) {
+  try {
+    const parsed = new URL(String(url || ''));
+    const host = String(parsed.hostname || '').toLowerCase();
+    if (host !== 'google.com' && !host.endsWith('.google.com')) return false;
+    const path = String(parsed.pathname || '').toLowerCase();
+    return path === '/search' || path.indexOf('/search/') === 0 || path === '/sorry' || path.indexOf('/sorry/') === 0;
+  } catch (e) {
+    return false;
+  }
+}
+
+function isVertexGroundingRedirectUrl(url) {
+  try {
+    const parsed = new URL(String(url || ''));
+    const host = String(parsed.hostname || '').toLowerCase();
+    return host === 'vertexaisearch.cloud.google.com' || host.endsWith('.vertexaisearch.cloud.google.com');
+  } catch (e) {
+    return false;
+  }
+}
+
+function isBlockedBrowserHost(hostname) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === 'localhost' || host === '::1' || host === '0.0.0.0') return true;
+  if (host.endsWith('.local') || host.endsWith('.internal')) return true;
+  if (host === '127.0.0.1' || host.indexOf('127.') === 0) return true;
+  if (host.indexOf('10.') === 0) return true;
+  if (host.indexOf('192.168.') === 0) return true;
+  if (host.indexOf('169.254.') === 0) return true;
+  const m172 = host.match(/^172\.(\d+)\./);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
 }
 
 function isFetchableOpenUrl(url) {
@@ -170,11 +224,96 @@ function isFetchableOpenUrl(url) {
     const parsed = new URL(String(url || ''));
     if (parsed.protocol !== 'https:') return false;
     if (parsed.username || parsed.password) return false;
+    if (isBlockedBrowserHost(parsed.hostname)) return false;
     if (isLoginWalledUrl(parsed.toString())) return false;
+    if (isGoogleSearchOrSorryUrl(parsed.toString())) return false;
+    if (isVertexGroundingRedirectUrl(parsed.toString())) return false;
     return true;
   } catch (e) {
     return false;
   }
+}
+
+function absolutizeRedirect(location, baseUrl) {
+  const raw = String(location || '').trim();
+  if (!raw) return '';
+  try {
+    return new URL(raw, baseUrl).toString();
+  } catch (e) {
+    return '';
+  }
+}
+
+function headerLocation(response) {
+  if (!response || !response.headers) return '';
+  if (typeof response.headers.get === 'function') return String(response.headers.get('location') || '').trim();
+  return String(response.headers.location || response.headers.Location || '').trim();
+}
+
+async function resolveGroundingRedirectUrl(url, fetchImpl, timeoutMs) {
+  const original = String(url || '').trim();
+  if (!original) return '';
+  if (!isVertexGroundingRedirectUrl(original)) {
+    return isFetchableOpenUrl(original) ? original : '';
+  }
+  const fetchFn = typeof fetchImpl === 'function' ? fetchImpl : fetch;
+  const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : REDIRECT_RESOLVE_TIMEOUT_MS;
+  async function once(method, redirectMode) {
+    const r = await fetchFn(original, {
+      method: method,
+      redirect: redirectMode,
+      signal: AbortSignal.timeout(limit)
+    });
+    const loc = absolutizeRedirect(headerLocation(r), original);
+    if (loc) return loc;
+    if (r && r.url && String(r.url) !== original) return String(r.url);
+    return '';
+  }
+  let resolved = '';
+  try {
+    resolved = await once('HEAD', 'manual');
+  } catch (e) {
+    resolved = '';
+  }
+  if (!resolved) {
+    try {
+      resolved = await once('GET', 'manual');
+    } catch (e) {
+      resolved = '';
+    }
+  }
+  if (!resolved) {
+    try {
+      resolved = await once('GET', 'follow');
+    } catch (e) {
+      resolved = '';
+    }
+  }
+  if (!resolved) return '';
+  if (isVertexGroundingRedirectUrl(resolved)) return '';
+  return isFetchableOpenUrl(resolved) ? resolved : '';
+}
+
+async function resolveGroundingSources(sources, fetchImpl, timeoutMs) {
+  const list = Array.isArray(sources) ? sources : [];
+  const out = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const tagged = tagSource(list[i]);
+    let url = tagged.url;
+    if (!url) {
+      out.push(tagged);
+      continue;
+    }
+    if (isVertexGroundingRedirectUrl(url)) {
+      url = await resolveGroundingRedirectUrl(url, fetchImpl, timeoutMs);
+      if (!url) continue;
+    }
+    tagged.url = url;
+    tagged.uri = url;
+    tagged.channel = tagged.channel || channelFromUrl(url);
+    out.push(tagged);
+  }
+  return dedupeChannelSources(out);
 }
 
 function tagSource(item) {
@@ -374,12 +513,17 @@ module.exports = {
   QUERY_MAX: QUERY_MAX,
   PLAN_TIMEOUT_MS: PLAN_TIMEOUT_MS,
   LOGIN_WALLED_HOSTS: LOGIN_WALLED_HOSTS,
+  REDIRECT_RESOLVE_TIMEOUT_MS: REDIRECT_RESOLVE_TIMEOUT_MS,
   deterministicSpellCorrect: deterministicSpellCorrect,
   deterministicCraftedQueries: deterministicCraftedQueries,
   normalizeCraftedQueries: normalizeCraftedQueries,
   channelFromUrl: channelFromUrl,
   isLoginWalledUrl: isLoginWalledUrl,
+  isGoogleSearchOrSorryUrl: isGoogleSearchOrSorryUrl,
+  isVertexGroundingRedirectUrl: isVertexGroundingRedirectUrl,
   isFetchableOpenUrl: isFetchableOpenUrl,
+  resolveGroundingRedirectUrl: resolveGroundingRedirectUrl,
+  resolveGroundingSources: resolveGroundingSources,
   tagSource: tagSource,
   dedupeChannelSources: dedupeChannelSources,
   pickFetchableSearchUrls: pickFetchableSearchUrls,

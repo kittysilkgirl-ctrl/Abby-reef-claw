@@ -70,9 +70,9 @@ describe('D-066 web research augmenter helpers', function () {
     assert.ok(built.googleQuery.toLowerCase().indexOf('grok') === -1);
     assert.ok(built.googleQuery.toLowerCase().indexOf('qwen') === -1);
     assert.ok(built.googleQuery.toLowerCase().indexOf('gemini') === -1);
-    assert.ok(built.googleUrl.indexOf('https://www.google.com/search?q=') === 0);
-    assert.ok(built.googleUrl.indexOf(encodeURIComponent(built.googleQuery)) !== -1);
-    assert.ok(built.manufacturedPrompt.indexOf('Research via Google, verify claims, fill any gaps, and augment these initial model returns') !== -1);
+    assert.ok(built.googleQuery.length > 0);
+    assert.ok(built.manufacturedPrompt.indexOf('direct open-web source URLs') !== -1);
+    assert.ok(built.manufacturedPrompt.indexOf('Do not open google.com/search') !== -1);
     assert.ok(built.manufacturedPrompt.indexOf('Gemini claims the Oxford NHS repeat is 56 days for Humalog.') !== -1);
     assert.ok(built.manufacturedPrompt.indexOf('Grok says Tresiba pens need a named GP review in Oxfordshire.') !== -1);
     assert.ok(built.manufacturedPrompt.indexOf('Qwen notes LibreLink mmol/L logs should stay with the clinic letter.') !== -1);
@@ -194,7 +194,7 @@ describe('D-066 /v1/fanout live search and post-return research', function () {
           const prompt = ((((body.contents || [])[0] || {}).parts || [])[0] || {}).text || '';
           const grounded = Array.isArray(body.tools);
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          if (String(prompt).indexOf('Research via Google, verify claims') !== -1) {
+          if (String(prompt).indexOf('direct open-web source URLs') !== -1) {
             res.end(JSON.stringify({
               candidates: [{
                 finishReason: 'STOP',
@@ -308,7 +308,7 @@ describe('D-066 /v1/fanout live search and post-return research', function () {
     const json = await res.json();
     const gemLegCall = llmPayloads.gemini.find(function (p) {
       const text = ((((p.contents || [])[0] || {}).parts || [])[0] || {}).text || '';
-      return text.indexOf('Verify Oxford NHS insulin repeat rules.') !== -1 && text.indexOf('Research via Google') === -1 && Array.isArray(p.tools);
+      return text.indexOf('Verify Oxford NHS insulin repeat rules.') !== -1 && text.indexOf('direct open-web source URLs') === -1 && Array.isArray(p.tools);
     });
     assert.ok(gemLegCall, 'Gemini leg call must be recorded');
     assert.deepStrictEqual(gemLegCall.tools, [{ google_search: {} }]);
@@ -317,6 +317,7 @@ describe('D-066 /v1/fanout live search and post-return research', function () {
     assert.strictEqual(grokSearchCall.search_parameters, undefined);
     assert.ok(grokSearchCall.tools.some(function (t) { return t && t.type === 'x_search'; }));
     assert.ok(grokSearchCall.tools.some(function (t) { return t && t.type === 'web_search'; }));
+    assert.strictEqual(grokSearchCall.tool_choice, 'required');
     const gemBranch = json.branches.find(function (b) { return b.leg === 'gemini'; });
     const grokBranch = json.branches.find(function (b) { return b.leg === 'grok'; });
     assert.ok(gemBranch.groundingSources.some(function (s) { return s.uri === 'https://www.nhs.uk/gemini-cite'; }));
@@ -364,7 +365,7 @@ describe('D-066 /v1/fanout live search and post-return research', function () {
     assert.strictEqual(researchRes.status, 200);
     const researchJson = await researchRes.json();
     assert.strictEqual(researchJson.researchAugmentation.ran, true);
-    assert.ok(researchJson.researchAugmentation.googleUrl.indexOf('https://www.google.com/search?q=') === 0);
+    assert.ok(String(researchJson.researchAugmentation.googleUrl).indexOf('https://www.google.com/search') === -1);
     assert.ok(researchJson.researchAugmentation.manufacturedPrompt.indexOf('Gemini return: Humalog 56-day Oxford repeat.') !== -1);
     assert.ok(researchJson.researchAugmentation.manufacturedPrompt.indexOf('Grok return: Tresiba needs named GP review.') !== -1);
     assert.ok(researchJson.researchAugmentation.manufacturedPrompt.indexOf('Qwen return: keep LibreLink mmol/L with the clinic letter.') !== -1);
@@ -372,9 +373,10 @@ describe('D-066 /v1/fanout live search and post-return research', function () {
     assert.ok(String(researchJson.researchAugmentation.augmentedReply || '').length > 0);
     assert.ok(researchJson.researchAugmentation.sources.length >= 1);
     assert.ok(Array.isArray(researchJson.researchAugmentation.searchChips));
-    assert.ok(researchJson.researchAugmentation.searchChips.length >= 8);
-    assert.ok(llmPayloads.browser.length >= 8);
-    assert.ok(String(llmPayloads.browser[0].body.start_url).indexOf('https://www.google.com/search?q=') === 0);
+    assert.ok(researchJson.researchAugmentation.searchChips.length >= 1);
+    assert.ok(llmPayloads.browser.length >= 1);
+    assert.ok(String(llmPayloads.browser[0].body.start_url).indexOf('https://www.google.com/search') === -1);
+    assert.ok(/^https:\/\//.test(String(llmPayloads.browser[0].body.start_url)));
     assert.ok(String(llmPayloads.browser[0].body.goal).indexOf('Gemini return: Humalog 56-day Oxford repeat.') !== -1);
     assert.strictEqual(llmPayloads.browser[0].headers['x-api-key'], 'browser-k');
     const historyDoc = rpcDocs.find(function (d) { return d && d.facet === 'history'; });

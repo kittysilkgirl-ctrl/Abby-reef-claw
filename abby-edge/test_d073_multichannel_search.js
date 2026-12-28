@@ -325,6 +325,9 @@ describe('D-073 fan-out integration', function () {
     assert.ok(grokCall);
     assert.strictEqual(grokCall.search_parameters, undefined);
     assert.deepStrictEqual(grokCall.tools, [{ type: 'x_search' }, { type: 'web_search' }]);
+    assert.strictEqual(grokCall.tool_choice, 'required');
+    const grokUser = ((grokCall.input || []).filter(function (m) { return m.role === 'user'; })[0] || {}).content || '';
+    assert.ok(String(grokUser).indexOf('MUST invoke live web_search and/or x_search') !== -1);
 
     const grokBranch = json.branches.find(function (b) { return b.leg === 'grok'; });
     assert.ok(grokBranch.groundingSources.some(function (s) { return s.channel === 'x'; }));
@@ -346,6 +349,8 @@ describe('D-073 fan-out integration', function () {
     assert.ok(startUrl.indexOf('facebook.com') === -1);
     assert.ok(startUrl.indexOf('tiktok.com') === -1);
     assert.ok(startUrl.indexOf('x.com') === -1);
+    assert.ok(startUrl.indexOf('google.com/search') === -1);
+    assert.ok(startUrl.indexOf('https://www.example.org/') === 0);
   });
 
   it('attaches a sanitized Grok HTTP error snippet on Responses 400', async function () {

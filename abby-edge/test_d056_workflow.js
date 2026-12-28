@@ -67,7 +67,7 @@ async function runTests() {
       if (req.url.indexOf(':generateContent') !== -1) {
         geminiBodies.push(body);
         const gemPrompt = ((((body.contents || [])[0] || {}).parts || [])[0] || {}).text || '';
-        if (String(gemPrompt).indexOf('Extract a strict JSON object') !== -1 || String(gemPrompt).indexOf('Manufacture 8 to 16 targeted Google search queries') !== -1) {
+        if (String(gemPrompt).indexOf('Extract a strict JSON object') !== -1 || String(gemPrompt).indexOf('Manufacture 8 to 16 targeted research queries') !== -1) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
             candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"userFacts":[],"entities":[],"claimsToVerify":[],"searchHints":[],"queries":[]}' }] } }]
@@ -98,7 +98,7 @@ async function runTests() {
       if (req.url === '/v1/chat/completions') {
         qwenBodies.push(body);
         const qwenUser = ((body.messages || []).filter(function (m) { return m.role === 'user'; })[0] || {}).content || '';
-        if (String(qwenUser).indexOf('Extract a strict JSON object') !== -1 || String(qwenUser).indexOf('Manufacture 8 to 16 targeted Google search queries') !== -1) {
+        if (String(qwenUser).indexOf('Extract a strict JSON object') !== -1 || String(qwenUser).indexOf('Manufacture 8 to 16 targeted research queries') !== -1) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
             choices: [{ finish_reason: 'stop', message: { content: '{"userFacts":[],"entities":[],"claimsToVerify":[],"searchHints":[],"queries":[]}' } }]
