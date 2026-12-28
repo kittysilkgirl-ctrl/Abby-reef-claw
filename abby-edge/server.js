@@ -109,6 +109,12 @@ const {
 const {
   createWriterRoutes
 } = require('./writer_routes.js');
+const {
+  createQwenProvisioner
+} = require('./qwen_provisioner.js');
+const {
+  createQwenLifecycle
+} = require('./qwen_lifecycle.js');
 
 const STOP_WORDS = new Set([
   'about', 'after', 'again', 'against', 'also', 'because', 'been', 'before', 'being', 'between', 'both',
@@ -695,6 +701,32 @@ function buildConfig(env, overrides) {
     vllmModelsUrl: vllmBase + '/models',
     vllmBaseUrl: vllmBase,
     qwenTailscaleIp: o.qwenTailscaleIp !== undefined ? o.qwenTailscaleIp : (e.ABBY_QWEN_TAILSCALE_IP || ''),
+    qwenBackend: (function () {
+      const raw = String(o.qwenBackend || e.QWEN_BACKEND || 'colab').trim().toLowerCase();
+      return raw === 'gcp_spot' ? 'gcp_spot' : 'colab';
+    })(),
+    qwenAutoWake: o.qwenAutoWake !== undefined
+      ? Boolean(o.qwenAutoWake)
+      : !/^(0|false|no|off)$/i.test(String(e.QWEN_AUTOWAKE === undefined ? '1' : e.QWEN_AUTOWAKE)),
+    tailscaleAuthKeyQwen: o.tailscaleAuthKeyQwen !== undefined ? o.tailscaleAuthKeyQwen : (e.TAILSCALE_AUTHKEY_QWEN || ''),
+    qwenIdleTimeoutMs: o.qwenIdleTimeoutMs || Number(e.QWEN_IDLE_TIMEOUT_MS || 1800000),
+    colabCliBin: o.colabCliBin || e.COLAB_CLI_BIN || 'colab',
+    colabSessionName: o.colabSessionName || e.COLAB_SESSION_NAME || 'colab-qwen-g4',
+    colabGpu: o.colabGpu || e.COLAB_GPU || 'G4',
+    colabNewArgs: o.colabNewArgs !== undefined ? o.colabNewArgs : (e.COLAB_NEW_ARGS || ''),
+    colabAuth: o.colabAuth || e.COLAB_AUTH || 'oauth2',
+    qwenModelName: o.qwenModelName || e.QWEN_MODEL_NAME || e.ABBY_QWEN_MODEL || 'qwen4-35b-a3b',
+    qwenHfModel: o.qwenHfModel || e.QWEN_HF_MODEL || '',
+    qwenVllmPort: o.qwenVllmPort || Number(e.QWEN_VLLM_PORT || 8000),
+    qwenTailscaleHostname: o.qwenTailscaleHostname || e.QWEN_TAILSCALE_HOSTNAME || 'colab-qwen-g4',
+    qwenVllmExtraArgs: o.qwenVllmExtraArgs !== undefined ? o.qwenVllmExtraArgs : (e.QWEN_VLLM_EXTRA_ARGS || '--enable-prefix-caching'),
+    qwenBootstrapScript: o.qwenBootstrapScript || e.QWEN_BOOTSTRAP_SCRIPT || '',
+    qwenWakeTimeoutMs: o.qwenWakeTimeoutMs || Number(e.QWEN_WAKE_TIMEOUT_MS || 180000),
+    qwenBootstrapTimeoutMs: o.qwenBootstrapTimeoutMs || Number(e.QWEN_BOOTSTRAP_TIMEOUT_MS || 900000),
+    qwenHealthPath: o.qwenHealthPath || e.QWEN_HEALTH_PATH || '/health',
+    qwenExecFileFn: o.qwenExecFileFn || null,
+    qwenFetch: o.qwenFetch || null,
+    gcpSpotBackend: o.gcpSpotBackend || null,
     geminiBaseUrl: o.geminiBaseUrl || 'https://generativelanguage.googleapis.com/v1beta/models',
     geminiApiMode: (function () {
       const raw = String(o.geminiApiMode || e.ABBY_GEMINI_API_MODE || 'generateContent').trim();
@@ -952,6 +984,25 @@ function createEdgeApp(overrides) {
   let eventSeq = 0;
   const sseClients = new Set();
   const qwenCircuit = { failures: 0, openUntil: 0, lastError: '' };
+  let qwenLifecycle = null;
+
+  function applyQwenTailscaleTarget(ip) {
+    const host = String(ip || '').trim() || String(cfg.qwenTailscaleHostname || 'colab-qwen-g4');
+    const port = Number(cfg.qwenVllmPort) > 0 ? Number(cfg.qwenVllmPort) : 8000;
+    cfg.qwenTailscaleIp = String(ip || '').trim();
+    cfg.vllmBaseUrl = 'http://' + host + ':' + port + '/v1';
+    cfg.vllmUrl = cfg.vllmBaseUrl + '/chat/completions';
+    cfg.vllmHealthUrl = 'http://' + host + ':' + port + '/health';
+    cfg.vllmModelsUrl = cfg.vllmBaseUrl + '/models';
+  }
+
+  function resetQwenCircuit() {
+    const prev = qwenCircuitFingerprint();
+    qwenCircuit.failures = 0;
+    qwenCircuit.openUntil = 0;
+    qwenCircuit.lastError = '';
+    broadcastQwenCircuitIfChanged(prev);
+  }
   const chatSessions = createChatSessionStore();
 
   function logLine(status, correlationId, startedAt, extra) {
@@ -1430,7 +1481,8 @@ function createEdgeApp(overrides) {
         cfg.jiraApiToken,
         cfg.consolePinHash,
         cfg.hemmingwayApiKey,
-        cfg.gemmaApiKey
+        cfg.gemmaApiKey,
+        cfg.tailscaleAuthKeyQwen
       ];
     }
   });
@@ -1671,6 +1723,7 @@ function createEdgeApp(overrides) {
     const now = cfg.nowFn();
     if (now < qwenCircuit.openUntil) {
       const retrySec = Math.max(1, Math.ceil((qwenCircuit.openUntil - now) / 1000));
+      if (qwenLifecycle) qwenLifecycle.triggerBackgroundWake();
       return {
         leg: 'qwen',
         ok: false,
@@ -1699,6 +1752,10 @@ function createEdgeApp(overrides) {
         qwenCircuit.openUntil = cfg.nowFn() + cfg.qwenCbCooldownMs;
       }
       broadcastQwenCircuitIfChanged(prev);
+      if (qwenLifecycle) {
+        qwenLifecycle.markUnhealthy(qwenCircuit.lastError);
+        qwenLifecycle.triggerBackgroundWake();
+      }
       return {
         leg: 'qwen',
         ok: false,
@@ -1714,6 +1771,7 @@ function createEdgeApp(overrides) {
     qwenCircuit.openUntil = 0;
     qwenCircuit.lastError = '';
     broadcastQwenCircuitIfChanged(prevHealthy);
+    if (qwenLifecycle) qwenLifecycle.noteActivity();
 
     try {
       const sys = extra.systemInstruction && String(extra.systemInstruction).trim();
@@ -2508,6 +2566,32 @@ function createEdgeApp(overrides) {
     nowFn: cfg.nowFn
   });
 
+  const qwenProvisioner = (overrides && overrides.qwenProvisioner) || createQwenProvisioner({
+    cfg: cfg,
+    execFileFn: cfg.qwenExecFileFn,
+    gcpSpotBackend: cfg.gcpSpotBackend,
+    logFn: function (entry) {
+      if (cfg.quietLogs) return;
+      console.log(JSON.stringify(Object.assign({ ts: new Date(cfg.nowFn()).toISOString() }, entry || {})));
+    }
+  });
+
+  qwenLifecycle = (overrides && overrides.qwenLifecycle) || createQwenLifecycle({
+    cfg: cfg,
+    provisioner: qwenProvisioner,
+    nowFn: cfg.nowFn,
+    fetchFn: cfg.qwenFetch || fetch,
+    tailscaleStatusFn: cfg.tailscaleStatusFn,
+    emitSseEvent: emitSseEvent,
+    onAdoptIp: applyQwenTailscaleTarget,
+    resetCircuit: resetQwenCircuit,
+    getCircuitSnapshot: function () { return snapshotQwenCircuit(qwenCircuit, cfg.nowFn()); },
+    logFn: function (entry) {
+      if (cfg.quietLogs) return;
+      console.log(JSON.stringify(Object.assign({ ts: new Date(cfg.nowFn()).toISOString() }, entry || {})));
+    }
+  });
+
   function sendUnknownOutcome(res, err, correlationId, startedAt, routeName) {
     sendJson(res, (err && err.status) || 502, {
       ok: false,
@@ -2525,6 +2609,13 @@ function createEdgeApp(overrides) {
       message: 'Grok image and video generation is deprecated. Use /abby-edge/api/render/* on the self-hosted Wan 2.2 studio.',
       successor: '/abby-edge/api/render/command'
     }, correlationId || '', startedAt, { route: routeName || 'grok_media_deprecated' });
+  }
+
+  function matchQwenPath(cleanPath) {
+    if (cleanPath === '/api/qwen/wake') return { kind: 'wake' };
+    if (cleanPath === '/api/qwen/sleep') return { kind: 'sleep' };
+    if (cleanPath === '/api/qwen/status') return { kind: 'status' };
+    return null;
   }
 
   function matchRenderPath(cleanPath) {
@@ -3240,6 +3331,57 @@ function createEdgeApp(overrides) {
         return;
       }
       sendGrokMediaGone(res, '', startedAt, 'grok_video_generate_deprecated');
+      return;
+    }
+
+    const qwenMatch = matchQwenPath(cleanPath);
+    if (qwenMatch) {
+      const mutating = qwenMatch.kind === 'wake' || qwenMatch.kind === 'sleep';
+      const gate = authoriseRequest(req, mutating);
+      if (!gate.ok) {
+        sendJson(res, gate.status, { error: gate.error }, '', startedAt);
+        return;
+      }
+      const hdrCid = (typeof req.headers['x-correlation-id'] === 'string')
+        ? String(req.headers['x-correlation-id']).trim()
+        : '';
+      if (qwenMatch.kind === 'status' && req.method === 'GET') {
+        qwenLifecycle.refreshHealth().then(function (snap) {
+          sendJson(res, 200, Object.assign({ ok: true }, snap), hdrCid, startedAt, { route: 'qwen_status' });
+        }).catch(function () {
+          sendJson(res, 200, Object.assign({ ok: true }, qwenLifecycle.snapshot()), hdrCid, startedAt, { route: 'qwen_status' });
+        });
+        return;
+      }
+      if ((qwenMatch.kind === 'wake' || qwenMatch.kind === 'sleep') && req.method === 'POST') {
+        if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
+          sendJson(res, 415, { error: 'json_only' }, '', startedAt);
+          return;
+        }
+        readJsonBody(req, cfg.maxBody).then(async function (bodyRes) {
+          if (!bodyRes.ok) {
+            sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
+            return;
+          }
+          try {
+            if (qwenMatch.kind === 'wake') {
+              const woke = await qwenLifecycle.wake();
+              sendJson(res, 200, Object.assign({ ok: true }, woke), hdrCid, startedAt, { route: 'qwen_wake' });
+              return;
+            }
+            const slept = await qwenLifecycle.sleep({ reason: 'manual' });
+            sendJson(res, 200, Object.assign({ ok: true }, slept), hdrCid, startedAt, { route: 'qwen_sleep' });
+          } catch (err) {
+            sendJson(res, err.status || 502, {
+              ok: false,
+              error: String((err && err.message) || 'qwen_lifecycle_failed'),
+              status: qwenLifecycle.snapshot()
+            }, hdrCid, startedAt, { route: qwenMatch.kind === 'wake' ? 'qwen_wake' : 'qwen_sleep' });
+          }
+        });
+        return;
+      }
+      sendJson(res, 405, { error: 'method_not_allowed' }, '', startedAt);
       return;
     }
 
@@ -4471,6 +4613,24 @@ function createEdgeApp(overrides) {
           } else {
             branches = await Promise.all(legs.map(function (leg) { return runLegNamed(leg); }));
           }
+          const qwenOnly = legs.length === 1 && legs[0] === 'qwen';
+          const qwenBranch = branches.find(function (b) { return b && b.leg === 'qwen'; });
+          if (qwenOnly && qwenBranch && !qwenBranch.ok) {
+            if (qwenLifecycle) qwenLifecycle.triggerBackgroundWake();
+            let fallback = await runSingleLeg('gemini', query, correlationId, explicitTopMaxTokens, legCallOpts);
+            if (!fallback.ok) {
+              fallback = await runSingleLeg('grok', query, correlationId, explicitTopMaxTokens, legCallOpts);
+            }
+            if (fallback && fallback.ok) {
+              fallback = Object.assign({}, fallback, {
+                fallbackFrom: 'qwen',
+                qwenError: qwenBranch.error || qwenBranch.status || 'qwen_unavailable'
+              });
+              branches = [fallback];
+            }
+          } else if (qwenBranch && !qwenBranch.ok && qwenLifecycle) {
+            qwenLifecycle.triggerBackgroundWake();
+          }
           const stitched = branches.map(function (b) {
             return '[' + b.leg + ':' + b.status + ':' + b.durationMs + 'ms] ' + (b.ok ? b.reply : b.error);
           }).join('\n');
@@ -4603,6 +4763,9 @@ function createEdgeApp(overrides) {
           return;
         }
 
+        if (qwenLifecycle && (cfg.nowFn() < qwenCircuit.openUntil)) {
+          qwenLifecycle.triggerBackgroundWake();
+        }
         const allowGeminiFallback = postGate.mode === 'cookie' || parsed.allowGeminiFallback === true;
         const queryWebSearch = resolveFanoutWebSearch(parsed, reqMode || 'CHAT');
         let turnCtx = {
@@ -4774,11 +4937,18 @@ function createEdgeApp(overrides) {
     driveSink: driveSink,
     grokImageService: grokImageService,
     grokVideoService: grokVideoService,
+    qwenLifecycle: qwenLifecycle,
+    qwenProvisioner: qwenProvisioner,
     surrealQuery: surrealQuery,
     ensureReefIndexes: ensureReefIndexes,
     emitSseEvent: emitSseEvent,
     getState: function () {
-      return { inFlight: inFlight, sseInFlight: sseInFlight, qwenCircuit: Object.assign({}, qwenCircuit) };
+      return {
+        inFlight: inFlight,
+        sseInFlight: sseInFlight,
+        qwenCircuit: Object.assign({}, qwenCircuit),
+        qwenLifecycle: qwenLifecycle ? qwenLifecycle.snapshot() : null
+      };
     }
   };
 }
