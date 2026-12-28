@@ -2267,10 +2267,24 @@ function buildConsoleHtml(opts) {
     '    }\n' +
     '    renderGpuPower(r.json || {});\n' +
     '  }\n' +
+    '  function comfyPowerNode(data) {\n' +
+    '    var nodes = (data && data.nodes) || [];\n' +
+    '    var i;\n' +
+    '    for (i = 0; i < nodes.length; i++) {\n' +
+    '      var node = nodes[i] || {};\n' +
+    '      if (String(node.hostname || "") === "comfy-render-1") return node;\n' +
+    '    }\n' +
+    '    return {};\n' +
+    '  }\n' +
     '  function renderGpuPower(info) {\n' +
     '    var data = info || {};\n' +
-    '    if ($("gpuPowerBadge")) $("gpuPowerBadge").textContent = "GCP " + (data.gcp_status || "UNKNOWN");\n' +
-    '    if ($("gpuLifecycleCaption")) $("gpuLifecycleCaption").textContent = "Lifecycle: " + (data.lifecycle_state || "UNKNOWN");\n' +
+    '    var node = comfyPowerNode(data);\n' +
+    '    var gpu = data.gpu || {};\n' +
+    '    var services = node.services || {};\n' +
+    '    var gcp = data.gcp_status || node.gcp_status || services.gcp_status || gpu.gcp_status || "UNKNOWN";\n' +
+    '    var life = data.lifecycle_state || node.lifecycle_state || gpu.lifecycle_state || "UNKNOWN";\n' +
+    '    if ($("gpuPowerBadge")) $("gpuPowerBadge").textContent = "GCP " + gcp;\n' +
+    '    if ($("gpuLifecycleCaption")) $("gpuLifecycleCaption").textContent = "Lifecycle: " + life;\n' +
     '    if ($("gpuActiveZoneCaption")) $("gpuActiveZoneCaption").textContent = "Active zone: " + (data.activeZone || "unknown");\n' +
     '    if ($("gpuActiveInstanceCaption")) $("gpuActiveInstanceCaption").textContent = "Active instance: " + (data.activeInstanceName || "unknown") + (data.activeIp ? (" · " + data.activeIp) : "");\n' +
     '    var tier = data.billingTier || "SPOT";\n' +

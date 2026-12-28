@@ -779,7 +779,7 @@ function buildConfig(env, overrides) {
     gcpTimeoutMs: o.gcpTimeoutMs || Number(e.ABBY_GCP_TIMEOUT_MS || 4000),
     comfyFallbackZones: o.comfyFallbackZones !== undefined
       ? o.comfyFallbackZones
-      : (e.COMFY_FALLBACK_ZONES || 'europe-west1-d,europe-west1-c,europe-west1-b,europe-west2-a,europe-west2-b,europe-west2-c,europe-north1-a,europe-north1-b,europe-north1-c,europe-west8-b,europe-west8-c,europe-west10-b'),
+      : (e.COMFY_FALLBACK_ZONES || 'europe-west1-d,europe-west1-c,europe-west1-b,europe-west2-b,europe-west2-c,europe-north1-a,europe-north1-b,europe-north1-c,europe-west8-b,europe-west8-c,europe-west10-b'),
     comfyAllowOndemandFallback: o.comfyAllowOndemandFallback !== undefined
       ? o.comfyAllowOndemandFallback
       : (e.COMFY_ALLOW_ONDEMAND_FALLBACK === undefined || e.COMFY_ALLOW_ONDEMAND_FALLBACK === ''
