@@ -76,7 +76,7 @@ describe('D-068 helper units', function () {
     const queries = deterministicPass1Queries({
       userPrompt: 'Find Cat Magic Baits and Blaze Pellets.',
       legReturns: [{ leg: 'gemini', ok: true, reply: 'Gemini mentions Catmagic and Oxford tackle shops.' }],
-      shapedFactList: ['SK confirmed Cat Magic Baits']
+      shapedFactList: ['SK confirmed Cat Magic Baits', 'Kitty Kat', 'Kat Martin']
     });
     assert.ok(queries.length >= 8);
     assert.ok(queries.length <= 16);
@@ -84,6 +84,7 @@ describe('D-068 helper units', function () {
       assert.ok(queries.some(function (q) { return q.indexOf(site) !== -1; }), 'missing ' + site);
     });
     assert.ok(queries.some(function (q) { return /CatMagic|Cat Magic/.test(q); }));
+    assert.strictEqual(queries.some(function (q) { return /Kitty Kat|Kat Martin/.test(q); }), false);
     assert.ok(googleSearchUrl('Cat Magic').indexOf('https://www.google.com/search?q=') === 0);
     const leads = extractLeadsFromFindings('Found Blaze Pellets at Oxford Tackle and @catmagicbaits', queries);
     assert.ok(leads.length >= 1);
@@ -205,7 +206,7 @@ describe('D-068 /v1/fanout prequery, research, Gemini options, and facts seed', 
             }));
             return;
           }
-          if (String(prompt).indexOf('Manufacture 8 to 16 targeted Google search queries') !== -1) {
+          if (String(prompt).indexOf('Manufacture 8 to 16 targeted research queries') !== -1) {
             res.end(JSON.stringify({
               candidates: [{
                 finishReason: 'STOP',
@@ -294,7 +295,7 @@ describe('D-068 /v1/fanout prequery, research, Gemini options, and facts seed', 
             }));
             return;
           }
-          if (String(user).indexOf('Manufacture 8 to 16 targeted Google search queries') !== -1 && qwenMode === 'json') {
+          if (String(user).indexOf('Manufacture 8 to 16 targeted research queries') !== -1 && qwenMode === 'json') {
             res.end(JSON.stringify({
               choices: [{ message: { content: JSON.stringify({
                 queries: [
@@ -456,7 +457,7 @@ describe('D-068 /v1/fanout prequery, research, Gemini options, and facts seed', 
     geminiMode = 'json';
   });
 
-  it('runs multi-query Google fan-out with site checks, Pass 2 drill-down, and searchChips', async function () {
+  it('visits direct open-web grounding URLs instead of google.com/search and keeps searchChips', async function () {
     qwenMode = 'json';
     llmPayloads.browser.length = 0;
     const res = await fetch(baseUrl + '/v1/fanout', {
@@ -473,16 +474,20 @@ describe('D-068 /v1/fanout prequery, research, Gemini options, and facts seed', 
     const json = await res.json();
     assert.strictEqual(json.researchAugmentation.ran, true);
     assert.ok(Array.isArray(json.researchAugmentation.searchChips));
-    assert.ok(json.researchAugmentation.searchChips.length >= 8);
+    assert.ok(json.researchAugmentation.searchChips.length >= 1);
     assert.ok(json.researchAugmentation.searchChips.every(function (c) {
-      return c && c.query && String(c.url).indexOf('https://www.google.com/search?q=') === 0 && (c.pass === 1 || c.pass === 2);
+      return c && c.query && String(c.url).indexOf('https://www.google.com/search') === -1 && (c.pass === 1 || c.pass === 2);
     }));
-    assert.ok(json.researchAugmentation.searchChips.some(function (c) { return String(c.query).indexOf('site:') !== -1; }));
-    assert.ok(json.researchAugmentation.searchChips.some(function (c) { return c.pass === 2; }));
     assert.ok(['qwen', 'grok', 'gemini', 'deterministic'].indexOf(json.researchAugmentation.plannerProvider) !== -1);
     assert.ok(Array.isArray(json.researchAugmentation.unverifiedClaims));
     assert.ok(json.researchAugmentation.augmentedReply.indexOf('<table') === -1);
-    assert.ok(llmPayloads.browser.length >= 8);
+    assert.ok(llmPayloads.browser.length >= 1);
+    assert.ok(llmPayloads.browser.every(function (body) {
+      return String(body.start_url || '').indexOf('google.com/search') === -1;
+    }));
+    const plannedHay = JSON.stringify(json.researchAugmentation).toLowerCase();
+    assert.strictEqual(plannedHay.indexOf('kitty kat'), -1);
+    assert.strictEqual(plannedHay.indexOf('kat martin'), -1);
   });
 
   it('enforces truth-gate prompt text and protects /v1/facts/seed with auth and CSRF', async function () {

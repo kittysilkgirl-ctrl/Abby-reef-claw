@@ -1,5 +1,12 @@
 'use strict';
 
+const {
+  pickFetchableSearchUrls,
+  resolveGroundingSources,
+  isGoogleSearchOrSorryUrl,
+  isFetchableOpenUrl
+} = require('./query_planner.js');
+
 const EXEMPT_MODES = {
   CHAT: true,
   CR: true,
@@ -160,8 +167,8 @@ function buildResearchPromptFromReturns(input) {
   googleQuery = clip(googleQuery || 'latest verified sources', GOOGLE_QUERY_MAX);
   const googleUrl = 'https://www.google.com/search?q=' + encodeURIComponent(googleQuery);
   const manufacturedPrompt = clip([
-    'Research via Google, verify claims, fill any gaps, and augment these initial model returns.',
-    'Use the original user prompt and the completed LLM leg returns as the source material.',
+    'Verify claims from the completed LLM returns by reading direct open-web source URLs. Do not open google.com/search.',
+    'Use the original user prompt, spellCorrectedQuery, craftedQueries, and the completed LLM leg returns as the source material.',
     'Obey D-051: reply in plain prose or bullets. Never use Markdown pipe tables, HTML tables, CSS grids, or ASCII box art.',
     '',
     'Original user prompt:',
@@ -170,11 +177,8 @@ function buildResearchPromptFromReturns(input) {
     'Initial model returns (source of this research prompt):',
     condensed || '(no successful text-leg returns)',
     '',
-    'Google query:',
-    googleQuery,
-    '',
-    'Google URL:',
-    googleUrl
+    'Research query:',
+    googleQuery
   ].join('\n'), MANUFACTURED_PROMPT_MAX);
   return {
     googleQuery: googleQuery,
@@ -303,6 +307,14 @@ function extractGrokResponsesPayload(responseJson) {
     });
   }
   extractGrokCitations(d).forEach(add);
+  let countedWeb = 0;
+  let countedX = 0;
+  function countToolItem(node) {
+    if (!node || typeof node !== 'object') return;
+    const type = String(node.type || node.name || node.tool_name || node.toolName || '').toLowerCase();
+    if (type === 'web_search_call' || type === 'web_search' || type === 'web_search_preview') countedWeb += 1;
+    if (type === 'x_search_call' || type === 'x_search') countedX += 1;
+  }
   function walk(node) {
     if (!node) return;
     if (Array.isArray(node)) {
@@ -312,10 +324,14 @@ function extractGrokResponsesPayload(responseJson) {
     if (typeof node !== 'object') return;
     if (node.url || node.uri || node.link) add(node);
     if (node.url_citation) add(node.url_citation);
+    if (node.urlCitation) add(node.urlCitation);
     if (Array.isArray(node.annotations)) node.annotations.forEach(walk);
     if (Array.isArray(node.content)) node.content.forEach(walk);
     if (Array.isArray(node.output)) node.output.forEach(walk);
+    if (Array.isArray(node.results)) node.results.forEach(walk);
+    if (Array.isArray(node.citations)) node.citations.forEach(walk);
   }
+  (Array.isArray(d.output) ? d.output : []).forEach(countToolItem);
   walk(d.output);
   walk(d.citations);
   let text = '';
@@ -334,13 +350,18 @@ function extractGrokResponsesPayload(responseJson) {
   if (!text && d.choices && d.choices[0] && d.choices[0].message) {
     text = String(d.choices[0].message.content || '').trim();
   }
-  const usage = d.server_side_tool_usage || d.serverSideToolUsage || {};
+  const usage = (d.usage && (d.usage.server_side_tool_usage || d.usage.serverSideToolUsage))
+    || d.server_side_tool_usage
+    || d.serverSideToolUsage
+    || {};
+  const usageWeb = Number(usage.web_search_calls || usage.webSearchCalls || (d.usage && d.usage.web_search_calls) || 0);
+  const usageX = Number(usage.x_search_calls || usage.xSearchCalls || (d.usage && d.usage.x_search_calls) || 0);
   return {
     text: text,
     groundingSources: sources,
     serverSideToolUsage: {
-      web_search_calls: Number(usage.web_search_calls || usage.webSearchCalls || 0),
-      x_search_calls: Number(usage.x_search_calls || usage.xSearchCalls || 0)
+      web_search_calls: Math.max(usageWeb, countedWeb),
+      x_search_calls: Math.max(usageX, countedX)
     }
   };
 }
@@ -411,13 +432,56 @@ function extractJsonObject(text) {
   }
 }
 
+function craftedQueryList(crafted) {
+  const src = crafted && typeof crafted === 'object' ? crafted : {};
+  const out = [];
+  const seen = {};
+  ['google', 'x', 'tiktok', 'facebook'].forEach(function (key) {
+    (Array.isArray(src[key]) ? src[key] : []).forEach(function (q) {
+      uniquePush(out, seen, q);
+    });
+  });
+  return out;
+}
+
+function queryHaystack(input) {
+  const src = input || {};
+  return [
+    src.spellCorrectedQuery || '',
+    src.userPrompt || '',
+    craftedQueryList(src.craftedQueries).join(' ')
+  ].join(' ').toLowerCase();
+}
+
+function phraseRelatedToQuery(phrase, haystack) {
+  const p = String(phrase || '').trim().toLowerCase();
+  if (!p) return false;
+  if (haystack.indexOf(p) !== -1) return true;
+  const tokens = p.split(/[^a-z0-9.+-]+/).filter(function (t) { return t.length >= 4; });
+  if (!tokens.length) return haystack.indexOf(p) !== -1;
+  return tokens.some(function (t) { return haystack.indexOf(t) !== -1; });
+}
+
+function collectLegGroundingSources(legReturns) {
+  const out = [];
+  (Array.isArray(legReturns) ? legReturns : []).forEach(function (leg) {
+    if (!leg) return;
+    (Array.isArray(leg.groundingSources) ? leg.groundingSources : []).forEach(function (src) {
+      out.push(src);
+    });
+  });
+  return out;
+}
+
 function deterministicPass1Queries(input) {
   const src = input || {};
-  const userPrompt = stripControlAndSecrets(src.userPrompt || '');
+  const userPrompt = stripControlAndSecrets(src.spellCorrectedQuery || src.userPrompt || '');
   const focused = focusUserPrompt(userPrompt) || 'verified sources';
   const condensed = condenseLegReturns(src.legReturns);
-  const facts = Array.isArray(src.shapedFactList) ? src.shapedFactList : [];
-  const phrases = extractKeyPhrases([userPrompt, condensed, facts.join(' ')].join(' '), 8);
+  const haystack = queryHaystack(src);
+  const phrases = extractKeyPhrases([userPrompt, condensed].join(' '), 8).filter(function (p) {
+    return phraseRelatedToQuery(p, haystack);
+  });
   const queries = [];
   const seen = {};
   function add(q) {
@@ -425,6 +489,7 @@ function deterministicPass1Queries(input) {
   }
   add(focused);
   spellingVariants(focused).forEach(add);
+  craftedQueryList(src.craftedQueries).forEach(add);
   if (phrases.length >= 2) add(phrases.slice(0, 2).join(' OR '));
   phrases.slice(0, 3).forEach(function (p) {
     spellingVariants(p).forEach(add);
@@ -433,7 +498,6 @@ function deterministicPass1Queries(input) {
   SITE_CHECKS.forEach(function (site) {
     add(site + ' ' + seed);
   });
-  facts.slice(0, 2).forEach(function (f) { add(clip(f, 80)); });
   while (queries.length < PASS1_QUERY_MIN) {
     add(focused + ' verified ' + String(queries.length + 1));
   }
@@ -488,9 +552,12 @@ function createWebResearchAugmenter(deps) {
   const isQwenCircuitOpen = typeof d.isQwenCircuitOpen === 'function' ? d.isQwenCircuitOpen : function () { return false; };
   const fetchImpl = d.fetchImpl || fetch;
 
-  async function callBrowserResearch(googleUrl, manufacturedPrompt, correlationId) {
+  async function callBrowserResearch(startUrl, manufacturedPrompt, correlationId) {
     if (!cfg.browserUrl || !cfg.browserToken) {
       return { browserStatus: 'unavailable', browserFindings: '' };
+    }
+    if (!startUrl || isGoogleSearchOrSorryUrl(startUrl) || !isFetchableOpenUrl(startUrl)) {
+      return { browserStatus: 'skipped', browserFindings: '' };
     }
     try {
       const timeoutMs = Number(cfg.browserTimeoutMs || 25000);
@@ -501,7 +568,7 @@ function createWebResearchAugmenter(deps) {
           'X-API-Key': cfg.browserToken,
           'X-Correlation-Id': correlationId || ''
         },
-        body: JSON.stringify({ start_url: googleUrl, goal: manufacturedPrompt }),
+        body: JSON.stringify({ start_url: startUrl, goal: manufacturedPrompt }),
         signal: AbortSignal.timeout(timeoutMs)
       });
       if (!r.ok) {
@@ -566,19 +633,22 @@ function createWebResearchAugmenter(deps) {
   async function planPass1Queries(input, correlationId) {
     const fallback = deterministicPass1Queries(input);
     const plannerPrompt = [
-      'Manufacture 8 to 16 targeted Google search queries as JSON: { "queries": string[] }.',
+      'Manufacture 8 to 16 targeted research queries as JSON: { "queries": string[] }.',
       'Cover spelling variants, OR operators, and site: checks for facebook.com, reddit.com, tiktok.com, youtube.com, ebay.co.uk, and company-information.service.gov.uk.',
-      'Use the user prompt, leg returns, and shapedFactList. Never invent facts.',
+      'Use only spellCorrectedQuery, craftedQueries, the user prompt, and the initial model returns. Never use unrelated user-profile identity facts. Never invent facts.',
       'Obey D-051: JSON only.',
+      '',
+      'spellCorrectedQuery:',
+      stripControlAndSecrets(input.spellCorrectedQuery || input.userPrompt || ''),
+      '',
+      'craftedQueries:',
+      craftedQueryList(input.craftedQueries).join('\n') || '(none)',
       '',
       'User prompt:',
       stripControlAndSecrets(input.userPrompt || ''),
       '',
       'Leg returns:',
-      condenseLegReturns(input.legReturns) || '(none)',
-      '',
-      'shapedFactList:',
-      (Array.isArray(input.shapedFactList) ? input.shapedFactList : []).join('\n') || '(none)'
+      condenseLegReturns(input.legReturns) || '(none)'
     ].join('\n');
     const chain = ['qwen', 'grok', 'gemini'];
     const timeoutMs = Number(cfg.prequeryTimeoutMs || 5000);
@@ -590,7 +660,13 @@ function createWebResearchAugmenter(deps) {
         const queries = [];
         const seen = {};
         const raw = parsed && Array.isArray(parsed.queries) ? parsed.queries : [];
-        raw.forEach(function (q) { uniquePush(queries, seen, clip(stripControlAndSecrets(q), GOOGLE_QUERY_MAX)); });
+        const hay = queryHaystack(input);
+        raw.forEach(function (q) {
+          const cleaned = clip(stripControlAndSecrets(q), GOOGLE_QUERY_MAX);
+          if (!cleaned) return;
+          if (!phraseRelatedToQuery(cleaned, hay) && cleaned.toLowerCase().indexOf('site:') === -1) return;
+          uniquePush(queries, seen, cleaned);
+        });
         fallback.forEach(function (q) { uniquePush(queries, seen, q); });
         if (queries.length >= PASS1_QUERY_MIN) {
           return { queries: queries.slice(0, PASS1_QUERY_MAX), plannerProvider: chain[i] };
@@ -644,35 +720,29 @@ function createWebResearchAugmenter(deps) {
     return { text: '', provider: '', sources: [] };
   }
 
-  async function runQueryBatch(queries, pass, manufacturedPrompt, correlationId) {
+  async function runDirectUrlBatch(urls, queries, pass, manufacturedPrompt, correlationId) {
     const chips = [];
     const findings = [];
     let browserStatus = (!cfg.browserUrl || !cfg.browserToken) ? 'unavailable' : 'ok';
-    const list = (Array.isArray(queries) ? queries : []).map(function (q) { return String(q || '').trim(); }).filter(Boolean);
-    const concurrency = 4;
-    let cursor = 0;
-    async function worker() {
-      while (cursor < list.length) {
-        const idx = cursor;
-        cursor += 1;
-        const query = list[idx];
-        const url = googleSearchUrl(query);
-        chips[idx] = { query: query, url: url, pass: pass };
-        const goal = clip(manufacturedPrompt + '\n\nGoogle query: ' + query + '\nGoogle URL: ' + url, MANUFACTURED_PROMPT_MAX);
-        const browser = await callBrowserResearch(url, goal, correlationId);
-        if (browser.browserStatus === 'unavailable') browserStatus = 'unavailable';
-        else if (browser.browserStatus === 'error' && browserStatus !== 'unavailable') browserStatus = 'error';
-        if (browser.browserFindings) findings[idx] = 'Pass ' + pass + ' [' + query + ']: ' + browser.browserFindings;
-      }
+    const list = (Array.isArray(urls) ? urls : []).filter(function (url) {
+      return url && !isGoogleSearchOrSorryUrl(url) && isFetchableOpenUrl(url);
+    });
+    const queryList = Array.isArray(queries) ? queries : [];
+    for (let idx = 0; idx < list.length; idx += 1) {
+      const url = list[idx];
+      const query = String(queryList[idx] || queryList[0] || url).trim();
+      chips.push({ query: query, url: url, pass: pass });
+      const goal = clip(manufacturedPrompt + '\n\nOpen-web source URL: ' + url + '\nResearch query: ' + query, MANUFACTURED_PROMPT_MAX);
+      const browser = await callBrowserResearch(url, goal, correlationId);
+      if (browser.browserStatus === 'unavailable') browserStatus = 'unavailable';
+      else if (browser.browserStatus === 'skipped' && browserStatus === 'ok') browserStatus = 'skipped';
+      else if (browser.browserStatus === 'error' && browserStatus !== 'unavailable') browserStatus = 'error';
+      if (browser.browserFindings) findings.push('Pass ' + pass + ' [' + url + ']: ' + browser.browserFindings);
     }
-    const workers = [];
-    const n = Math.min(concurrency, Math.max(1, list.length));
-    for (let w = 0; w < n; w += 1) workers.push(worker());
-    if (list.length) await Promise.all(workers);
-    if (!list.length && browserStatus === 'ok') browserStatus = 'unavailable';
+    if (!list.length && browserStatus === 'ok') browserStatus = 'skipped';
     return {
-      chips: chips.filter(Boolean),
-      findings: findings.filter(Boolean).join('\n'),
+      chips: chips,
+      findings: findings.join('\n'),
       browserStatus: browserStatus
     };
   }
@@ -703,29 +773,38 @@ function createWebResearchAugmenter(deps) {
     const sourceLegs = sourceLegsFromReturns(a.legReturns);
     const planned = await planPass1Queries({
       userPrompt: a.userPrompt,
-      legReturns: a.legReturns,
-      shapedFactList: a.shapedFactList
+      spellCorrectedQuery: a.spellCorrectedQuery || a.userPrompt,
+      craftedQueries: a.craftedQueries,
+      legReturns: a.legReturns
     }, correlationId);
+
+    const rawSources = []
+      .concat(Array.isArray(a.groundingSources) ? a.groundingSources : [])
+      .concat(collectLegGroundingSources(a.legReturns));
+    const resolvedSources = await resolveGroundingSources(rawSources, fetchImpl, 3000);
+    const directUrls = pickFetchableSearchUrls(resolvedSources, 3);
+    const pass2Urls = [];
 
     emitSseEvent('fanout.research.started', {
       correlationId: correlationId,
       googleQuery: planned.queries[0] || built.googleQuery,
-      googleUrl: googleSearchUrl(planned.queries[0] || built.googleQuery),
+      googleUrl: directUrls[0] || '',
       sourceLegs: sourceLegs,
       plannerProvider: planned.plannerProvider,
-      queryCount: planned.queries.length
+      queryCount: planned.queries.length,
+      directUrls: directUrls
     });
 
-    const pass1 = await runQueryBatch(planned.queries, 1, built.manufacturedPrompt, correlationId);
+    const pass1 = await runDirectUrlBatch(directUrls, planned.queries, 1, built.manufacturedPrompt, correlationId);
     const leads = extractLeadsFromFindings(
       [pass1.findings, condenseLegReturns(a.legReturns)].join('\n'),
       planned.queries
     );
     const pass2Queries = leads.map(function (lead) {
-      return clip(lead + ' ' + focusUserPrompt(a.userPrompt || ''), GOOGLE_QUERY_MAX);
+      return clip(lead + ' ' + focusUserPrompt(a.spellCorrectedQuery || a.userPrompt || ''), GOOGLE_QUERY_MAX);
     }).filter(Boolean).slice(0, PASS2_QUERY_MAX);
-    const pass2 = pass2Queries.length
-      ? await runQueryBatch(pass2Queries, 2, built.manufacturedPrompt, correlationId)
+    const pass2 = pass2Urls.length
+      ? await runDirectUrlBatch(pass2Urls, pass2Queries, 2, built.manufacturedPrompt, correlationId)
       : { chips: [], findings: '', browserStatus: pass1.browserStatus };
 
     const searchChips = pass1.chips.concat(pass2.chips);
@@ -733,6 +812,7 @@ function createWebResearchAugmenter(deps) {
     const browserStatus = pass1.browserStatus === 'ok' || pass2.browserStatus === 'ok'
       ? 'ok'
       : (pass1.browserStatus || pass2.browserStatus || 'unavailable');
+    const visitedUrls = directUrls.slice();
 
     const factBlock = Array.isArray(a.shapedFactList) && a.shapedFactList.length
       ? ('shapedFactList (verified ground truth):\n- ' + a.shapedFactList.join('\n- '))
@@ -741,6 +821,9 @@ function createWebResearchAugmenter(deps) {
       built.manufacturedPrompt,
       '',
       factBlock,
+      '',
+      'Direct open-web URLs visited:',
+      visitedUrls.map(function (url) { return '- ' + url; }).join('\n') || '(none)',
       '',
       'Search chips executed:',
       searchChips.map(function (c) { return '- Pass ' + c.pass + ': ' + c.query + ' ' + c.url; }).join('\n') || '(none)',
@@ -782,12 +865,13 @@ function createWebResearchAugmenter(deps) {
       augmentedReply = clip(browserFindings, AUGMENTED_REPLY_MAX);
     }
 
-    const primaryQuery = (searchChips[0] && searchChips[0].query) || built.googleQuery;
+    const primaryQuery = (searchChips[0] && searchChips[0].query) || planned.queries[0] || built.googleQuery;
     const researchAugmentation = {
       ran: true,
       mode: String(mode || ''),
       googleQuery: primaryQuery,
-      googleUrl: googleSearchUrl(primaryQuery),
+      googleUrl: (searchChips[0] && searchChips[0].url) || directUrls[0] || '',
+      directUrls: directUrls,
       manufacturedPrompt: built.manufacturedPrompt,
       browserStatus: browserStatus,
       browserFindings: browserFindings,
@@ -839,5 +923,7 @@ module.exports = {
   extractLeadsFromFindings: extractLeadsFromFindings,
   googleSearchUrl: googleSearchUrl,
   spellingVariants: spellingVariants,
-  SITE_CHECKS: SITE_CHECKS
+  SITE_CHECKS: SITE_CHECKS,
+  collectLegGroundingSources: collectLegGroundingSources,
+  craftedQueryList: craftedQueryList
 };

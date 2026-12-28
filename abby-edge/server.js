@@ -60,7 +60,10 @@ const {
   injectEvidenceIntoPrompt,
   pickFetchableSearchUrls,
   dedupeChannelSources,
-  tagSource
+  tagSource,
+  resolveGroundingSources,
+  isGoogleSearchOrSorryUrl,
+  isFetchableOpenUrl
 } = require('./query_planner.js');
 const {
   createRuntimeAwareness,
@@ -1823,12 +1826,17 @@ function createEdgeApp(overrides) {
     return [
       String(prompt || ''),
       '',
+      'LIVE SEARCH REQUIRED: You MUST invoke live web_search and/or x_search to verify current facts and cite real URLs. Do not answer from model weights alone.',
       'spellCorrectedQuery: ' + String(p.spellCorrectedQuery || ''),
       'google queries: ' + ((crafted.google || []).join(' | ')),
       'x queries: ' + ((crafted.x || []).join(' | ')),
       'tiktok queries: ' + ((crafted.tiktok || []).join(' | ')),
       'facebook queries: ' + ((crafted.facebook || []).join(' | '))
     ].join('\n');
+  }
+
+  function grokHttpErrorMentionsToolChoice(err) {
+    return /tool_choice/i.test(String((err && err.message) || err || ''));
   }
 
   async function invokeGrokCall(opts) {
@@ -1848,15 +1856,32 @@ function createEdgeApp(overrides) {
           input: sys
             ? [{ role: 'system', content: sys }, { role: 'user', content: userPrompt }]
             : [{ role: 'user', content: userPrompt }],
-          tools: buildGrokSearchTools()
+          tools: buildGrokSearchTools(),
+          tool_choice: 'required'
         };
-        const r = await fetch(cfg.grokResponsesUrl, {
-          method: 'POST',
-          headers: { 'Authorization': 'Bearer ' + cfg.xaiKey, 'Content-Type': 'application/json', 'X-Correlation-Id': o.correlationId || '' },
-          body: JSON.stringify(responsesPayload),
-          signal: AbortSignal.timeout(timeoutMs)
-        });
-        if (!r.ok) throw await grokHttpError(r);
+        async function postGrokResponses(payload) {
+          return fetch(cfg.grokResponsesUrl, {
+            method: 'POST',
+            headers: { 'Authorization': 'Bearer ' + cfg.xaiKey, 'Content-Type': 'application/json', 'X-Correlation-Id': o.correlationId || '' },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(timeoutMs)
+          });
+        }
+        let r = await postGrokResponses(responsesPayload);
+        if (!r.ok) {
+          const firstErr = await grokHttpError(r);
+          if (r.status === 400 && grokHttpErrorMentionsToolChoice(firstErr)) {
+            const retryPayload = {
+              model: responsesPayload.model,
+              input: responsesPayload.input,
+              tools: responsesPayload.tools
+            };
+            r = await postGrokResponses(retryPayload);
+            if (!r.ok) throw await grokHttpError(r);
+          } else {
+            throw firstErr;
+          }
+        }
         const d = await r.json();
         const parsed = extractGrokResponsesPayload(d);
         if (!parsed.text) throw new Error('grok_empty');
@@ -2092,9 +2117,10 @@ function createEdgeApp(overrides) {
       }
       if (leg === 'browser') {
         let target = resolveBrowserTargetUrl(spec && typeof spec === 'object' ? spec : {}, prompt);
-        if (target.action === 'skip' && branchOpts.webSearch === true) {
-          const autoUrls = Array.isArray(branchOpts.autoBrowserUrls) ? branchOpts.autoBrowserUrls : [];
-          if (autoUrls[0]) target = { action: 'use', url: autoUrls[0] };
+        const autoUrls = (Array.isArray(branchOpts.autoBrowserUrls) ? branchOpts.autoBrowserUrls : [])
+          .filter(function (url) { return url && !isGoogleSearchOrSorryUrl(url) && isFetchableOpenUrl(url); });
+        if (target.action === 'skip' && branchOpts.webSearch === true && autoUrls[0]) {
+          target = { action: 'use', url: autoUrls[0] };
         }
         if (target.action === 'skip') {
           return {
@@ -2119,32 +2145,57 @@ function createEdgeApp(overrides) {
           };
         }
         if (!cfg.browserUrl || !cfg.browserToken) throw new Error('browser_unconfigured');
-        const startUrl = target.url;
+        const explicit = Boolean(spec && typeof spec === 'object' && typeof spec.start_url === 'string' && spec.start_url.trim());
+        const candidates = explicit ? [target.url] : (autoUrls.length ? autoUrls.slice(0, 3) : [target.url]);
         const goal = (spec && typeof spec === 'object' && spec.goal) ? String(spec.goal) : prompt;
-        const r = await fetch(cfg.browserUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-API-Key': cfg.browserToken, 'X-Correlation-Id': correlationId },
-          body: JSON.stringify({ start_url: startUrl, goal: goal }),
-          signal: AbortSignal.timeout(timeoutMs)
-        });
-        if (!r.ok) throw new Error('browser_http_' + r.status);
-        const d = await r.json();
-        const out = (d && (d.final_response || d.result || d.answer || d.output)) || d;
-        const text = typeof out === 'string' ? out.trim() : JSON.stringify(out);
-        const rawDump = typeof d === 'string' ? d : JSON.stringify(d || {});
-        if (isBrowserSafetyBlocked(text) || isBrowserSafetyBlocked(rawDump)) {
-          return {
-            leg: 'browser',
-            ok: false,
-            status: 'safety_blocked',
-            timeoutMs: timeoutMs,
-            durationMs: cfg.nowFn() - t0,
-            error: 'browser_safety_confirmation_required',
-            reply: text,
-            model: 'browser'
-          };
+        let lastError = 'browser_error';
+        for (let i = 0; i < candidates.length; i += 1) {
+          const startUrl = candidates[i];
+          if (!explicit && (isGoogleSearchOrSorryUrl(startUrl) || !isFetchableOpenUrl(startUrl))) continue;
+          try {
+            const r = await fetch(cfg.browserUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-API-Key': cfg.browserToken, 'X-Correlation-Id': correlationId },
+              body: JSON.stringify({ start_url: startUrl, goal: goal }),
+              signal: AbortSignal.timeout(timeoutMs)
+            });
+            if (!r.ok) {
+              lastError = 'browser_http_' + r.status;
+              continue;
+            }
+            const d = await r.json();
+            const out = (d && (d.final_response || d.result || d.answer || d.output)) || d;
+            const text = typeof out === 'string' ? out.trim() : JSON.stringify(out);
+            const rawDump = typeof d === 'string' ? d : JSON.stringify(d || {});
+            if (isBrowserSafetyBlocked(text) || isBrowserSafetyBlocked(rawDump)) {
+              return {
+                leg: 'browser',
+                ok: false,
+                status: 'safety_blocked',
+                timeoutMs: timeoutMs,
+                durationMs: cfg.nowFn() - t0,
+                error: 'browser_safety_confirmation_required',
+                reply: text,
+                model: 'browser'
+              };
+            }
+            return {
+              leg: leg,
+              ok: true,
+              status: 'ok',
+              timeoutMs: timeoutMs,
+              durationMs: cfg.nowFn() - t0,
+              reply: text,
+              model: 'browser',
+              startUrl: startUrl,
+              groundingSources: candidates.map(function (url) { return tagSource({ url: url, title: url }); })
+            };
+          } catch (browserErr) {
+            const isTo = Boolean(browserErr && (browserErr.name === 'TimeoutError' || browserErr.name === 'AbortError'));
+            lastError = isTo ? ('branch_timeout_' + timeoutMs + 'ms') : String((browserErr && browserErr.message) || 'browser_error');
+          }
         }
-        return { leg: leg, ok: true, status: 'ok', timeoutMs: timeoutMs, durationMs: cfg.nowFn() - t0, reply: text, model: 'browser' };
+        throw new Error(lastError);
       }
       throw new Error('unknown_leg_' + leg);
     } catch (e) {
@@ -4120,10 +4171,8 @@ function createEdgeApp(overrides) {
               } catch (scoutErr) {}
             }
             collected = dedupeChannelSources(collected);
+            collected = await resolveGroundingSources(collected, fetch, 3000);
             const autoBrowserUrls = pickFetchableSearchUrls(collected, 3);
-            if (!autoBrowserUrls.length && queryPlan.spellCorrectedQuery) {
-              autoBrowserUrls.push('https://www.google.com/search?q=' + encodeURIComponent(queryPlan.spellCorrectedQuery));
-            }
             const laterBranches = laterLegs.length
               ? await Promise.all(laterLegs.map(function (leg) {
                 return runLegNamed(leg, { groundingSources: collected, autoBrowserUrls: autoBrowserUrls });
@@ -4144,6 +4193,11 @@ function createEdgeApp(overrides) {
             researchAugmentation = await webResearch.runBrowserResearchAugmentation({
               mode: reqMode,
               userPrompt: researchUserPromptFromPlan(queryPlan, query),
+              spellCorrectedQuery: queryPlan.spellCorrectedQuery || query,
+              craftedQueries: queryPlan.craftedQueries,
+              groundingSources: branches.reduce(function (acc, b) {
+                return acc.concat((b && b.groundingSources) || []);
+              }, []),
               legReturns: branches,
               correlationId: correlationId,
               maxTokens: cloudMaxTokens,
@@ -4456,3 +4510,20 @@ module.exports = {
   buildGeminiLiveSearchGroundingInstruction: buildGeminiLiveSearchGroundingInstruction,
   researchUserPromptFromPlan: researchUserPromptFromPlan
 };
+
+function grokSearchUserPromptForTest(prompt, plan) {
+  const p = plan || {};
+  const crafted = p.craftedQueries || {};
+  return [
+    String(prompt || ''),
+    '',
+    'LIVE SEARCH REQUIRED: You MUST invoke live web_search and/or x_search to verify current facts and cite real URLs. Do not answer from model weights alone.',
+    'spellCorrectedQuery: ' + String(p.spellCorrectedQuery || ''),
+    'google queries: ' + ((crafted.google || []).join(' | ')),
+    'x queries: ' + ((crafted.x || []).join(' | ')),
+    'tiktok queries: ' + ((crafted.tiktok || []).join(' | ')),
+    'facebook queries: ' + ((crafted.facebook || []).join(' | '))
+  ].join('\n');
+}
+
+module.exports.grokSearchUserPrompt = grokSearchUserPromptForTest;
