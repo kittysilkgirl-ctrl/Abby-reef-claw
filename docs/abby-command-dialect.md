@@ -29,6 +29,7 @@ Edit this file anytime to update local help output. Zero API keys live on the Th
 - `GK "<prompt>"` — Calls `legs=["grok"]` (`defaultMaxTokens=4096`).
 - Optional flags: `--max-tokens <int>`, `--save-drive <rel-path>`, `--json`.
 
-## 6. `GKimage` — Grok Image Renderer (Returns Download Link)
-- `GKimage "<image prompt>"` — Renders via `POST /abby-edge/v1/images/grok` on `claw-vm` and prints the direct download URL.
+## 6. `GKimage` — Deprecated Grok Image Renderer
+- `GKimage "<image prompt>"` — Calls `POST /abby-edge/v1/images/grok` on `claw-vm`. That route now returns `HTTP 410 Gone` and points at `/abby-edge/api/render/*`.
+- Use `/ARC01` Studio / Render, or `POST /abby-edge/api/render/command`, for Wan 2.2 stills and clips on `comfy-render-1`.
 - Optional flags: `--aspect <1:1|16:9|9:16|4:3|3:4>`, `--model <slug>`, `--json`.

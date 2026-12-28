@@ -154,6 +154,22 @@ class TestSixPersonasD059(unittest.TestCase):
         self.assertEqual(calls[0][1]["aspectRatio"], "16:9")
         self.assertEqual(buf.getvalue().strip(), "https://imgen.x.ai/renders/neon-oxford.jpg")
 
+    def test_gkimage_surfaces_http_410_deprecation(self) -> None:
+        def fake_post(url: str, tok: str, body: dict, timeout: int) -> tuple[int, str]:
+            return 410, json.dumps({
+                "ok": False,
+                "error": "grok_media_deprecated",
+                "message": "Grok image and video generation is deprecated.",
+                "successor": "/abby-edge/api/render/command",
+            })
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = run_cli(["--persona", "GKimage", "neon Oxford"], post_fn=fake_post)
+        self.assertEqual(rc, 1)
+        self.assertIn("HTTP 410", err.getvalue())
+        self.assertIn("/abby-edge/api/render/command", err.getvalue())
+
     def test_binary_asset_and_workflow_file_protection(self) -> None:
         bin_file = os.path.join(self.tmp.name, "sample.png")
         with open(bin_file, "wb") as fh:

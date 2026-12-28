@@ -201,7 +201,8 @@ async function runTests() {
     assert.ok(html.indexOf('#pair=') !== -1);
     assert.ok(html.indexOf('Send Wrapped') !== -1);
     assert.ok(html.indexOf('Send Raw') !== -1);
-    assert.ok(html.indexOf('IMAGE / VIDEO') !== -1);
+    assert.ok(html.indexOf('STUDIO') !== -1);
+    assert.ok(html.indexOf('Studio / Render') !== -1);
     assert.ok(/authoris|Unlock|colour|artefact/i.test(html) || html.indexOf('Unlock this phone') !== -1);
 
     const htmlLower = await fetch(baseUrl + '/arc01');
@@ -257,7 +258,7 @@ async function runTests() {
     const healthCookie = await fetch(baseUrl + '/health', { headers: { Cookie: sessionCookie } });
     assert.strictEqual(healthCookie.status, 200);
     const healthJson = await healthCookie.json();
-    assert.ok(['d060', 'd061', 'd064', 'd065', 'd066', 'd067', 'd068', 'd069', 'd070'].includes(healthJson.version));
+    assert.ok(['d060', 'd061', 'd064', 'd065', 'd066', 'd067', 'd068', 'd069', 'd070', 'd071'].includes(healthJson.version));
 
     const healthBearer = await fetch(baseUrl + '/health', {
       headers: { Authorization: 'Bearer ' + TOKEN }
@@ -333,7 +334,9 @@ async function runTests() {
       headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
       body: JSON.stringify({ correlationId: 'd060-bearer-img', prompt: 'soft cyan dusk over a quiet harbour' })
     });
-    assert.strictEqual(bearerImg.status, 200);
+    assert.strictEqual(bearerImg.status, 410);
+    const bearerImgJson = await bearerImg.json();
+    assert.strictEqual(bearerImgJson.error, 'grok_media_deprecated');
 
     const bearerDrive = await fetch(baseUrl + '/v1/assets/drive', {
       method: 'POST',
@@ -452,14 +455,15 @@ async function runTests() {
       await closeServer(httpsMintApp.server);
     }
 
-    assert.strictEqual(shouldBypassShaper('IMAGE / VIDEO', 'images'), true);
+    assert.strictEqual(shouldBypassShaper('STUDIO', 'studio'), true);
     assert.strictEqual(shouldBypassShaper('CHAT', 'query'), false);
     assert.strictEqual(defaultShaperEnabled('CHAT', 'query'), false);
     assert.strictEqual(defaultShaperEnabled('DEV', 'fanout'), true);
-    assert.strictEqual(defaultShaperEnabled('IMAGE / VIDEO', 'images'), false);
+    assert.strictEqual(defaultShaperEnabled('STUDIO', 'studio'), false);
 
     const uiSrc = fs.readFileSync(path.join(__dirname, 'console_ui.js'), 'utf8');
-    assert.ok(uiSrc.indexOf('state.mode === "IMAGE / VIDEO" || state.route === "images"') !== -1);
+    assert.ok(uiSrc.indexOf('state.mode === "STUDIO"') !== -1);
+    assert.ok(uiSrc.indexOf('state.route === "studio"') !== -1);
     assert.ok(uiSrc.indexOf('return state.mode !== "CHAT"') !== -1);
     assert.ok(uiSrc.indexOf('<table') === -1);
     assert.ok(uiSrc.indexOf('display:grid') === -1 && uiSrc.indexOf('display: grid') === -1);
