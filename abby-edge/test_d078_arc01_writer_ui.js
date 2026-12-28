@@ -46,6 +46,8 @@ describe('D-079 /ARC01 Writer surface', function () {
     assert.ok(html.indexOf('Switching to Hemmingway...') !== -1);
     assert.ok(html.indexOf('Hemmingway Ready') !== -1);
     assert.ok(html.indexOf('Your draft is still here') !== -1);
+    assert.ok(html.indexOf('Writer falls back to Gemini until the card is free.') !== -1);
+    assert.ok(html.indexOf('shouldShowWriterSwitchingBanner') !== -1);
     assert.ok(html.indexOf('writerThinkingWrap").open = false') !== -1);
     assert.ok(html.indexOf('colab-qwen-g4 mode:') !== -1);
     assert.ok(html.indexOf('ComfyUI only') !== -1);

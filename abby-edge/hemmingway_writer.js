@@ -190,8 +190,12 @@ function createHemmingwayWriter(deps) {
     }
     const endpoint = resolveEndpoint(modelTarget);
     if (!endpoint) {
-      const err = new Error(modelTarget === 'gemma-4-31b' ? 'gemma_not_configured' : 'hemmingway_not_configured');
+      const err = new Error('writer_primary_unavailable');
       err.status = 503;
+      err.error = 'writer_primary_unavailable';
+      err.code = 'writer_primary_unavailable';
+      err.fallbackEligible = true;
+      err.modelTarget = modelTarget;
       throw err;
     }
     let maxTokens = defaultMaxTokens;
@@ -277,5 +281,7 @@ module.exports = {
   normaliseMode: normaliseMode,
   normaliseModelTarget: normaliseModelTarget,
   stripThinkBlocks: stripThinkBlocks,
-  extractThinkBlocks: extractThinkBlocks
+  extractThinkBlocks: extractThinkBlocks,
+  buildSystemPrompt: buildSystemPrompt,
+  buildUserPrompt: buildUserPrompt
 };
