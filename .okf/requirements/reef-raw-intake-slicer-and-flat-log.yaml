@@ -1,0 +1,209 @@
+okf_version: "0.1"
+type: "requirement"
+id: "reef-raw-intake-slicer-and-flat-log"
+project: "abby-reef"
+status: "draft_pending_review"
+updated_at: "2026-12-28T16:15:00Z"
+jira: "AR-80 AR-81 AR-82 AR-83 AR-84 AR-85 AR-86 AR-87"
+adr: "D-085"
+
+feature:
+  name: "Raw-first intake, two-speed slicer, Token Island pipeline, and flat 5-column SQLite WAL audit log"
+  description: >
+    Persist every incoming query verbatim before slicing, bind dual identity
+    on every hop, run a fast subject-first slicer into a unified append-only
+    SurrealKV Token Island, enrich facts asynchronously without blocking Claw,
+    fan out and fan in with History-before-Cache write-back, and keep a
+    decoupled 5-column query_audit_log. Slice 0 is governance only: this spec
+    and ADR D-085 stay draft_pending_review until SK signs off, and zero
+    production code is written before that gate clears.
+
+context:
+  application_state: "edge-communication"
+  role: "principal architect (SK) via /ARC01, OpenClaw, ThinkPad CLIs, or Bearer API clients"
+  aggregator: "abby-edge on claw-vm"
+  reef: "unified SurrealKV abby_reef.reef"
+  audit_store: "decoupled SQLite WAL query_audit_log via Node 24 built-in node:sqlite"
+
+invariants:
+  - "D-028 single-aggregator boundary remains on abby-edge. History portRole 8812 is committed to unified SurrealKV abby_reef.reef before Cache portRole 8811. Cache is never written if History fails."
+  - "Wire Contract v1.2 24-hour idempotency is keyed by client-minted UUIDv4 client_id carried as X-Client-Request-Id. An active identical request returns HTTP 202 IN_PROGRESS. A completed identical payload returns the cached terminal outcome. A conflicting payload for the same client_id returns HTTP 409 IDEMPOTENCY_KEY_MISMATCH."
+  - "Every hop and token carries dual-ID identity: client_id as X-Client-Request-Id and server-minted UUIDv4 server_id as X-Correlation-Id."
+  - "The decoupled flat 5-column SQLite WAL table query_audit_log uses Node 24 built-in node:sqlite with zero new npm dependencies. Columns are server_id TEXT PRIMARY KEY, client_id TEXT NOT NULL, status queued|slicing|dispatched|partial|complete|failed, full_request TEXT NOT NULL holding the verbatim unmodified raw query, and full_response TEXT holding full response text or strictly the returned filename-only value for file or media artifacts, never binary blobs. Indexes are idx_query_audit_client_id and idx_query_audit_status."
+  - "The unified append-only SurrealKV token_island shape is token_id tok_srv_<server_id>, facet token_island, port_role 8812, adhesive_ids { server_id, client_id }, raw_query, query_sha256, island_state raw_queued|sliced_ready|enriched_complete|responses_attached, subjects[], facts[], subqueries[], and branch_responses[]. Raw intake text is never mutated in place."
+  - "Slice 2 runs a strict deterministic schema validator that blocks every real failure mode observed in the 28 Dec 2026 claw-vm backup of 418 rows: malformed JSON, empty atoms, empty subjects, or missing or invalid server_id or client_id adhesive IDs; truncated or single-word or stopword regex subjects such as start, whole, Two, group, budget, size, Quick, Give, general_turn, and user_stated_fact; workflow, directive, and prompt boilerplate including DIRECTIVES:, CR WORKFLOW, STEP_FAILED, WORKFLOW, FACTS, GROK VIDEO [...], and smoke-test markers; questions and conversational small talk stored as facts, including a question in facts[0] paired with an answer or Markdown bullet in facts[1] and who are you; Unverified replies, garbled leading punctuation fragments such as ; SK ..., and duplicate atoms within the same island."
+  - "The async per-fact enrichment worker Track 2b runs non-blocking after Slice 2 hands off to Claw. It is strictly capped at 10 context-scoped lowercase-normalized semantic_facts, performs dictionary lookup of headword and sense_in_context, performs grammar lookup of pos_structure, predicate, and arguments, and applies a per-fact timeout with deterministic enrichment_state fallback."
+  - "Claw fan-out uses Promise.allSettled with hard per-branch timeouts of 25s for Browser VM and 30s for LLM legs, carrying server_id and client_id on every leg. Fan-in matches strictly on subquery_token_id plus server_id plus client_id."
+  - "Delivery is Clean Architecture with dependency injection, file-by-file vertical slices 1 through 6, 1:1 BDD unit test parity, zero super-glue code, D-051 zero tables or grids, zero new npm dependencies, and zero secrets in logs, audit rows, or Git."
+  - "British English copy throughout specs, docs, and operator messages."
+
+scenarios:
+  - number: 1
+    id: "slice-1-raw-first-intake-and-flat-audit-log"
+    name: "Slice 1 raw-first intake writes queued query_audit_log and raw_queued Token Island with verbatim full_request and matching dual IDs"
+    status: "pending"
+    given:
+      - "abby-edge is listening on claw-vm as the single aggregator"
+      - "the caller presents a client-minted UUIDv4 client_id in X-Client-Request-Id"
+    when:
+      - "an authenticated raw query arrives at the Slice 1 intake gateway"
+    then:
+      - "abby-edge mints a server-minted UUIDv4 server_id and returns it as X-Correlation-Id"
+      - "query_audit_log inserts one WAL row with status queued, the same server_id and client_id, and full_request equal to the verbatim unmodified raw query"
+      - "SurrealKV commits an append-only token_island with token_id tok_srv_<server_id>, facet token_island, port_role 8812, adhesive_ids server_id and client_id, raw_query equal to the verbatim query, query_sha256, and island_state raw_queued"
+      - "the raw intake text is not mutated in place"
+      - "History 8812 is committed before any Cache 8811 write, and Cache is skipped if History fails"
+
+  - number: 2
+    id: "slice-1-wire-contract-v12-idempotency"
+    name: "Slice 1 Wire Contract v1.2 24-hour idempotency returns 202 IN_PROGRESS, cached terminal replay, or 409 IDEMPOTENCY_KEY_MISMATCH"
+    status: "pending"
+    given:
+      - "a client_id has already been accepted within the 24-hour idempotency window"
+    when:
+      - "the same client_id is replayed while the original turn is still active and the payload is identical"
+    then:
+      - "the edge returns HTTP 202 IN_PROGRESS and does not mint a second server_id or a second query_audit_log row"
+    when_completed:
+      - "the same client_id is replayed after the original turn reached a terminal outcome and the payload is identical"
+    then_completed:
+      - "the edge returns the cached terminal outcome bound to the original server_id and client_id"
+    when_conflict:
+      - "the same client_id is replayed with a conflicting payload"
+    then_conflict:
+      - "the edge returns HTTP 409 IDEMPOTENCY_KEY_MISMATCH"
+      - "the original query_audit_log row and Token Island remain unchanged"
+
+  - number: 3
+    id: "slice-2-slicer-fast-pass-handoff"
+    name: "Slice 2 slicer fast pass extracts subjects first, binds subquery tokens, moves slicing to sliced_ready, and hands off to Claw without blocking"
+    status: "pending"
+    given:
+      - "a Token Island exists in island_state raw_queued for a known server_id and client_id"
+    when:
+      - "the Slice 2 slicer fast pass pulls that raw_queued record by server_id"
+    then:
+      - "query_audit_log status flips to slicing"
+      - "subject-first extraction writes subjects[] without mutating raw_query"
+      - "each subquery is sliced as a separate token bound into the same Token Island with adhesive_ids server_id and client_id"
+      - "the deterministic schema validator accepts the island before any SurrealKV write"
+      - "island_state becomes sliced_ready"
+      - "Claw immediately receives { serverId, clientId, tokenIslandId, subqueries } without waiting for Track 2b enrichment"
+
+  - number: 4
+    id: "slice-2-deterministic-schema-validator-rejects-bad-db-modes"
+    name: "Slice 2 deterministic schema validator rejects every real bad-DB failure mode found in the 28 Dec 2026 claw-vm backup of 418 rows"
+    status: "pending"
+    given:
+      - "Slice 2 is about to write a Token Island to SurrealKV"
+    when:
+      - "the candidate island contains malformed JSON, empty atoms, empty subjects, or missing or invalid server_id or client_id adhesive IDs"
+    then:
+      - "the validator rejects the island and SurrealKV is not written"
+    when_truncated:
+      - "the candidate island contains truncated, single-word, or stopword regex subjects such as start, whole, Two, group, budget, size, Quick, Give, general_turn, or user_stated_fact"
+    then_truncated:
+      - "the validator rejects the island and SurrealKV is not written"
+    when_boilerplate:
+      - "the candidate island contains workflow, directive, or prompt boilerplate including DIRECTIVES:, CR WORKFLOW, STEP_FAILED, WORKFLOW, FACTS, GROK VIDEO [...], or smoke-test markers"
+    then_boilerplate:
+      - "the validator rejects the island and SurrealKV is not written"
+    when_smalltalk:
+      - "the candidate island stores questions or conversational small talk as facts, including a question in facts[0] paired with an answer or Markdown bullet in facts[1], or who are you"
+    then_smalltalk:
+      - "the validator rejects the island and SurrealKV is not written"
+    when_unverified:
+      - "the candidate island contains an Unverified reply, a garbled leading punctuation fragment such as ; SK ..., or duplicate atoms within the same island"
+    then_unverified:
+      - "the validator rejects the island and SurrealKV is not written"
+      - "query_audit_log may move to failed, and the verbatim full_request remains unmodified"
+
+  - number: 5
+    id: "slice-3-async-per-fact-enrichment-worker"
+    name: "Slice 3 async per-fact enrichment worker caps 10 lowercase semantic facts, runs dictionary and grammar lookups, and falls back without blocking Claw"
+    status: "pending"
+    given:
+      - "Slice 2 has already handed a sliced_ready Token Island to Claw"
+    when:
+      - "the Track 2b enrichment worker hydrates pending facts in the background"
+    then:
+      - "Claw fan-out is already in flight and is not blocked by enrichment"
+      - "semantic_facts are context-scoped, lowercase-normalized, and strictly capped at 10"
+      - "each accepted fact receives dictionary lookup of headword and sense_in_context"
+      - "each accepted fact receives grammar lookup of pos_structure, predicate, and arguments"
+      - "a per-fact timeout writes deterministic enrichment_state fallback for that fact"
+      - "successful enrichment may advance island_state to enriched_complete without mutating raw_query"
+
+  - number: 6
+    id: "slice-4-claw-subquery-dispatcher"
+    name: "Slice 4 Claw subquery dispatcher marks dispatched, fans out with Promise.allSettled, and keeps dual IDs intact when one leg times out"
+    status: "pending"
+    given:
+      - "Claw has received a sliced_ready dispatch object with server_id, client_id, tokenIslandId, and subqueries"
+    when:
+      - "the Slice 4 dispatcher routes single or multi subqueries"
+    then:
+      - "query_audit_log status flips to dispatched"
+      - "fan-out uses Promise.allSettled"
+      - "every leg carries server_id as X-Correlation-Id and client_id as X-Client-Request-Id"
+      - "Browser VM legs have a hard 25s timeout and LLM legs have a hard 30s timeout"
+    when_partial:
+      - "one of three mocked legs times out"
+    then_partial:
+      - "the remaining two legs settle cleanly"
+      - "surviving branch payloads still carry the original server_id and client_id"
+      - "the timed-out leg does not stall the turn"
+
+  - number: 7
+    id: "slice-5-fan-in-history-before-cache-and-flat-log-finalisation"
+    name: "Slice 5 fan-in matches dual IDs, writes History 8812 with SHA-256 before Cache 8811, normalises payloads, and finalises complete, partial, or failed"
+    status: "pending"
+    given:
+      - "one or more Claw branches have settled for a dispatched Token Island"
+    when:
+      - "the Slice 5 fan-in matcher receives returning branches"
+    then:
+      - "a branch is accepted only when subquery_token_id, server_id, and client_id all match the island"
+      - "History portRole 8812 is committed first with SHA-256 hashes"
+      - "Cache portRole 8811 is written only after History succeeds"
+      - "the response payload normaliser stores full text for text responses"
+      - "file or media artifacts store strictly the returned filename-only value in full_response, never a binary blob"
+      - "query_audit_log terminal status is complete, partial, or failed"
+      - "island_state may advance to responses_attached without mutating raw_query"
+    when_history_fails:
+      - "the History 8812 commit fails"
+    then_history_fails:
+      - "Cache 8811 is not written"
+      - "query_audit_log status becomes failed"
+      - "the verbatim full_request remains unmodified"
+
+  - number: 8
+    id: "slice-6-audit-inspection-and-feature-flagged-cutover"
+    name: "Slice 6 authenticated read-only audit inspection endpoints and feature-flagged cutover in abby-edge/server.js"
+    status: "pending"
+    given:
+      - "Slice 0 remains draft_pending_review until SK signs off, and Slices 1 through 5 have landed behind a feature flag"
+    when:
+      - "an unauthenticated caller requests GET /v1/audit/queries?limit=20 or GET /v1/audit/queries/:serverId"
+    then:
+      - "the edge returns HTTP 401"
+    when_authed:
+      - "an authorised Bearer token or /ARC01 abby_session cookie requests GET /v1/audit/queries?limit=20"
+    then_authed:
+      - "the read-only response lists recent query_audit_log rows with the five columns server_id, client_id, status, full_request, and full_response"
+      - "the default and requested limit of 20 is honoured"
+    when_inspect:
+      - "an authorised caller requests GET /v1/audit/queries/:serverId for a completed turn"
+    then_inspect:
+      - "the response returns all five audit columns plus the hydrated Token Island for that server_id"
+      - "full_request remains the verbatim raw query"
+      - "full_response is full text or a filename-only artifact name, never a binary blob"
+      - "zero secrets appear in the inspection payload"
+    when_cutover:
+      - "the feature flag in abby-edge/server.js is enabled for side-by-side live verification"
+    then_cutover:
+      - "the raw-first Token Island path runs beside the legacy memory path"
+      - "the legacy memory path is retired only after live verification"
+      - "D-051 remains in force: zero tables or grids in docs, logs, and any later /ARC01 surface"
+      - "zero new npm dependencies are added"
+      - "British English copy is used throughout"
