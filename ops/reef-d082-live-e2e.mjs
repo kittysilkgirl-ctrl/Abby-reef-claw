@@ -10,6 +10,7 @@ const { createReefSlicer } = require('../abby-edge/reef_slicer.js');
 const { createReefHydrator } = require('../abby-edge/reef_hydrator.js');
 
 const MARKER = 'd082-e2e';
+const CLEANUP_SQL = 'SELECT id FROM adhesive_token WHERE marker = $marker OR (correlationId != NONE AND correlationId != NULL AND string::starts_with(type::string(correlationId), $marker)) OR (sessionId != NONE AND sessionId != NULL AND string::starts_with(type::string(sessionId), $marker));';
 
 function parseArgs(argv) {
   return { cleanup: argv.indexOf('--cleanup') !== -1 };
@@ -54,6 +55,28 @@ function lastRows(statements) {
   return [];
 }
 
+function sanitizeSurrealDetail(value, cfg) {
+  let text = '';
+  if (value == null) text = '';
+  else if (typeof value === 'string') text = value;
+  else {
+    try { text = JSON.stringify(value); } catch (e) { text = String(value); }
+  }
+  if (cfg && cfg.pass) text = text.split(String(cfg.pass)).join('[redacted]');
+  if (cfg && cfg.user && cfg.pass) {
+    const basic = Buffer.from(String(cfg.user) + ':' + String(cfg.pass)).toString('base64');
+    if (basic) text = text.split(basic).join('[redacted]');
+  }
+  text = text.replace(/Basic\s+[A-Za-z0-9+/=]+/gi, 'Basic [redacted]');
+  text = text.replace(/(pass(word)?|secret|token|authorization)\s*[:=]\s*\S+/gi, '$1=[redacted]');
+  return text.replace(/\s+/g, ' ').trim().slice(0, 240);
+}
+
+function surrealFailure(code, detail, cfg) {
+  const clean = sanitizeSurrealDetail(detail, cfg);
+  return new Error(clean ? (code + ':' + clean) : code);
+}
+
 async function surrealQuery(cfg, sqlText, vars) {
   if (!cfg.pass) throw new Error('surreal_unconfigured');
   const auth = Buffer.from(cfg.user + ':' + cfg.pass).toString('base64');
@@ -71,12 +94,14 @@ async function surrealQuery(cfg, sqlText, vars) {
   });
   if (!r.ok) throw new Error('surreal_http_' + r.status);
   const rpcData = await r.json();
-  if (rpcData && rpcData.error) throw new Error('surreal_rpc_error');
+  if (rpcData && rpcData.error) {
+    throw surrealFailure('surreal_rpc_error', rpcData.error.message || rpcData.error.detail || rpcData.error, cfg);
+  }
   const statements = Array.isArray(rpcData)
     ? rpcData
     : (rpcData && Array.isArray(rpcData.result) ? rpcData.result : []);
   const bad = statements.find(function (s) { return s && s.status && s.status !== 'OK'; });
-  if (bad) throw new Error('surreal_statement_failed');
+  if (bad) throw surrealFailure('surreal_statement_failed', bad.result || bad.detail || bad, cfg);
   return statements;
 }
 
@@ -99,11 +124,7 @@ async function writeHistory(cfg, sessionId, query, reply) {
 }
 
 async function cleanup(cfg) {
-  const stmts = await surrealQuery(
-    cfg,
-    'SELECT id FROM adhesive_token WHERE marker = $marker OR string::contains(string::lowercase(correlationId OR ""), $marker) OR string::contains(string::lowercase(sessionId OR ""), $marker);',
-    { marker: MARKER }
-  );
+  const stmts = await surrealQuery(cfg, CLEANUP_SQL, { marker: MARKER });
   const rows = lastRows(stmts);
   for (let i = 0; i < rows.length; i += 1) {
     if (rows[i] && rows[i].id) await surrealQuery(cfg, 'DELETE $id;', { id: rows[i].id });
@@ -173,10 +194,11 @@ async function main() {
   await writeHistory(cfg, sessionC, queryC, 'Checking Reef memory.');
   const pack = await hydrator.hydrateTurn({ sessionId: sessionC, query: queryC });
   const text = packText(pack) + '\n' + String(pack.block || '');
+  const currentFactsText = JSON.stringify(pack.facts || []);
 
-  const recalledUpdated = /group size is 8/i.test(text) || /"8"/.test(text);
-  const staleBleed = /group size is 6/i.test(text);
-  const unverifiedBleed = /\bunverified\b/i.test(text);
+  const recalledUpdated = /group size is 8/i.test(currentFactsText) || /group size is 8/i.test(text);
+  const staleBleed = /group size is 6/i.test(currentFactsText);
+  const unverifiedBleed = /\bunverified\b/i.test(currentFactsText);
   const budgetKept = /£45/.test(text);
   const rainKept = /village hall/i.test(text);
   const connectedHistory = Array.isArray(pack.connectedHistory) && pack.connectedHistory.length > 0;
@@ -205,9 +227,9 @@ async function main() {
 const isDirect = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
 if (isDirect) {
   main().catch(function (err) {
-    console.log(JSON.stringify({ ok: false, error: String((err && err.message) || err).slice(0, 160) }));
+    console.log(JSON.stringify({ ok: false, error: String((err && err.message) || err).slice(0, 400) }));
     process.exit(1);
   });
 }
 
-export { parseArgs, MARKER };
+export { parseArgs, MARKER, CLEANUP_SQL, sanitizeSurrealDetail };

@@ -1,5 +1,7 @@
 'use strict';
 
+const fs = require('node:fs');
+const path = require('node:path');
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const {
@@ -360,5 +362,88 @@ describe('D-084 hygiene script logic', function () {
     assert.ok(plan.deleteIds.indexOf('adhesive_token:seed1') === -1);
     assert.strictEqual(hygiene.parseArgs(['--dry-run']).dryRun, true);
     assert.strictEqual(hygiene.BACKUP_PATH, '/tmp/reef-backup-pre-d082.json');
+  });
+
+  it('passes cfg to every hygiene surrealQuery call including seed UPDATE, indexes, and REBUILD INDEX', function () {
+    const src = fs.readFileSync(path.join(__dirname, '../ops/reef-d082-hygiene.mjs'), 'utf8');
+    const calls = [];
+    const re = /surrealQuery\s*\(/g;
+    let match;
+    while ((match = re.exec(src))) {
+      const start = match.index;
+      const before = src.slice(Math.max(0, start - 24), start);
+      if (/function\s+$/.test(before) || /async function\s+$/.test(before)) continue;
+      const after = src.slice(start + match[0].length).replace(/^\s+/, '');
+      calls.push(after.slice(0, 80));
+      assert.ok(/^cfg\b/.test(after), 'surrealQuery call must pass cfg first: ' + after.slice(0, 80));
+    }
+    assert.ok(calls.length >= 5);
+    assert.ok(src.indexOf('UPDATE $id SET gravity = $gravity, status = $status, superseded = $superseded;') !== -1);
+    assert.ok(src.indexOf('DEFINE INDEX IF NOT EXISTS idx_subject_key') !== -1);
+    assert.ok(src.indexOf('REBUILD INDEX idx_reef_ft ON adhesive_token;') !== -1);
+    assert.ok(src.indexOf("await surrealQuery(\n        'UPDATE $id SET") === -1);
+  });
+
+  it('never overwrites an existing pre-d082 backup and writes a timestamped sibling on re-run', async function () {
+    const hygiene = await import('../ops/reef-d082-hygiene.mjs');
+    const primary = hygiene.BACKUP_PATH;
+    const existed = fs.existsSync(primary);
+    const original = existed ? fs.readFileSync(primary) : null;
+    const marker = Buffer.from(JSON.stringify({ marker: 'preserve-pre-d082', at: Date.now() }));
+    fs.writeFileSync(primary, marker);
+    try {
+      const dry = hygiene.resolveBackupTarget({ dryRun: true, writeBackup: false, now: '2026-12-28T16:00:00.000Z' });
+      assert.strictEqual(dry.path, primary);
+      assert.strictEqual(dry.write, false);
+      assert.strictEqual(dry.preserved, true);
+      assert.deepStrictEqual(fs.readFileSync(primary), marker);
+
+      const live = hygiene.resolveBackupTarget({ dryRun: false, writeBackup: false, now: '2026-12-28T16:00:00.000Z' });
+      assert.strictEqual(live.write, true);
+      assert.strictEqual(live.preserved, true);
+      assert.strictEqual(live.sibling, true);
+      assert.ok(live.path.indexOf('/tmp/reef-backup-pre-d082.') === 0);
+      assert.ok(live.path.indexOf(primary) !== 0 || live.path !== primary);
+      assert.notStrictEqual(live.path, primary);
+      fs.writeFileSync(live.path, JSON.stringify({ sibling: true }));
+      assert.deepStrictEqual(fs.readFileSync(primary), marker);
+
+      const forcedDry = hygiene.resolveBackupTarget({ dryRun: true, writeBackup: true, now: '2026-12-28T16:00:01.000Z' });
+      assert.strictEqual(forcedDry.write, true);
+      assert.notStrictEqual(forcedDry.path, primary);
+      assert.deepStrictEqual(fs.readFileSync(primary), marker);
+    } finally {
+      if (existed) fs.writeFileSync(primary, original);
+      else fs.unlinkSync(primary);
+      const sibling = '/tmp/reef-backup-pre-d082.2026-12-28T16-00-00-000Z.json';
+      if (fs.existsSync(sibling)) fs.unlinkSync(sibling);
+    }
+  });
+});
+
+describe('D-084 live E2E SurrealQL compatibility', function () {
+  it('keeps cleanup and E2E SurrealQL free of invalid OR empty-string coalescing', async function () {
+    const live = await import('../ops/reef-d082-live-e2e.mjs');
+    const files = [
+      path.join(__dirname, '../ops/reef-d082-live-e2e.mjs'),
+      path.join(__dirname, '../ops/reef-d082-hygiene.mjs'),
+      path.join(__dirname, 'reef_slicer.js'),
+      path.join(__dirname, 'reef_hydrator.js')
+    ];
+    files.forEach(function (file) {
+      const src = fs.readFileSync(file, 'utf8');
+      assert.strictEqual(/OR\s*""/.test(src), false, file + ' contains OR ""');
+      assert.strictEqual(/OR\s*''/.test(src), false, file + " contains OR ''");
+    });
+    assert.ok(live.CLEANUP_SQL.indexOf('correlationId != NONE') !== -1);
+    assert.ok(live.CLEANUP_SQL.indexOf('string::starts_with(type::string(correlationId)') !== -1);
+    assert.ok(live.CLEANUP_SQL.indexOf('sessionId != NONE') !== -1);
+    const e2eSrc = fs.readFileSync(path.join(__dirname, '../ops/reef-d082-live-e2e.mjs'), 'utf8');
+    const hygieneSrc = fs.readFileSync(path.join(__dirname, '../ops/reef-d082-hygiene.mjs'), 'utf8');
+    assert.ok(e2eSrc.indexOf('JSON.stringify(pack.facts || [])') !== -1);
+    assert.ok(e2eSrc.indexOf('surreal_statement_failed') !== -1);
+    assert.ok(e2eSrc.indexOf('bad.result || bad.detail') !== -1);
+    assert.ok(hygieneSrc.indexOf('surreal_statement_failed') !== -1);
+    assert.ok(hygieneSrc.indexOf('bad.result || bad.detail') !== -1);
   });
 });
