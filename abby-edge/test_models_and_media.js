@@ -187,7 +187,7 @@ describe('D-067 per-query models, Grok image options, Grok video, and /ARC01 UI'
     const health = await (await fetch(baseUrl + '/health', {
       headers: { Authorization: 'Bearer ' + TOKEN }
     })).json();
-    assert.strictEqual(health.version, 'd070');
+    assert.strictEqual(health.version, 'd071');
     assert.ok(health.models);
     assert.strictEqual(health.models.defaults.gemini, 'gemini-3.8-flash');
     assert.strictEqual(health.models.defaults.grok, 'grok-4.3');
@@ -252,7 +252,7 @@ describe('D-067 per-query models, Grok image options, Grok video, and /ARC01 UI'
     assert.strictEqual(badJson.error, 'invalid_model_id');
   });
 
-  it('forwards validated Grok image options and retries after 400/422 optional-field rejection', async function () {
+  it('returns HTTP 410 on deprecated Grok image routes and never calls xAI', async function () {
     imageCalls.length = 0;
     const img = await fetch(baseUrl + '/v1/images/grok', {
       method: 'POST',
@@ -260,96 +260,26 @@ describe('D-067 per-query models, Grok image options, Grok video, and /ARC01 UI'
       body: JSON.stringify({
         correlationId: 'd067-img-1',
         prompt: 'Oxford cobbles at dusk',
-        model: 'grok-2-image-1212',
-        n: 3,
-        aspect_ratio: '16:9',
-        resolution: '2k',
-        response_format: 'url',
-        quality: 'hd',
-        style: 'vivid'
+        model: 'grok-2-image-1212'
       })
     });
-    assert.strictEqual(img.status, 200);
+    assert.strictEqual(img.status, 410);
     const imgJson = await img.json();
-    assert.strictEqual(imgJson.ok, true);
-    assert.strictEqual(imgJson.model, 'grok-2-image-1212');
-    assert.strictEqual(imgJson.url, 'https://imgen.x.ai/renders/abby-d067-test.jpg');
-    assert.strictEqual(imageCalls.length, 1);
-    assert.strictEqual(imageCalls[0].model, 'grok-2-image-1212');
-    assert.strictEqual(imageCalls[0].n, 3);
-    assert.strictEqual(imageCalls[0].aspect_ratio, '16:9');
-    assert.strictEqual(imageCalls[0].resolution, '2k');
-    assert.strictEqual(imageCalls[0].response_format, 'url');
-    assert.strictEqual(imageCalls[0].quality, 'hd');
-    assert.strictEqual(imageCalls[0].style, 'vivid');
-
-    imageCalls.length = 0;
-    imageRejectOptionalOnce = true;
-    const retry = await fetch(baseUrl + '/v1/images/grok', {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        correlationId: 'd067-img-retry',
-        prompt: 'Retry without optional fields',
-        quality: 'high',
-        style: 'natural'
-      })
-    });
-    assert.strictEqual(retry.status, 200);
-    const retryJson = await retry.json();
-    assert.strictEqual(retryJson.ok, true);
-    assert.strictEqual(retryJson.strippedOptional, true);
-    assert.strictEqual(imageCalls.length, 2);
-    assert.strictEqual(imageCalls[0].quality, 'high');
-    assert.strictEqual(imageCalls[0].style, 'natural');
-    assert.strictEqual(imageCalls[1].quality, undefined);
-    assert.strictEqual(imageCalls[1].style, undefined);
-
-    const badN = await fetch(baseUrl + '/v1/images/grok', {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        correlationId: 'd067-img-n',
-        prompt: 'Clamp count',
-        n: 99
-      })
-    });
-    assert.strictEqual(badN.status, 200);
-    assert.strictEqual(imageCalls[imageCalls.length - 1].n, 10);
+    assert.strictEqual(imgJson.error, 'grok_media_deprecated');
+    assert.ok(String(imgJson.successor || '').indexOf('/api/render/') !== -1);
+    assert.strictEqual(imageCalls.length, 0);
   });
 
-  it('persists Grok video config, applies sub-agent profile, polls status, and enforces auth/CSRF', async function () {
+  it('returns HTTP 410 on deprecated Grok video routes and still enforces auth/CSRF', async function () {
     const unauth = await fetch(baseUrl + '/v1/grok/video/config');
     assert.strictEqual(unauth.status, 401);
 
     const saved = await fetch(baseUrl + '/v1/grok/video/config', {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: 'grok-imagine-video',
-        defaultDurationSec: 6,
-        defaultAspectRatio: '9:16',
-        defaultResolution: '720p',
-        subAgentRole: 'Night continuity director',
-        botSystemPrompt: 'Keep the camera calm and the subject readable.',
-        motionGuidance: 'Slow push-in only.',
-        autoSaveToDrive: false,
-        filenamePrefix: 'reef-cut'
-      })
+      body: JSON.stringify({ model: 'grok-imagine-video' })
     });
-    assert.strictEqual(saved.status, 200);
-    const savedJson = await saved.json();
-    assert.strictEqual(savedJson.ok, true);
-    assert.strictEqual(savedJson.config.defaultDurationSec, 6);
-    assert.strictEqual(savedJson.config.defaultAspectRatio, '9:16');
-    assert.strictEqual(savedJson.config.filenamePrefix.indexOf('v1-'), 0);
-    assert.ok(fs.existsSync(configFile));
-
-    const loaded = await (await fetch(baseUrl + '/v1/grok/video/config', {
-      headers: { Authorization: 'Bearer ' + TOKEN }
-    })).json();
-    assert.strictEqual(loaded.config.subAgentRole, 'Night continuity director');
-    assert.strictEqual(loaded.config.defaultResolution, '720p');
+    assert.strictEqual(saved.status, 410);
 
     videoCalls.length = 0;
     const gen = await fetch(baseUrl + '/v1/grok/video/generate', {
@@ -357,42 +287,19 @@ describe('D-067 per-query models, Grok image options, Grok video, and /ARC01 UI'
       headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         correlationId: 'd067-vid-1',
-        prompt: 'A paper boat on the Isis at dusk',
-        subAgentProfile: true
+        prompt: 'A paper boat on the Isis at dusk'
       })
     });
-    assert.strictEqual(gen.status, 200);
+    assert.strictEqual(gen.status, 410);
     assert.strictEqual(gen.headers.get('cache-control'), 'no-store');
     const genJson = await gen.json();
-    assert.strictEqual(genJson.requestId, 'vidreq_d067_001');
-    assert.strictEqual(genJson.status, 'pending');
-    assert.strictEqual(genJson.model, 'grok-imagine-video');
-    assert.ok(genJson.appliedConfig);
-    assert.strictEqual(genJson.appliedConfig.subAgentApplied, true);
-    assert.strictEqual(videoCalls.length, 1);
-    assert.ok(String(videoCalls[0].prompt).indexOf('Night continuity director') !== -1);
-    assert.ok(String(videoCalls[0].prompt).indexOf('Slow push-in only.') !== -1);
-    assert.strictEqual(videoCalls[0].duration, 6);
-    assert.strictEqual(videoCalls[0].aspect_ratio, '9:16');
-    assert.strictEqual(videoCalls[0].resolution, '720p');
-    assert.ok(historyDocs.some(function (doc) { return doc.route === 'grok_video'; }));
+    assert.strictEqual(genJson.error, 'grok_media_deprecated');
+    assert.strictEqual(videoCalls.length, 0);
 
     const poll = await fetch(baseUrl + '/v1/grok/video/status/vidreq_d067_001', {
       headers: { Authorization: 'Bearer ' + TOKEN }
     });
-    assert.strictEqual(poll.status, 200);
-    assert.strictEqual(poll.headers.get('cache-control'), 'no-store');
-    const pollJson = await poll.json();
-    assert.strictEqual(pollJson.requestId, 'vidreq_d067_001');
-    assert.strictEqual(pollJson.status, 'done');
-    assert.strictEqual(pollJson.videoUrl, 'https://vidgen.x.ai/renders/abby-d067.mp4');
-    assert.strictEqual(pollJson.duration, 8);
-    assert.strictEqual(pollJson.model, 'grok-imagine-video');
-
-    const badId = await fetch(baseUrl + '/v1/grok/video/status/' + encodeURIComponent('bad id!'), {
-      headers: { Authorization: 'Bearer ' + TOKEN }
-    });
-    assert.strictEqual(badId.status, 400);
+    assert.strictEqual(poll.status, 410);
 
     const minted = await fetch(baseUrl + '/v1/console/session', {
       method: 'POST',
@@ -415,7 +322,7 @@ describe('D-067 per-query models, Grok image options, Grok video, and /ARC01 UI'
     assert.strictEqual(csrfJson.error, 'csrf_rejected');
   });
 
-  it('renders /ARC01 model pickers, en-GB voice hook, Grok media controls, and D-051 compliance', function () {
+  it('renders /ARC01 model pickers, en-GB voice hook, Studio / Render controls, and D-051 compliance', function () {
     const html = buildConsoleHtml({ mountPrefix: '', manifestHref: '/ARC01/manifest.json' });
     const uiSrc = fs.readFileSync(path.join(__dirname, 'console_ui.js'), 'utf8');
     assert.ok(html.indexOf('id="modelsBar"') !== -1);
@@ -431,21 +338,16 @@ describe('D-067 per-query models, Grok image options, Grok video, and /ARC01 UI'
     assert.ok(html.indexOf('continuous = true') !== -1);
     assert.ok(html.indexOf('Mic / Voice') !== -1);
     assert.ok(html.indexOf('Listening...') !== -1);
-    assert.ok(html.indexOf('id="imgQuality"') !== -1);
-    assert.ok(html.indexOf('id="imgStyle"') !== -1);
-    assert.ok(html.indexOf('id="imgResolution"') !== -1);
-    assert.ok(html.indexOf('id="btnGenerateVideo"') !== -1);
-    assert.ok(html.indexOf('id="btnPollVideo"') !== -1);
-    assert.ok(html.indexOf('id="btnSaveVideoConfig"') !== -1);
-    assert.ok(html.indexOf('id="btnVideoCleanReset"') !== -1);
-    assert.ok(html.indexOf('New / Clean Reset') !== -1);
-    assert.ok(html.indexOf('id="btnVideoRegenFresh"') !== -1);
-    assert.ok(html.indexOf('Regenerate Fresh') !== -1);
-    assert.ok(html.indexOf('videoGenSeq') !== -1);
-    assert.ok(html.indexOf('isStaleVideoJob') !== -1);
-    assert.ok(html.indexOf('cancelVideoPoll') !== -1);
-    assert.ok(html.indexOf('cacheBustVideoUrl') !== -1);
-    assert.ok(html.indexOf('Save Config') !== -1);
+    assert.ok(html.indexOf('Studio / Render') !== -1);
+    assert.ok(html.indexOf('id="btnStudioSend"') !== -1);
+    assert.ok(html.indexOf('Send to Render Box') !== -1);
+    assert.ok(html.indexOf('Re-roll Seed') !== -1);
+    assert.ok(html.indexOf('Lock Seed &amp; Render Master') !== -1);
+    assert.ok(html.indexOf('id="btnStudioHalt"') !== -1);
+    assert.ok(html.indexOf('playsinline') !== -1);
+    assert.ok(html.indexOf('id="imageCard"') === -1);
+    assert.ok(html.indexOf('id="videoCard"') === -1);
+    assert.ok(html.indexOf('id="btnGenerateVideo"') === -1);
     assert.ok(html.indexOf('<table') === -1);
     assert.ok(html.indexOf('display:grid') === -1 && html.indexOf('display: grid') === -1);
     assert.ok(html.indexOf('display:inline-grid') === -1 && html.indexOf('display: inline-grid') === -1);
@@ -454,78 +356,5 @@ describe('D-067 per-query models, Grok image options, Grok video, and /ARC01 UI'
     assert.ok(!/\|[-: ]+\|/.test(uiSrc));
     assert.ok(html.indexOf('min-height:var(--tap)') !== -1);
     assert.ok(html.indexOf('#0B0E14') !== -1);
-    assert.ok(html.indexOf('min-height:var(--tap)') !== -1);
-  });
-
-  it('sets Cache-Control no-store and issues a fresh requestId when the prompt is edited', async function () {
-    videoCalls.length = 0;
-    const first = await fetch(baseUrl + '/v1/grok/video/generate', {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        correlationId: 'd070-vid-a',
-        prompt: 'A paper boat on the Isis at dusk',
-        requestId: 'vidreq_should_not_reuse'
-      })
-    });
-    assert.strictEqual(first.status, 200);
-    assert.strictEqual(first.headers.get('cache-control'), 'no-store');
-    const firstJson = await first.json();
-    assert.ok(firstJson.requestId);
-    assert.notStrictEqual(firstJson.requestId, 'vidreq_should_not_reuse');
-
-    const second = await fetch(baseUrl + '/v1/grok/video/generate', {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        correlationId: 'd070-vid-b',
-        prompt: 'A heron lifting off the Isis at dawn',
-        requestId: firstJson.requestId
-      })
-    });
-    assert.strictEqual(second.status, 200);
-    assert.strictEqual(second.headers.get('cache-control'), 'no-store');
-    const secondJson = await second.json();
-    assert.ok(secondJson.requestId);
-    assert.notStrictEqual(secondJson.requestId, firstJson.requestId);
-    assert.strictEqual(videoCalls.length, 2);
-    assert.ok(String(videoCalls[0].prompt).indexOf('paper boat') !== -1);
-    assert.ok(String(videoCalls[1].prompt).indexOf('heron lifting off') !== -1);
-    assert.notStrictEqual(videoCalls[0].prompt, videoCalls[1].prompt);
-
-    const statusA = await fetch(baseUrl + '/v1/grok/video/status/' + encodeURIComponent(firstJson.requestId) + '?_ts=1&seq=1', {
-      headers: { Authorization: 'Bearer ' + TOKEN }
-    });
-    const statusB = await fetch(baseUrl + '/v1/grok/video/status/' + encodeURIComponent(secondJson.requestId) + '?_ts=2&seq=2', {
-      headers: { Authorization: 'Bearer ' + TOKEN }
-    });
-    assert.strictEqual(statusA.status, 200);
-    assert.strictEqual(statusB.status, 200);
-    assert.strictEqual(statusA.headers.get('cache-control'), 'no-store');
-    assert.strictEqual(statusB.headers.get('cache-control'), 'no-store');
-    const statusAJson = await statusA.json();
-    const statusBJson = await statusB.json();
-    assert.strictEqual(statusAJson.requestId, firstJson.requestId);
-    assert.strictEqual(statusBJson.requestId, secondJson.requestId);
-    assert.notStrictEqual(statusAJson.videoUrl, statusBJson.videoUrl);
-  });
-
-  it('renders /ARC01 clean video reset controls with a stale-poll guard and D-051 compliance', function () {
-    const html = buildConsoleHtml({ mountPrefix: '', manifestHref: '/ARC01/manifest.json' });
-    const uiSrc = fs.readFileSync(path.join(__dirname, 'console_ui.js'), 'utf8');
-    assert.ok(html.indexOf('id="btnVideoCleanReset"') !== -1);
-    assert.ok(html.indexOf('New / Clean Reset') !== -1);
-    assert.ok(html.indexOf('id="vidPrompt"') !== -1);
-    assert.ok(html.indexOf('id="vidPlayer"') !== -1);
-    assert.ok(html.indexOf('videoGenSeq') !== -1);
-    assert.ok(html.indexOf('isStaleVideoJob') !== -1);
-    assert.ok(html.indexOf('beginFreshVideoJob') !== -1);
-    assert.ok(html.indexOf('cache: "no-store"') !== -1);
-    assert.ok(html.indexOf('<table') === -1);
-    assert.ok(html.indexOf('display:grid') === -1 && html.indexOf('display: grid') === -1);
-    assert.ok(html.indexOf('display:inline-grid') === -1 && html.indexOf('display: inline-grid') === -1);
-    assert.ok(uiSrc.indexOf('<table') === -1);
-    assert.ok(uiSrc.indexOf('display:grid') === -1 && uiSrc.indexOf('display: grid') === -1);
-    assert.ok(!/\|[-: ]+\|/.test(uiSrc));
   });
 });

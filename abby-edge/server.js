@@ -56,6 +56,12 @@ const {
 const {
   createPromptBuilder
 } = require('./prompt_builder.js');
+const {
+  createPromptAssist
+} = require('./prompt_assist.js');
+const {
+  createComfyRender
+} = require('./comfy_render.js');
 
 const STOP_WORDS = new Set([
   'about', 'after', 'again', 'against', 'also', 'because', 'been', 'before', 'being', 'between', 'both',
@@ -609,6 +615,9 @@ function buildConfig(env, overrides) {
       ? o.grokVideoConfigFile
       : (e.ABBY_GROK_VIDEO_CONFIG_FILE || '/var/lib/abby-reef/grok-video-config.json'),
     grokVideoTimeoutMs: o.grokVideoTimeoutMs || Number(e.ABBY_GROK_VIDEO_TIMEOUT_MS || 60000),
+    comfyRenderUrl: o.comfyRenderUrl !== undefined ? o.comfyRenderUrl : (e.COMFY_RENDER_URL || ''),
+    promptAssistTimeoutMs: o.promptAssistTimeoutMs || Number(e.ABBY_PROMPT_ASSIST_TIMEOUT_MS || 30000),
+    maxRenderBody: o.maxRenderBody || (16 * 1024 * 1024),
     surrealRpcUrl: o.surrealRpcUrl || ('http://' + surrealBind + '/rpc'),
     surrealNs: o.surrealNs || 'abby_reef',
     surrealDb: o.surrealDb || 'reef',
@@ -1990,6 +1999,36 @@ function createEdgeApp(overrides) {
     fetchFn: cfg.grokBotFetch || fetch
   });
 
+  const promptAssist = createPromptAssist({
+    cfg: cfg,
+    invokeQwenRaw: invokeQwenRaw,
+    isQwenCircuitOpen: function () { return cfg.nowFn() < qwenCircuit.openUntil; }
+  });
+
+  const comfyRender = (overrides && overrides.comfyRender) || createComfyRender({
+    cfg: cfg,
+    fetchFn: cfg.comfyFetch || fetch
+  });
+
+  function sendGrokMediaGone(res, correlationId, startedAt, routeName) {
+    sendJson(res, 410, {
+      ok: false,
+      error: 'grok_media_deprecated',
+      message: 'Grok image and video generation is deprecated. Use /abby-edge/api/render/* on the self-hosted Wan 2.2 studio.',
+      successor: '/abby-edge/api/render/command'
+    }, correlationId || '', startedAt, { route: routeName || 'grok_media_deprecated' });
+  }
+
+  function matchRenderPath(cleanPath) {
+    if (cleanPath === '/api/render/status') return { kind: 'status' };
+    if (cleanPath === '/api/render/prompt-assist') return { kind: 'assist' };
+    if (cleanPath === '/api/render/command') return { kind: 'command' };
+    if (cleanPath === '/api/render/media') return { kind: 'media' };
+    const job = String(cleanPath || '').match(/^\/api\/render\/jobs\/([^/]+)$/);
+    if (job) return { kind: 'job', promptId: decodeURIComponent(job[1] || '') };
+    return null;
+  }
+
   function handleSseEvents(req, res, url, startedAt) {
     if (sseInFlight >= cfg.maxSseClients) {
       sendJson(res, 429, { error: 'too_many_sse_streams', maxSseClients: cfg.maxSseClients }, '', startedAt);
@@ -2096,7 +2135,7 @@ function createEdgeApp(overrides) {
     const now = cfg.nowFn();
     sendJson(res, 200, {
       status: 'ok',
-      version: 'd070',
+      version: 'd071',
       workflows: ['cr'],
       models: buildHealthModels(cfg),
       promptBuilder: promptBuilder.healthSnapshot(),
@@ -2105,13 +2144,18 @@ function createEdgeApp(overrides) {
         allowedProjects: cfg.jiraAllowedProjects.slice()
       },
       grokImage: {
-        configured: grokImageService.isConfigured(),
-        defaultModel: grokImageService.defaultModel
+        deprecated: true,
+        configured: false,
+        successor: '/abby-edge/api/render/command'
       },
       grokVideo: {
-        configured: grokVideoService.isConfigured(),
-        defaultModel: grokVideoService.defaultModel,
-        persistMode: grokVideoService.getPersistMode()
+        deprecated: true,
+        configured: false,
+        successor: '/abby-edge/api/render/command'
+      },
+      comfyRender: {
+        configured: Boolean(cfg.comfyRenderUrl),
+        successor: '/abby-edge/api/render/status'
       },
       driveAssetSink: {
         adapterMode: driveSink.adapterMode,
@@ -2577,6 +2621,16 @@ function createEdgeApp(overrides) {
       return;
     }
 
+    if ((cleanPath === '/v1/images/grok' || cleanPath === '/images/grok') && req.method === 'POST') {
+      const gate = authoriseRequest(req, true);
+      if (!gate.ok) {
+        sendJson(res, gate.status, { error: gate.error }, '', startedAt);
+        return;
+      }
+      sendGrokMediaGone(res, '', startedAt, 'images_grok_deprecated');
+      return;
+    }
+
     if (cleanPath === '/v1/grok/video/config' && (req.method === 'GET' || req.method === 'POST' || req.method === 'PUT')) {
       const mutating = req.method !== 'GET';
       const gate = authoriseRequest(req, mutating);
@@ -2584,31 +2638,7 @@ function createEdgeApp(overrides) {
         sendJson(res, gate.status, { error: gate.error }, '', startedAt);
         return;
       }
-      if (req.method === 'GET') {
-        sendJson(res, 200, grokVideoService.getConfig(), '', startedAt, { route: 'grok_video_config_get' });
-        return;
-      }
-      if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
-        sendJson(res, 415, { error: 'json_only' }, '', startedAt);
-        return;
-      }
-      readJsonBody(req, cfg.maxBody).then(function (bodyRes) {
-        if (!bodyRes.ok) {
-          sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
-          return;
-        }
-        try {
-          const saved = grokVideoService.saveConfig(bodyRes.parsed || {});
-          emitSseEvent('grok.video.config.updated', {
-            persistMode: saved.persistMode,
-            persisted: saved.persisted,
-            model: saved.config && saved.config.model
-          });
-          sendJson(res, 200, saved, '', startedAt, { route: 'grok_video_config_save' });
-        } catch (err) {
-          sendGrokVideoError(res, err, '', startedAt, 'grok_video_config_save');
-        }
-      });
+      sendGrokMediaGone(res, '', startedAt, 'grok_video_config_deprecated');
       return;
     }
 
@@ -2619,19 +2649,7 @@ function createEdgeApp(overrides) {
         sendJson(res, gate.status, { error: gate.error }, '', startedAt);
         return;
       }
-      const requestId = decodeURIComponent(videoStatusMatch[1] || '');
-      if (!isValidRequestId(requestId)) {
-        sendJson(res, 400, { ok: false, error: 'gkvideo_request_id_invalid' }, '', startedAt, { route: 'grok_video_status' });
-        return;
-      }
-      const statusCid = (typeof req.headers['x-correlation-id'] === 'string')
-        ? String(req.headers['x-correlation-id']).trim()
-        : '';
-      grokVideoService.pollStatus(requestId, statusCid).then(function (statusBody) {
-        sendJson(res, 200, statusBody, '', startedAt, { route: 'grok_video_status', requestId: requestId });
-      }).catch(function (err) {
-        sendGrokVideoError(res, err, '', startedAt, 'grok_video_status');
-      });
+      sendGrokMediaGone(res, '', startedAt, 'grok_video_status_deprecated');
       return;
     }
 
@@ -2641,76 +2659,102 @@ function createEdgeApp(overrides) {
         sendJson(res, gate.status, { error: gate.error }, '', startedAt);
         return;
       }
-      if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
-        sendJson(res, 415, { error: 'json_only' }, '', startedAt);
+      sendGrokMediaGone(res, '', startedAt, 'grok_video_generate_deprecated');
+      return;
+    }
+
+    const renderMatch = matchRenderPath(cleanPath);
+    if (renderMatch) {
+      const mutating = renderMatch.kind === 'assist' || renderMatch.kind === 'command';
+      const gate = authoriseRequest(req, mutating);
+      if (!gate.ok) {
+        sendJson(res, gate.status, { error: gate.error }, '', startedAt);
         return;
       }
-      if (inFlight >= cfg.maxInflight) {
-        sendJson(res, 429, { error: 'too_many_requests' }, '', startedAt);
+      const hdrCid = (typeof req.headers['x-correlation-id'] === 'string')
+        ? String(req.headers['x-correlation-id']).trim()
+        : '';
+
+      if (renderMatch.kind === 'status' && req.method === 'GET') {
+        comfyRender.getStatus().then(function (statusBody) {
+          sendJson(res, 200, statusBody, hdrCid, startedAt, { route: 'render_status' });
+        }).catch(function () {
+          sendJson(res, 200, { online: false }, hdrCid, startedAt, { route: 'render_status' });
+        });
         return;
       }
-      readJsonBody(req, cfg.maxBody).then(async function (bodyRes) {
-        if (!bodyRes.ok) {
-          sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
-          return;
-        }
-        const parsed = bodyRes.parsed || {};
-        const hdrCid = req.headers['x-correlation-id'];
-        const correlationId = (typeof hdrCid === 'string' && hdrCid.trim())
-          ? hdrCid.trim()
-          : ((typeof parsed.correlationId === 'string' && parsed.correlationId) ? parsed.correlationId : ('gkvideo-' + cfg.nowFn()));
-        if (typeof correlationId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(correlationId)) {
-          sendJson(res, 400, { error: 'correlationId_invalid' }, '', startedAt);
-          return;
-        }
-        inFlight += 1;
-        try {
-          const submitted = await grokVideoService.generateVideo(Object.assign({}, parsed, { correlationId: correlationId }));
-          const branchWrap = [{
-            leg: 'grok_video:' + submitted.model,
-            ok: true,
-            status: submitted.status,
-            timeoutMs: cfg.grokVideoTimeoutMs,
-            durationMs: submitted.durationMs,
-            reply: submitted.requestId,
-            model: submitted.model
-          }];
-          let reef = { committed: false };
-          try {
-            reef = await commitD028Reef(
-              correlationId,
-              'grok_video',
-              'GROK VIDEO [' + submitted.model + ']: ' + String(parsed.prompt || '').slice(0, 1800),
-              branchWrap,
-              submitted.requestId,
-              [],
-              parsed.subjects
-            );
-          } catch (re) {
-            reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
+
+      if (renderMatch.kind === 'job' && req.method === 'GET') {
+        comfyRender.getJob(renderMatch.promptId).then(function (jobBody) {
+          sendJson(res, 200, jobBody, hdrCid, startedAt, { route: 'render_job' });
+        }).catch(function (err) {
+          sendJson(res, err.status || 502, { ok: false, error: String((err && err.message) || 'render_job_failed') }, hdrCid, startedAt, { route: 'render_job' });
+        });
+        return;
+      }
+
+      if (renderMatch.kind === 'media' && req.method === 'GET') {
+        comfyRender.streamMedia(req, res, {
+          filename: url.searchParams.get('filename'),
+          subfolder: url.searchParams.get('subfolder') || '',
+          type: url.searchParams.get('type') || ''
+        }).then(function (streamed) {
+          if (streamed && streamed.ok === false && !res.headersSent) {
+            sendJson(res, streamed.status || 400, { ok: false, error: streamed.error }, hdrCid, startedAt, { route: 'render_media' });
+          } else {
+            logLine(res.statusCode || 200, hdrCid, startedAt, { route: 'render_media' });
           }
-          emitSseEvent('grok.video.submitted', {
-            correlationId: correlationId,
-            requestId: submitted.requestId,
-            model: submitted.model,
-            status: submitted.status,
-            historyId: (reef && reef.historyId) || ''
-          });
-          sendJson(res, 200, {
-            ok: true,
-            correlationId: correlationId,
-            requestId: submitted.requestId,
-            status: submitted.status,
-            model: submitted.model,
-            appliedConfig: submitted.appliedConfig,
-            reef: reef
-          }, correlationId, startedAt, { route: 'grok_video_generate', model: submitted.model });
-        } catch (err) {
-          sendGrokVideoError(res, err, correlationId, startedAt, 'grok_video_generate');
-        } finally {
-          inFlight = Math.max(0, inFlight - 1);
+        }).catch(function (err) {
+          if (!res.headersSent) {
+            sendJson(res, 502, { ok: false, error: String((err && err.message) || 'render_media_failed') }, hdrCid, startedAt, { route: 'render_media' });
+          }
+        });
+        return;
+      }
+
+      if ((renderMatch.kind === 'assist' || renderMatch.kind === 'command') && req.method === 'POST') {
+        if ((req.headers['content-type'] || '').indexOf('application/json') === -1) {
+          sendJson(res, 415, { error: 'json_only' }, '', startedAt);
+          return;
         }
-      });
+        if (inFlight >= cfg.maxInflight) {
+          sendJson(res, 429, { error: 'too_many_requests' }, '', startedAt);
+          return;
+        }
+        const bodyLimit = renderMatch.kind === 'command' ? cfg.maxRenderBody : cfg.maxBody;
+        readJsonBody(req, bodyLimit).then(async function (bodyRes) {
+          if (!bodyRes.ok) {
+            sendJson(res, bodyRes.status, { error: bodyRes.error, maxBytes: bodyRes.maxBytes }, '', startedAt);
+            return;
+          }
+          const parsed = bodyRes.parsed || {};
+          const correlationId = hdrCid
+            || ((typeof parsed.correlationId === 'string' && parsed.correlationId) ? parsed.correlationId : ('render-' + cfg.nowFn()));
+          if (typeof correlationId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(correlationId)) {
+            sendJson(res, 400, { error: 'correlationId_invalid' }, '', startedAt);
+            return;
+          }
+          inFlight += 1;
+          try {
+            if (renderMatch.kind === 'assist') {
+              const assisted = await promptAssist.assist(parsed, correlationId);
+              const status = assisted.ok ? 200 : 400;
+              sendJson(res, status, Object.assign({ correlationId: correlationId }, assisted), correlationId, startedAt, { route: 'render_prompt_assist' });
+              return;
+            }
+            const action = String(parsed.action || '');
+            const result = await comfyRender.runCommand(action, parsed.payload || {}, correlationId);
+            sendJson(res, 200, result, correlationId, startedAt, { route: 'render_command', action: action });
+          } catch (err) {
+            sendJson(res, err.status || 502, { ok: false, error: String((err && err.message) || 'render_command_failed') }, correlationId, startedAt, { route: 'render_command' });
+          } finally {
+            inFlight = Math.max(0, inFlight - 1);
+          }
+        });
+        return;
+      }
+
+      sendJson(res, 405, { error: 'method_not_allowed' }, hdrCid, startedAt, { route: 'render' });
       return;
     }
 
@@ -3329,64 +3373,8 @@ function createEdgeApp(overrides) {
         return;
       }
 
-      // --- GROK IMAGE RENDERING (D-059: returns direct download URL, XAI_API_KEY stays on claw-vm) ---
       if (isGrokImagePost) {
-        inFlight += 1;
-        try {
-          const promptText = typeof parsed.prompt === 'string' ? parsed.prompt.trim() : '';
-          const rendered = await grokImageService.generateImage({
-            correlationId: correlationId,
-            prompt: promptText,
-            aspectRatio: parsed.aspectRatio !== undefined ? parsed.aspectRatio : parsed.aspect_ratio,
-            resolution: parsed.resolution,
-            model: parsed.model,
-            n: parsed.n,
-            response_format: parsed.response_format !== undefined ? parsed.response_format : parsed.responseFormat,
-            quality: parsed.quality,
-            style: parsed.style,
-            saveToDrive: parsed.saveToDrive,
-            filenamePrefix: parsed.filenamePrefix
-          });
-          const urlSha = sha256Hex(rendered.url || rendered.b64_json || '');
-          const ptr = { sha256: urlSha, driveUri: rendered.url || '', mimeType: rendered.mimeType, sourceRoute: 'images_grok' };
-          const branchWrap = [{
-            leg: 'grok_image:' + rendered.model,
-            ok: true,
-            status: 'ok',
-            timeoutMs: cfg.grokImageTimeoutMs,
-            durationMs: rendered.durationMs,
-            reply: rendered.url || ('b64_json:' + String((rendered.b64_json || '').length)),
-            model: rendered.model
-          }];
-          let driveAsset = null;
-          try {
-            driveAsset = await maybeSaveGrokImageToDrive(parsed, rendered, correlationId);
-          } catch (driveErr) {
-            driveAsset = { ok: false, error: String((driveErr && driveErr.message) || 'drive_upload_failed') };
-          }
-          let reef = { committed: false };
-          try {
-            reef = await commitD028Reef(correlationId, 'images_grok', 'GROK IMAGE [' + rendered.model + ']: ' + promptText, branchWrap, rendered.url || 'b64_json', [ptr], parsed.subjects);
-          } catch (re) {
-            reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
-          }
-          emitSseEvent('grok.image.rendered', {
-            correlationId: correlationId,
-            model: rendered.model,
-            aspectRatio: rendered.aspectRatio,
-            urlSha256: urlSha,
-            historyId: (reef && reef.historyId) || ''
-          });
-          sendJson(res, 200, Object.assign({ correlationId: correlationId }, rendered, { reef: reef, driveAsset: driveAsset }), correlationId, startedAt, {
-            route: 'images_grok',
-            model: rendered.model,
-            reefCommitted: Boolean(reef && reef.committed)
-          });
-        } catch (gErr) {
-          sendGrokImageError(res, gErr, correlationId, startedAt);
-        } finally {
-          inFlight = Math.max(0, inFlight - 1);
-        }
+        sendGrokMediaGone(res, correlationId, startedAt, 'images_grok_deprecated');
         return;
       }
 
@@ -3868,7 +3856,7 @@ if (require.main === module) {
   app.server.listen(app.cfg.port, app.cfg.host, function () {
     console.log(JSON.stringify({
       ts: new Date().toISOString(),
-      msg: 'abby-edge listening (d070)',
+      msg: 'abby-edge listening (d071)',
       host: app.cfg.host,
       port: app.cfg.port,
       workflows: ['cr'],

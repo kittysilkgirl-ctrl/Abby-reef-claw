@@ -17,7 +17,7 @@ function consoleSecurityHeaders(extra) {
 function shouldBypassShaper(mode, route) {
   const m = String(mode || '').toUpperCase();
   const r = String(route || '').toLowerCase();
-  return m === 'IMAGE' || m === 'IMAGE / VIDEO' || r === 'images' || r === 'video' || r === '/v1/images/grok' || r === '/v1/grok/video/generate';
+  return m === 'IMAGE' || m === 'IMAGE / VIDEO' || m === 'STUDIO' || r === 'images' || r === 'video' || r === 'studio' || r === '/api/render/command';
 }
 
 function defaultShaperEnabled(mode, route) {
@@ -77,6 +77,8 @@ function buildConsoleHtml(opts) {
     '.warnBanner{border:1px solid #8A6A2A;background:#2A2416;color:var(--warn);border-radius:14px;padding:10px 12px;display:flex;flex-direction:column;gap:8px}\n' +
     'label{display:flex;flex-direction:column;gap:6px;font-size:14px;color:var(--muted)}\n' +
     'input,select,textarea{width:100%;min-height:var(--tap);background:#0F1520;border:1px solid var(--line);border-radius:12px;padding:10px 12px}\n' +
+    'input[type=file]{padding:8px}\n' +
+    'input[type=file]::file-selector-button{min-height:36px;margin-right:10px;border:1px solid var(--line);background:#182131;color:var(--text);border-radius:10px;padding:6px 12px}\n' +
     'textarea{min-height:120px;resize:vertical}\n' +
     '.hidden{display:none !important}\n' +
     '.turn{border-top:1px solid var(--line);padding-top:10px;display:flex;flex-direction:column;gap:8px}\n' +
@@ -167,8 +169,8 @@ function buildConsoleHtml(opts) {
     '</div>\n' +
     '<button type="button" class="primary" id="btnSendGrokBot">Send to Grok Bot</button>\n' +
     '<div class="row">\n' +
-    '<button type="button" id="btnUseGrokImage">Use in Grok Image</button>\n' +
-    '<button type="button" id="btnUseGrokVideo">Use in Grok Video</button>\n' +
+    '<button type="button" id="btnUseStudioImage">Use in Studio as image</button>\n' +
+    '<button type="button" id="btnUseStudioVideo">Use in Studio as T2V</button>\n' +
     '</div>\n' +
     '<p class="status" id="pbStatus"></p>\n' +
     '</section>\n' +
@@ -270,50 +272,30 @@ function buildConsoleHtml(opts) {
     '<label>Drive relative path<input id="crDrivePath" type="text"></label>\n' +
     '<button type="button" class="primary" id="btnSendCr">Run CR workflow</button>\n' +
     '</section>\n' +
-    '<section class="card hidden" id="imageCard">\n' +
-    '<h2>Grok image</h2>\n' +
-    '<p class="muted">Visual prompts go to xAI untouched. The request shaper is hard-bypassed on this route.</p>\n' +
-    '<label>Image model<select id="imgModel"></select></label>\n' +
-    '<label>Custom image model<input id="imgModelCustom" type="text" maxlength="120" autocomplete="off" spellcheck="false"></label>\n' +
-    '<label>Image count (1 to 10)<input id="imgCount" type="number" min="1" max="10" inputmode="numeric" value="1"></label>\n' +
-    '<label>Aspect ratio<select id="imgAspect"><option value="auto">auto</option><option value="1:1">1:1</option><option value="16:9">16:9</option><option value="9:16">9:16</option><option value="4:3">4:3</option><option value="3:4">3:4</option><option value="3:2">3:2</option><option value="2:3">2:3</option><option value="2:1">2:1</option><option value="1:2">1:2</option><option value="19.5:9">19.5:9</option><option value="9:19.5">9:19.5</option><option value="20:9">20:9</option><option value="9:20">9:20</option></select></label>\n' +
-    '<label>Resolution<select id="imgResolution"><option value="1k">1k</option><option value="2k">2k</option></select></label>\n' +
-    '<label>Response format<select id="imgFormat"><option value="url">url</option><option value="b64_json">b64_json</option></select></label>\n' +
-    '<label>Quality<select id="imgQuality"><option value="">Default</option><option value="standard">standard</option><option value="hd">hd</option><option value="high">high</option><option value="medium">medium</option><option value="low">low</option></select></label>\n' +
-    '<label>Style<select id="imgStyle"><option value="">Default</option><option value="natural">natural</option><option value="vivid">vivid</option></select></label>\n' +
-    '<label class="row"><input id="imgSaveToggle" type="checkbox" style="width:auto;min-width:24px;min-height:24px"> Save rendered asset to Drive</label>\n' +
-    '<label>Drive relative path<input id="imgDrivePath" type="text"></label>\n' +
-    '<label>Filename prefix<input id="imgFilenamePrefix" type="text" value="v1-grok-image" maxlength="80"></label>\n' +
-    '</section>\n' +
-    '<section class="card hidden" id="videoCard">\n' +
-    '<h2>Grok video and sub-agent</h2>\n' +
-    '<p class="muted">Video jobs stay on claw-vm. Save the sub-agent defaults, then generate and poll from this phone. New / Clean Reset clears the last job so an edited prompt can start a fresh clip.</p>\n' +
-    '<label>Video prompt<textarea id="vidPrompt" maxlength="4000" placeholder="Describe the clip. This live prompt is sent on every Generate."></textarea></label>\n' +
-    '<label>Video model<select id="vidModel"></select></label>\n' +
-    '<label>Custom video model<input id="vidModelCustom" type="text" maxlength="120" autocomplete="off" spellcheck="false"></label>\n' +
-    '<label>Duration seconds (1 to 15)<input id="vidDuration" type="number" min="1" max="15" inputmode="numeric" value="8"></label>\n' +
-    '<label>Aspect ratio<select id="vidAspect"><option value="16:9">16:9</option><option value="9:16">9:16</option><option value="1:1">1:1</option><option value="4:3">4:3</option><option value="3:4">3:4</option><option value="3:2">3:2</option><option value="2:3">2:3</option></select></label>\n' +
-    '<label>Resolution<select id="vidResolution"><option value="480p">480p</option><option value="720p">720p</option></select></label>\n' +
-    '<label>Optional reference image URL<input id="vidImageUrl" type="url" placeholder="https://"></label>\n' +
-    '<label>Sub-agent role<input id="vidRole" type="text" maxlength="160"></label>\n' +
-    '<label>Bot system prompt<textarea id="vidBotPrompt" maxlength="2000"></textarea></label>\n' +
-    '<label>Motion guidance<textarea id="vidMotion" maxlength="800"></textarea></label>\n' +
-    '<label class="row"><input id="vidApplyProfile" type="checkbox" checked style="width:auto;min-width:24px;min-height:24px"> Apply saved sub-agent profile</label>\n' +
-    '<label class="row"><input id="vidSaveToggle" type="checkbox" style="width:auto;min-width:24px;min-height:24px"> Auto-save finished clips to Drive</label>\n' +
-    '<label>Filename prefix<input id="vidFilenamePrefix" type="text" value="v1-grok-video" maxlength="80"></label>\n' +
-    '<label>Last request id<input id="vidRequestId" type="text" maxlength="128" autocomplete="off" spellcheck="false"></label>\n' +
+    '<section class="card hidden" id="studioCard">\n' +
+    '<h2>Studio / Render</h2>\n' +
+    '<p class="badge" id="studioStatusBadge">RENDER BOX OFFLINE</p>\n' +
+    '<p class="caption" id="studioStatusCaption">The private Wan 2.2 box is checked through claw-vm. ComfyUI is never called from this phone.</p>\n' +
+    '<h3>Qwen Prompt Co-Writer</h3>\n' +
+    '<label>Rough scene notes<textarea id="studioIdea" maxlength="8000" placeholder="A paper boat on the Isis at dusk, slow push-in"></textarea></label>\n' +
+    '<button type="button" class="primary" id="btnStudioAssist">Ask Qwen to co-write</button>\n' +
+    '<p class="status" id="studioAssistReply"></p>\n' +
+    '<div class="row" id="studioModePills"></div>\n' +
+    '<div class="row" id="studioPresetPills"></div>\n' +
+    '<label class="hidden" id="studioPhotoWrap">I2V source photo<input id="studioPhoto" type="file" accept="image/*"></label>\n' +
+    '<label>Prompt<textarea id="studioPrompt" maxlength="8000"></textarea></label>\n' +
+    '<label>Negative prompt<textarea id="studioNegative" maxlength="4000"></textarea></label>\n' +
+    '<p class="caption" id="studioCommandCaption">Command card: draft 832x480, 49 frames, 8 steps.</p>\n' +
     '<div class="row">\n' +
-    '<button type="button" class="primary" id="btnSaveVideoConfig">Save Config</button>\n' +
-    '<button type="button" class="primary" id="btnGenerateVideo">Generate Video</button>\n' +
-    '<button type="button" class="primary" id="btnVideoRegenFresh">Regenerate Fresh</button>\n' +
-    '<button type="button" id="btnVideoCleanReset">New / Clean Reset</button>\n' +
-    '<button type="button" id="btnPollVideo">Poll Status</button>\n' +
+    '<button type="button" class="primary" id="btnStudioSend">Send to Render Box</button>\n' +
+    '<button type="button" id="btnStudioReroll">Re-roll Seed</button>\n' +
+    '<button type="button" id="btnStudioMaster">Lock Seed &amp; Render Master</button>\n' +
+    '<button type="button" class="danger" id="btnStudioHalt">Halt</button>\n' +
     '</div>\n' +
-    '<p class="status" id="videoStatus"></p>\n' +
-    '<video class="preview hidden" id="vidPlayer" controls playsinline preload="metadata"></video>\n' +
-    '<a class="citeLink tap hidden" id="vidDownload" rel="noreferrer" target="_blank">Download clip</a>\n' +
-    '<a class="citeLink tap hidden" id="vidDriveLink" rel="noreferrer" target="_blank">Open Drive clip</a>\n' +
-    '<pre class="hidden" id="vidReceipt"></pre>\n' +
+    '<p class="status" id="studioJobStatus"></p>\n' +
+    '<img class="preview hidden" id="studioImagePreview" alt="Rendered still preview">\n' +
+    '<video class="preview hidden" id="studioPlayer" controls playsinline preload="metadata"></video>\n' +
+    '<a class="citeLink tap hidden" id="studioDownload" rel="noreferrer">Download</a>\n' +
     '</section>\n' +
     '<section class="card hidden" id="driveCard">\n' +
     '<h2>Direct Drive upload</h2>\n' +
@@ -396,21 +378,28 @@ function buildConsoleHtml(opts) {
     '    voiceTarget: "composer",\n' +
     '    promptBuilderOpen: false,\n' +
     '    pbMode: "image",\n' +
-    '    pbTarget: "grok-image",\n' +
+    '    pbTarget: "wan-image",\n' +
     '    pbProvider: "qwen",\n' +
     '    pbResult: null,\n' +
     '    videoGenSeq: 0,\n' +
     '    videoPollTimer: null,\n' +
     '    videoActiveRequestId: "",\n' +
-    '    videoPromptSource: "composer"\n' +
+    '    videoPromptSource: "composer",\n' +
+    '    studioMode: "t2v",\n' +
+    '    studioPreset: "draft",\n' +
+    '    studioSeed: null,\n' +
+    '    studioPromptId: "",\n' +
+    '    studioPollTimer: null,\n' +
+    '    studioGenSeq: 0,\n' +
+    '    studioHistory: [],\n' +
+    '    studioImageData: ""\n' +
     '  };\n' +
-    '  var MODES = ["CHAT", "DEV", "DOCS", "RESEARCH", "IMAGE / VIDEO"];\n' +
+    '  var MODES = ["CHAT", "DEV", "DOCS", "RESEARCH", "STUDIO"];\n' +
     '  var ROUTES = [\n' +
     '    { id: "query", label: "Abby /query" },\n' +
     '    { id: "fanout", label: "Fan-out /fanout" },\n' +
     '    { id: "cr", label: "CR workflow" },\n' +
-    '    { id: "images", label: "Grok image" },\n' +
-    '    { id: "video", label: "Grok video" },\n' +
+    '    { id: "studio", label: "Studio / Render" },\n' +
     '    { id: "drive", label: "Drive upload" }\n' +
     '  ];\n' +
     '  var LEGS = ["qwen", "gemini", "grok", "browser"];\n' +
@@ -437,7 +426,7 @@ function buildConsoleHtml(opts) {
     '    return String(raw || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean);\n' +
     '  }\n' +
     '  function shouldBypassShaper() {\n' +
-    '    return state.mode === "IMAGE / VIDEO" || state.route === "images" || state.route === "video";\n' +
+    '    return state.mode === "STUDIO" || state.mode === "IMAGE / VIDEO" || state.route === "studio" || state.route === "images" || state.route === "video";\n' +
     '  }\n' +
     '  function defaultShaperOn() {\n' +
     '    if (shouldBypassShaper()) return false;\n' +
@@ -784,8 +773,8 @@ function buildConsoleHtml(opts) {
     '        }\n' +
     '      }\n' +
     '    });\n' +
-    '    fillModelSelect("imgModel", state.modelPresets.grokImage || [], state.modelDefaults.grokImage);\n' +
-    '    fillModelSelect("vidModel", state.modelPresets.grokVideo || [], state.modelDefaults.grokVideo);\n' +
+    '    if ($("imgModel")) fillModelSelect("imgModel", state.modelPresets.grokImage || [], state.modelDefaults.grokImage);\n' +
+    '    if ($("vidModel")) fillModelSelect("vidModel", state.modelPresets.grokVideo || [], state.modelDefaults.grokVideo);\n' +
     '  }\n' +
     '  function applyHealthModels(models) {\n' +
     '    state.modelDefaults = Object.assign({}, state.modelDefaults, (models && models.defaults) || {});\n' +
@@ -1223,7 +1212,7 @@ function buildConsoleHtml(opts) {
     '    if (state.mode === "DEV") state.route = "fanout";\n' +
     '    if (state.mode === "DOCS") state.route = "fanout";\n' +
     '    if (state.mode === "RESEARCH") state.route = "fanout";\n' +
-    '    if (state.mode === "IMAGE / VIDEO") state.route = "images";\n' +
+    '    if (state.mode === "STUDIO" || state.mode === "IMAGE / VIDEO") state.route = "studio";\n' +
     '    if (state.mode === "CHAT") {\n' +
     '      state.legs = ["qwen", "gemini", "grok"];\n' +
     '      if ($("startUrl") && !$("startUrl").value.trim()) {\n' +
@@ -1239,7 +1228,7 @@ function buildConsoleHtml(opts) {
     '    $("autoShape").disabled = shouldBypassShaper();\n' +
     '    $("btnShapePreview").disabled = shouldBypassShaper();\n' +
     '    $("shaperCaption").textContent = shouldBypassShaper()\n' +
-    '      ? "Shaper hard-bypassed for Grok image prompts."\n' +
+    '      ? "Shaper hard-bypassed for Studio / Render prompts."\n' +
     '      : (defaultShaperOn() ? "Shaper default on for this mode." : "Shaper default off. Raw pass-through for chat.");\n' +
     '    renderChrome();\n' +
     '  }\n' +
@@ -1287,8 +1276,7 @@ function buildConsoleHtml(opts) {
     '    if (jiraOn || pbOn) {\n' +
     '      $("fanoutCard").classList.add("hidden");\n' +
     '      $("crCard").classList.add("hidden");\n' +
-    '      $("imageCard").classList.add("hidden");\n' +
-    '      if ($("videoCard")) $("videoCard").classList.add("hidden");\n' +
+    '      if ($("studioCard")) $("studioCard").classList.add("hidden");\n' +
     '      $("driveCard").classList.add("hidden");\n' +
     '      $("composerCard").classList.add("hidden");\n' +
     '      if ($("ledgerCard")) $("ledgerCard").classList.toggle("hidden", pbOn);\n' +
@@ -1425,21 +1413,24 @@ function buildConsoleHtml(opts) {
     '    ROUTES.forEach(function (r) {\n' +
     '      routeHost.appendChild(pill(r.label, state.route === r.id, function () {\n' +
     '        state.route = r.id;\n' +
-    '        if (r.id === "images" || r.id === "video") state.mode = "IMAGE / VIDEO";\n' +
+    '        if (r.id === "studio") state.mode = "STUDIO";\n' +
+    '        else if (state.mode === "STUDIO") state.mode = "CHAT";\n' +
     '        $("autoShape").checked = defaultShaperOn();\n' +
     '        $("autoShape").disabled = shouldBypassShaper();\n' +
     '        $("btnShapePreview").disabled = shouldBypassShaper();\n' +
+    '        $("shaperCaption").textContent = shouldBypassShaper()\n' +
+    '          ? "Shaper hard-bypassed for Studio / Render prompts."\n' +
+    '          : (defaultShaperOn() ? "Shaper default on for this mode." : "Shaper default off. Raw pass-through for chat.");\n' +
     '        renderChrome();\n' +
     '      }));\n' +
     '    });\n' +
     '    $("fanoutCard").classList.toggle("hidden", state.route !== "fanout");\n' +
     '    $("crCard").classList.toggle("hidden", state.route !== "cr");\n' +
-    '    var showImage = state.route === "images" || (state.mode === "IMAGE / VIDEO" && state.route !== "video");\n' +
-    '    var showVideo = state.route === "video" || state.mode === "IMAGE / VIDEO";\n' +
-    '    $("imageCard").classList.toggle("hidden", !showImage);\n' +
-    '    if ($("videoCard")) $("videoCard").classList.toggle("hidden", !showVideo);\n' +
+    '    var showStudio = state.route === "studio";\n' +
+    '    if ($("studioCard")) $("studioCard").classList.toggle("hidden", !showStudio);\n' +
+    '    if (showStudio) renderStudioChrome();\n' +
     '    $("driveCard").classList.toggle("hidden", state.route !== "drive");\n' +
-    '    $("composerCard").classList.toggle("hidden", state.surface === "jira" || state.route === "drive" || state.route === "cr");\n' +
+    '    $("composerCard").classList.toggle("hidden", state.surface === "jira" || state.route === "drive" || state.route === "cr" || state.route === "studio");\n' +
     '    var legHost = $("legPills");\n' +
     '    legHost.innerHTML = "";\n' +
     '    LEGS.forEach(function (leg) {\n' +
@@ -1821,41 +1812,10 @@ function buildConsoleHtml(opts) {
     '          driveUri: f.json && f.json.driveAsset && f.json.driveAsset.driveUri,\n' +
     '          response: f.json\n' +
     '        });\n' +
-    '      } else if (state.route === "images") {\n' +
-    '        var imgBody = {\n' +
-    '          prompt: raw,\n' +
-    '          model: selectedMediaModel("imgModel", "imgModelCustom", state.modelDefaults.grokImage),\n' +
-    '          n: Number($("imgCount").value || 1),\n' +
-    '          aspectRatio: $("imgAspect").value,\n' +
-    '          resolution: $("imgResolution").value,\n' +
-    '          response_format: $("imgFormat").value,\n' +
-    '          subjects: parseSubjects($("subjects").value),\n' +
-    '          filenamePrefix: $("imgFilenamePrefix").value.trim()\n' +
-    '        };\n' +
-    '        if ($("imgQuality").value) imgBody.quality = $("imgQuality").value;\n' +
-    '        if ($("imgStyle").value) imgBody.style = $("imgStyle").value;\n' +
-    '        if ($("imgSaveToggle").checked) {\n' +
-    '          imgBody.saveToDrive = $("imgDrivePath").value.trim()\n' +
-    '            ? { relativePath: $("imgDrivePath").value.trim(), mimeType: "image/jpeg" }\n' +
-    '            : true;\n' +
-    '        }\n' +
-    '        var im = await postJson("/v1/images/grok", imgBody, true);\n' +
-    '        var previewUrl = im.json && im.json.url;\n' +
-    '        if (!previewUrl && im.json && im.json.b64_json) previewUrl = "data:" + (im.json.mimeType || "image/jpeg") + ";base64," + im.json.b64_json;\n' +
-    '        addTurn("Grok image", (im.json && (im.json.url || im.json.model || im.json.error)) || JSON.stringify(im.json), {\n' +
-    '          correlationId: im.headers["X-Correlation-Id"],\n' +
-    '          clientRequestId: im.headers["X-Client-Request-Id"],\n' +
-    '          historyId: im.json && im.json.reef && im.json.reef.historyId,\n' +
-    '          latencyMs: Date.now() - t0,\n' +
-    '          imageUrl: previewUrl,\n' +
-    '          driveUri: im.json && im.json.driveAsset && im.json.driveAsset.driveUri,\n' +
-    '          response: im.json\n' +
-    '        });\n' +
-    '      } else if (state.route === "video") {\n' +
-    '        if ($("composer") && $("vidPrompt") && state.videoPromptSource !== "vidPrompt") {\n' +
-    '          $("vidPrompt").value = $("composer").value;\n' +
-    '        }\n' +
-    '        await generateVideo();\n' +
+    '      } else if (state.route === "studio") {\n' +
+    '        if ($("studioIdea") && !$("studioIdea").value.trim()) $("studioIdea").value = raw;\n' +
+    '        if ($("studioPrompt") && !$("studioPrompt").value.trim()) $("studioPrompt").value = raw;\n' +
+    '        await sendStudioCommand("render");\n' +
     '      }\n' +
     '      $("sendStatus").textContent = "Turn finished.";\n' +
     '    } catch (err) {\n' +
@@ -1938,6 +1898,210 @@ function buildConsoleHtml(opts) {
     '      response: r.json\n' +
     '    });\n' +
     '  }\n' +
+    '  function studioPresetDims() {\n' +
+    '    if (state.studioMode === "image") {\n' +
+    '      return state.studioPreset === "master"\n' +
+    '        ? { width: 1280, height: 720, frames: 5, steps: 20 }\n' +
+    '        : { width: 832, height: 480, frames: 5, steps: 8 };\n' +
+    '    }\n' +
+    '    return state.studioPreset === "master"\n' +
+    '      ? { width: 1280, height: 720, frames: 81, steps: 20 }\n' +
+    '      : { width: 832, height: 480, frames: 49, steps: 8 };\n' +
+    '  }\n' +
+    '  function renderStudioChrome() {\n' +
+    '    var modeHost = $("studioModePills");\n' +
+    '    if (modeHost) {\n' +
+    '      modeHost.innerHTML = "";\n' +
+    '      [["t2v", "T2V"], ["i2v", "I2V"], ["image", "Image"]].forEach(function (pair) {\n' +
+    '        modeHost.appendChild(pill(pair[1], state.studioMode === pair[0], function () {\n' +
+    '          state.studioMode = pair[0];\n' +
+    '          renderStudioChrome();\n' +
+    '        }));\n' +
+    '      });\n' +
+    '    }\n' +
+    '    var presetHost = $("studioPresetPills");\n' +
+    '    if (presetHost) {\n' +
+    '      presetHost.innerHTML = "";\n' +
+    '      [["draft", "Draft"], ["master", "Master"]].forEach(function (pair) {\n' +
+    '        presetHost.appendChild(pill(pair[1], state.studioPreset === pair[0], function () {\n' +
+    '          state.studioPreset = pair[0];\n' +
+    '          renderStudioChrome();\n' +
+    '        }));\n' +
+    '      });\n' +
+    '    }\n' +
+    '    if ($("studioPhotoWrap")) $("studioPhotoWrap").classList.toggle("hidden", state.studioMode !== "i2v");\n' +
+    '    var dims = studioPresetDims();\n' +
+    '    if ($("studioCommandCaption")) {\n' +
+    '      $("studioCommandCaption").textContent = "Command card: " + state.studioPreset + " " + dims.width + "x" + dims.height + ", " + dims.frames + " frames, " + dims.steps + " steps" + (state.studioSeed !== null ? (", seed " + state.studioSeed) : "") + ".";\n' +
+    '    }\n' +
+    '  }\n' +
+    '  function resetStudioPlayer() {\n' +
+    '    var player = $("studioPlayer");\n' +
+    '    if (player) {\n' +
+    '      try { player.pause(); } catch (e) {}\n' +
+    '      player.removeAttribute("src");\n' +
+    '      try { player.load(); } catch (e2) {}\n' +
+    '      player.classList.add("hidden");\n' +
+    '    }\n' +
+    '    if ($("studioImagePreview")) {\n' +
+    '      $("studioImagePreview").removeAttribute("src");\n' +
+    '      $("studioImagePreview").classList.add("hidden");\n' +
+    '    }\n' +
+    '    if ($("studioDownload")) {\n' +
+    '      $("studioDownload").classList.add("hidden");\n' +
+    '      $("studioDownload").removeAttribute("href");\n' +
+    '    }\n' +
+    '  }\n' +
+    '  function cancelStudioPoll() {\n' +
+    '    if (state.studioPollTimer) {\n' +
+    '      clearTimeout(state.studioPollTimer);\n' +
+    '      state.studioPollTimer = null;\n' +
+    '    }\n' +
+    '  }\n' +
+    '  async function refreshStudioStatus() {\n' +
+    '    var r = await getJson("/api/render/status");\n' +
+    '    var badge = $("studioStatusBadge");\n' +
+    '    var caption = $("studioStatusCaption");\n' +
+    '    if (!badge) return;\n' +
+    '    if (r.json && r.json.online === true) {\n' +
+    '      badge.textContent = "RTX PRO 6000 · ONLINE";\n' +
+    '      if (caption) caption.textContent = (r.json.gpu_name || "RTX PRO 6000") + " · VRAM " + (r.json.vram_free_mb || 0) + " / " + (r.json.vram_total_mb || 0) + " MB free · queue " + (r.json.queue_running || 0) + " running, " + (r.json.queue_pending || 0) + " pending.";\n' +
+    '    } else {\n' +
+    '      badge.textContent = "RENDER BOX OFFLINE";\n' +
+    '      if (caption) caption.textContent = "The Spot render box is off or unreachable. Drafts wait until it is back.";\n' +
+    '    }\n' +
+    '  }\n' +
+    '  function readStudioPhoto() {\n' +
+    '    var input = $("studioPhoto");\n' +
+    '    if (!input || !input.files || !input.files[0]) { state.studioImageData = ""; return; }\n' +
+    '    var file = input.files[0];\n' +
+    '    var reader = new FileReader();\n' +
+    '    reader.onload = function () { state.studioImageData = String(reader.result || ""); };\n' +
+    '    reader.readAsDataURL(file);\n' +
+    '  }\n' +
+    '  async function askStudioAssist() {\n' +
+    '    var idea = ($("studioIdea") && $("studioIdea").value.trim()) || "";\n' +
+    '    if (!idea) {\n' +
+    '      $("studioAssistReply").textContent = "Write a rough scene note first.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("studioAssistReply").textContent = "Qwen is co-writing the Wan prompt.";\n' +
+    '    var r = await postJson("/api/render/prompt-assist", {\n' +
+    '      user_idea: idea,\n' +
+    '      mode: state.studioMode,\n' +
+    '      history: state.studioHistory,\n' +
+    '      current_prompt: $("studioPrompt") ? $("studioPrompt").value.trim() : ""\n' +
+    '    }, true);\n' +
+    '    if (!r.ok) {\n' +
+    '      $("studioAssistReply").textContent = (r.json && (r.json.error || r.json.reply)) || "Prompt Director failed.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    $("studioAssistReply").textContent = (r.json && r.json.reply) || "Prompt ready.";\n' +
+    '    var cmd = r.json && r.json.ready_command;\n' +
+    '    if (cmd) {\n' +
+    '      if ($("studioPrompt") && cmd.prompt) $("studioPrompt").value = cmd.prompt;\n' +
+    '      if ($("studioNegative") && cmd.negative_prompt) $("studioNegative").value = cmd.negative_prompt;\n' +
+    '      if (cmd.preset === "master" || cmd.preset === "draft") state.studioPreset = cmd.preset;\n' +
+    '      if (cmd.mode) state.studioMode = cmd.mode;\n' +
+    '    }\n' +
+    '    state.studioHistory = state.studioHistory.concat([\n' +
+    '      { role: "user", content: idea },\n' +
+    '      { role: "assistant", content: (r.json && r.json.reply) || "" }\n' +
+    '    ]).slice(-12);\n' +
+    '    renderStudioChrome();\n' +
+    '  }\n' +
+    '  function studioPayload(action) {\n' +
+    '    var dims = studioPresetDims();\n' +
+    '    var payload = {\n' +
+    '      mode: state.studioMode,\n' +
+    '      preset: action === "promote_master" ? "master" : state.studioPreset,\n' +
+    '      prompt: $("studioPrompt") ? $("studioPrompt").value.trim() : "",\n' +
+    '      negative_prompt: $("studioNegative") ? $("studioNegative").value.trim() : "",\n' +
+    '      width: dims.width,\n' +
+    '      height: dims.height,\n' +
+    '      frames: dims.frames,\n' +
+    '      steps: dims.steps\n' +
+    '    };\n' +
+    '    if (action === "promote_master" && state.studioSeed !== null) payload.seed = state.studioSeed;\n' +
+    '    if (state.studioMode === "i2v" && state.studioImageData) payload.image_base64 = state.studioImageData;\n' +
+    '    return payload;\n' +
+    '  }\n' +
+    '  function showStudioMedia(media) {\n' +
+    '    resetStudioPlayer();\n' +
+    '    if (!media || !media.length) return;\n' +
+    '    var item = media[0];\n' +
+    '    var url = api(item.url) + (item.url.indexOf("?") === -1 ? "?" : "&") + "_ts=" + Date.now() + "&seq=" + state.studioGenSeq;\n' +
+    '    var name = String(item.filename || "").toLowerCase();\n' +
+    '    var isVideo = /\\.(mp4|webm|mov|mkv)$/.test(name) || name.indexOf("video") !== -1;\n' +
+    '    if (isVideo && $("studioPlayer")) {\n' +
+    '      $("studioPlayer").src = url;\n' +
+    '      $("studioPlayer").classList.remove("hidden");\n' +
+    '      try { $("studioPlayer").load(); } catch (e) {}\n' +
+    '    } else if ($("studioImagePreview")) {\n' +
+    '      $("studioImagePreview").src = url;\n' +
+    '      $("studioImagePreview").classList.remove("hidden");\n' +
+    '    }\n' +
+    '    if ($("studioDownload")) {\n' +
+    '      $("studioDownload").href = url;\n' +
+    '      $("studioDownload").setAttribute("download", item.filename || "wan-render");\n' +
+    '      $("studioDownload").classList.remove("hidden");\n' +
+    '    }\n' +
+    '  }\n' +
+    '  async function pollStudioJob(promptId, seq) {\n' +
+    '    if (seq !== state.studioGenSeq || promptId !== state.studioPromptId) return;\n' +
+    '    var r = await getJson("/api/render/jobs/" + encodeURIComponent(promptId) + "?_ts=" + Date.now() + "&seq=" + seq);\n' +
+    '    if (seq !== state.studioGenSeq || promptId !== state.studioPromptId) return;\n' +
+    '    var job = r.json || {};\n' +
+    '    $("studioJobStatus").textContent = "Job " + promptId + " is " + (job.state || "unknown") + (job.seed !== null && job.seed !== undefined ? (" · seed " + job.seed) : "") + ".";\n' +
+    '    if (job.state === "completed") {\n' +
+    '      showStudioMedia(job.media || []);\n' +
+    '      refreshStudioStatus().catch(function () {});\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    if (job.state === "failed") {\n' +
+    '      refreshStudioStatus().catch(function () {});\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    state.studioPollTimer = setTimeout(function () { pollStudioJob(promptId, seq); }, 2000);\n' +
+    '  }\n' +
+    '  async function sendStudioCommand(action) {\n' +
+    '    var prompt = $("studioPrompt") ? $("studioPrompt").value.trim() : "";\n' +
+    '    if (!prompt) {\n' +
+    '      $("studioJobStatus").textContent = "Write or co-write a prompt first.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    if (state.studioMode === "i2v" && !state.studioImageData) {\n' +
+    '      $("studioJobStatus").textContent = "Pick a source photo for I2V first.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    if (action === "promote_master" && state.studioSeed === null) {\n' +
+    '      $("studioJobStatus").textContent = "Render a draft first so the winning seed can be locked.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    state.studioGenSeq += 1;\n' +
+    '    var seq = state.studioGenSeq;\n' +
+    '    cancelStudioPoll();\n' +
+    '    resetStudioPlayer();\n' +
+    '    $("studioJobStatus").textContent = action === "promote_master" ? "Sending locked-seed master to the render box." : "Sending to the render box.";\n' +
+    '    var r = await postJson("/api/render/command", { action: action, payload: studioPayload(action) }, true);\n' +
+    '    if (seq !== state.studioGenSeq) return;\n' +
+    '    if (!r.ok) {\n' +
+    '      $("studioJobStatus").textContent = (r.json && r.json.error) || "Render command failed.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    state.studioPromptId = r.json.prompt_id || "";\n' +
+    '    if (r.json.seed !== undefined) state.studioSeed = r.json.seed;\n' +
+    '    if (r.json.preset) state.studioPreset = r.json.preset;\n' +
+    '    renderStudioChrome();\n' +
+    '    $("studioJobStatus").textContent = "Queued " + state.studioPromptId + " · seed " + state.studioSeed + " · " + (r.json.preset || state.studioPreset) + ".";\n' +
+    '    pollStudioJob(state.studioPromptId, seq);\n' +
+    '  }\n' +
+    '  async function haltStudio() {\n' +
+    '    cancelStudioPoll();\n' +
+    '    var r = await postJson("/api/render/command", { action: "interrupt", payload: {} }, true);\n' +
+    '    $("studioJobStatus").textContent = r.ok ? "Halt sent to the render box." : ((r.json && r.json.error) || "Halt failed.");\n' +
+    '    refreshStudioStatus().catch(function () {});\n' +
+    '  }\n' +
     '  async function bootUnlocked() {\n' +
     '    showConsole();\n' +
     '    applyModeDefaults();\n' +
@@ -1946,7 +2110,7 @@ function buildConsoleHtml(opts) {
     '      if (!h) { showUnlock("Session expired. Paste the edge token again."); return; }\n' +
     '      renderHealth(h);\n' +
     '      restoreStoredModels();\n' +
-    '      loadVideoConfig().catch(function () {});\n' +
+    '      refreshStudioStatus().catch(function () {});\n' +
     '      if (!speechEngine() && $("voiceUnsupported")) $("voiceUnsupported").classList.remove("hidden");\n' +
     '      connectSse();\n' +
     '      setStatus("Console unlocked.");\n' +
@@ -2005,8 +2169,8 @@ function buildConsoleHtml(opts) {
     '    if ($(id) && id.indexOf("Custom") !== -1) $(id).addEventListener("input", persistModels);\n' +
     '  });\n' +
     '  function pbTargetsForMode(mode) {\n' +
-    '    if (mode === "film") return [{ id: "grok-video", label: "Grok Video" }, { id: "seedance", label: "Seedance" }];\n' +
-    '    return [{ id: "grok-image", label: "Grok Image" }];\n' +
+    '    if (mode === "film") return [{ id: "wan-t2v", label: "Wan T2V" }, { id: "wan-i2v", label: "Wan I2V" }];\n' +
+    '    return [{ id: "wan-image", label: "Wan still" }];\n' +
     '  }\n' +
     '  function renderPromptBuilderChrome() {\n' +
     '    var modeHost = $("pbModePills");\n' +
@@ -2014,12 +2178,12 @@ function buildConsoleHtml(opts) {
     '      modeHost.innerHTML = "";\n' +
     '      modeHost.appendChild(pill("Image", state.pbMode === "image", function () {\n' +
     '        state.pbMode = "image";\n' +
-    '        state.pbTarget = "grok-image";\n' +
+    '        state.pbTarget = "wan-image";\n' +
     '        renderPromptBuilderChrome();\n' +
     '      }));\n' +
     '      modeHost.appendChild(pill("Film / Video", state.pbMode === "film", function () {\n' +
     '        state.pbMode = "film";\n' +
-    '        if (state.pbTarget === "grok-image") state.pbTarget = "grok-video";\n' +
+    '        if (state.pbTarget === "wan-image") state.pbTarget = "wan-t2v";\n' +
     '        renderPromptBuilderChrome();\n' +
     '      }));\n' +
     '    }\n' +
@@ -2087,7 +2251,7 @@ function buildConsoleHtml(opts) {
     '  function promptBuilderPayload(refine) {\n' +
     '    var body = {\n' +
     '      mode: state.pbMode,\n' +
-    '      target: state.pbTarget,\n' +
+    '      target: state.pbTarget === "wan-image" ? "grok-image" : (state.pbTarget === "wan-i2v" || state.pbTarget === "wan-t2v" ? "grok-video" : state.pbTarget),\n' +
     '      provider: state.pbProvider,\n' +
     '      brief: $("pbBrief").value.trim(),\n' +
     '      style: $("pbStyle").value.trim(),\n' +
@@ -2184,15 +2348,18 @@ function buildConsoleHtml(opts) {
     '    if ($("vidPrompt")) $("vidPrompt").value = state.pbResult.prompt;\n' +
     '    state.videoPromptSource = route === "video" ? "vidPrompt" : "composer";\n' +
     '    state.surface = "console";\n' +
-    '    state.mode = "IMAGE / VIDEO";\n' +
-    '    state.route = route;\n' +
+    '    state.mode = "STUDIO";\n' +
+    '    state.route = "studio";\n' +
     '    state.promptBuilderOpen = false;\n' +
+    '    if (route === "i2v") state.studioMode = "i2v";\n' +
+    '    else if (route === "image") state.studioMode = "image";\n' +
+    '    else state.studioMode = "t2v";\n' +
+    '    if ($("studioPrompt")) $("studioPrompt").value = state.pbResult.prompt;\n' +
+    '    if ($("studioNegative") && state.pbResult.negativePrompt) $("studioNegative").value = state.pbResult.negativePrompt;\n' +
     '    applyModeDefaults();\n' +
-    '    state.route = route;\n' +
+    '    state.route = "studio";\n' +
     '    renderChrome();\n' +
-    '    $("sendStatus").textContent = route === "video"\n' +
-    '      ? "Prompt copied into Grok Video. Tap Send or Generate Video when you are ready."\n' +
-    '      : "Prompt copied into Grok Image. Tap Send when you are ready.";\n' +
+    '    $("sendStatus").textContent = "Prompt copied into Studio / Render. Tap Send to Render Box when you are ready.";\n' +
     '  }\n' +
     '  if ($("btnVoice")) $("btnVoice").addEventListener("click", function () { toggleVoice("composer"); });\n' +
     '  if ($("btnPbVoice")) $("btnPbVoice").addEventListener("click", function () { toggleVoice("pbBrief"); });\n' +
@@ -2201,15 +2368,15 @@ function buildConsoleHtml(opts) {
     '  if ($("btnPbBuild")) $("btnPbBuild").addEventListener("click", function () { buildPromptBuilder(false); });\n' +
     '  if ($("btnPbRefine")) $("btnPbRefine").addEventListener("click", function () { buildPromptBuilder(true); });\n' +
     '  if ($("btnSendGrokBot")) $("btnSendGrokBot").addEventListener("click", function () { sendPromptToGrokBot(); });\n' +
-    '  if ($("btnUseGrokImage")) $("btnUseGrokImage").addEventListener("click", function () { useBuiltPrompt("images"); });\n' +
-    '  if ($("btnUseGrokVideo")) $("btnUseGrokVideo").addEventListener("click", function () { useBuiltPrompt("video"); });\n' +
+    '  if ($("btnUseStudioImage")) $("btnUseStudioImage").addEventListener("click", function () { useBuiltPrompt("image"); });\n' +
+    '  if ($("btnUseStudioVideo")) $("btnUseStudioVideo").addEventListener("click", function () { useBuiltPrompt("t2v"); });\n' +
     '  renderPromptBuilderChrome();\n' +
-    '  if ($("btnSaveVideoConfig")) $("btnSaveVideoConfig").addEventListener("click", function () { saveVideoConfig(); });\n' +
-    '  if ($("btnGenerateVideo")) $("btnGenerateVideo").addEventListener("click", function () { generateVideo(); });\n' +
-    '  if ($("btnVideoRegenFresh")) $("btnVideoRegenFresh").addEventListener("click", function () { regenerateFreshVideo(); });\n' +
-    '  if ($("btnVideoCleanReset")) $("btnVideoCleanReset").addEventListener("click", function () { cleanResetVideo(); });\n' +
-    '  if ($("btnPollVideo")) $("btnPollVideo").addEventListener("click", function () { pollVideo(); });\n' +
-    '  if ($("vidPrompt")) $("vidPrompt").addEventListener("input", function () { syncComposerFromVideoPrompt(); });\n' +
+    '  if ($("btnStudioAssist")) $("btnStudioAssist").addEventListener("click", function () { askStudioAssist(); });\n' +
+    '  if ($("btnStudioSend")) $("btnStudioSend").addEventListener("click", function () { sendStudioCommand("render"); });\n' +
+    '  if ($("btnStudioReroll")) $("btnStudioReroll").addEventListener("click", function () { sendStudioCommand("reroll"); });\n' +
+    '  if ($("btnStudioMaster")) $("btnStudioMaster").addEventListener("click", function () { sendStudioCommand("promote_master"); });\n' +
+    '  if ($("btnStudioHalt")) $("btnStudioHalt").addEventListener("click", function () { haltStudio(); });\n' +
+    '  if ($("studioPhoto")) $("studioPhoto").addEventListener("change", function () { readStudioPhoto(); });\n' +
     '  restoreStoredModels();\n' +
     '  $("perLegToggle").addEventListener("change", renderChrome);\n' +
     '  $("saveDriveToggle").addEventListener("change", function () {\n' +

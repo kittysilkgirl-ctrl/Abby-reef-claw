@@ -357,7 +357,7 @@ describe('D-069 /v1/prompt-builder HTTP, webhook relay, and /health', function (
 
   it('exposes prompt builder capability on /health without secrets and rejects unauthenticated builds', async function () {
     const health = await (await fetch(baseUrl + '/health', { headers: { Authorization: 'Bearer ' + TOKEN } })).json();
-    assert.strictEqual(health.version, 'd070');
+    assert.strictEqual(health.version, 'd071');
     assert.ok(health.promptBuilder);
     assert.strictEqual(health.promptBuilder.available, true);
     assert.strictEqual(health.promptBuilder.defaultProvider, 'qwen');
@@ -569,8 +569,8 @@ describe('D-069 /v1/prompt-builder HTTP, webhook relay, and /health', function (
     assert.ok(html.indexOf('Film / Video') !== -1);
     assert.ok(html.indexOf('Qwen (default, auto-failover)') !== -1);
     assert.ok(html.indexOf('Send to Grok Bot') !== -1);
-    assert.ok(html.indexOf('Use in Grok Image') !== -1);
-    assert.ok(html.indexOf('Use in Grok Video') !== -1);
+    assert.ok(html.indexOf('Use in Studio as image') !== -1);
+    assert.ok(html.indexOf('Use in Studio as T2V') !== -1);
     assert.ok(html.indexOf('Trauma-informed gentle mode') !== -1);
     assert.ok(html.indexOf('id="btnPbBuild"') !== -1);
     assert.ok(html.indexOf('<table') === -1);

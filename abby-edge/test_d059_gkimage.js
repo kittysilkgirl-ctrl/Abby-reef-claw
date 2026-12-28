@@ -123,8 +123,9 @@ async function runTests() {
     const h = await (await fetch(baseUrl + '/health', {
       headers: { Authorization: 'Bearer ' + TOKEN }
     })).json();
-    assert.ok(['d059', 'd060', 'd061', 'd064', 'd065', 'd066', 'd067', 'd068', 'd069', 'd070'].includes(h.version));
-    assert.strictEqual(h.grokImage.configured, true);
+    assert.ok(['d059', 'd060', 'd061', 'd064', 'd065', 'd066', 'd067', 'd068', 'd069', 'd070', 'd071'].includes(h.version));
+    assert.strictEqual(h.grokImage.deprecated, true);
+    assert.strictEqual(h.grokImage.configured, false);
 
     const qOk = await (await fetch(baseUrl + '/query', {
       method: 'POST',
@@ -154,35 +155,31 @@ async function runTests() {
         aspectRatio: '16:9'
       })
     });
-    assert.strictEqual(imgRes.status, 200);
+    assert.strictEqual(imgRes.status, 410);
     const imgJson = await imgRes.json();
-    assert.strictEqual(imgJson.ok, true);
-    assert.strictEqual(imgJson.url, 'https://imgen.x.ai/renders/abby-d059-test.jpg');
-    assert.strictEqual(imgJson.aspectRatio, '16:9');
-    assert.strictEqual(imgJson.reef.committed, true);
-    assert.strictEqual(xaiImageCalls.length, 1);
-    assert.strictEqual(xaiImageCalls[0].body.response_format, 'url');
-    assert.strictEqual(xaiImageCalls[0].body.aspect_ratio, '16:9');
+    assert.strictEqual(imgJson.ok, false);
+    assert.strictEqual(imgJson.error, 'grok_media_deprecated');
+    assert.ok(String(imgJson.successor || '').indexOf('/api/render/') !== -1);
+    assert.strictEqual(xaiImageCalls.length, 0, 'Deprecated Grok image route must never call xAI');
 
     const badAspect = await fetch(baseUrl + '/v1/images/grok', {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
       body: JSON.stringify({ correlationId: 'd059-img-bad', prompt: 'sunset', aspectRatio: '99:1' })
     });
-    assert.strictEqual(badAspect.status, 400);
+    assert.strictEqual(badAspect.status, 410);
 
-    xaiNextStatus = 400;
-    xaiNextBody = { error: { message: 'Moderation blocked for key ' + XAI_SECRET } };
     const modFail = await fetch(baseUrl + '/v1/images/grok', {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
       body: JSON.stringify({ correlationId: 'd059-img-mod', prompt: 'blocked test' })
     });
-    assert.strictEqual(modFail.status, 422);
+    assert.strictEqual(modFail.status, 410);
     const modRaw = await modFail.text();
-    assert.ok(modRaw.indexOf(XAI_SECRET) === -1, 'Upstream error must never leak XAI_API_KEY');
+    assert.ok(modRaw.indexOf(XAI_SECRET) === -1, 'Deprecated Grok image route must never leak XAI_API_KEY');
+    assert.strictEqual(xaiImageCalls.length, 0);
 
-    console.log('PASS: All D-059 Edge scenarios passed (Abbey direct-only OpenClaw with zero Gemini substitution, /v1/images/grok download URL + D-028 commit, input validation & XAI key scrubbing).');
+    console.log('PASS: All D-059 Edge scenarios passed (Abbey direct-only OpenClaw with zero Gemini substitution, /v1/images/grok HTTP 410 deprecation, and zero xAI media calls).');
   } finally {
     await closeServer(app.server);
     await closeServer(mockUpstream);

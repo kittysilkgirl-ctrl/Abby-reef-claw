@@ -7,7 +7,7 @@ Personas (--persona <name>):
   - Qwen    : Single-leg self-hosted Colab G4 Qwen (/abby-edge/fanout, legs=["qwen"]).
   - Gem     : Single-leg Gemini (/abby-edge/fanout, legs=["gemini"]).
   - GK      : Single-leg Grok chat (/abby-edge/fanout, legs=["grok"]).
-  - GKimage : Grok image render (/abby-edge/v1/images/grok) returning a direct download URL.
+  - GKimage : Deprecated Grok image route (/abby-edge/v1/images/grok); live renders use /abby-edge/api/render/*.
 """
 from __future__ import annotations
 
@@ -497,6 +497,13 @@ def run_cli(
         if args.as_json:
             print(json.dumps(data, indent=2))
             return 0 if status == 200 and data.get("ok") else 1
+        if status == 410:
+            successor = data.get("successor") or "/abby-edge/api/render/command"
+            print(
+                f"GKimage is deprecated (HTTP 410): {data.get('message') or data.get('error') or 'grok_media_deprecated'}. Use {successor}.",
+                file=sys.stderr,
+            )
+            return 1
         if status != 200 or not data.get("ok"):
             detail = f" ({data.get('detail')})" if data.get("detail") else ""
             print(f"GKimage error (HTTP {status}): {data.get('error', 'failed')}{detail}", file=sys.stderr)
