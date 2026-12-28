@@ -720,6 +720,7 @@ function buildConfig(env, overrides) {
     tailscaleAuthKeyQwen: o.tailscaleAuthKeyQwen !== undefined ? o.tailscaleAuthKeyQwen : (e.TAILSCALE_AUTHKEY_QWEN || ''),
     qwenIdleTimeoutMs: o.qwenIdleTimeoutMs || Number(e.QWEN_IDLE_TIMEOUT_MS || 1800000),
     colabCliBin: o.colabCliBin || e.COLAB_CLI_BIN || 'colab',
+    colabCliHome: o.colabCliHome !== undefined ? o.colabCliHome : (e.COLAB_CLI_HOME || '/var/lib/abby-edge/colab-home'),
     colabSessionName: o.colabSessionName || e.COLAB_SESSION_NAME || 'colab-qwen-g4',
     colabGpu: o.colabGpu || e.COLAB_GPU || 'G4',
     colabNewArgs: o.colabNewArgs !== undefined ? o.colabNewArgs : (e.COLAB_NEW_ARGS || ''),
@@ -2693,7 +2694,8 @@ function createEdgeApp(overrides) {
     readJsonBody: readJsonBody,
     commitD028Reef: commitD028Reef,
     emitSseEvent: emitSseEvent,
-    nowFn: cfg.nowFn
+    nowFn: cfg.nowFn,
+    invokeGeminiCall: invokeGeminiCall
   });
 
   function sendUnknownOutcome(res, err, correlationId, startedAt, routeName) {

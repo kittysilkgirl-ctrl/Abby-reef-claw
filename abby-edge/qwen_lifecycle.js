@@ -1,6 +1,7 @@
 'use strict';
 
 const { firstTailscaleIpv4, redactSecrets } = require('./qwen_provisioner.js');
+const { looksLikePythonTraceback, sanitizeColabCliFailure } = require('./colab_cli_env.js');
 
 const QWEN_STATES = {
   STOPPED: 'STOPPED',
@@ -57,6 +58,33 @@ function createQwenLifecycle(deps) {
     return String(cfg.qwenModeDaemonToken || cfg.gpuModeDaemonToken || '');
   }
 
+  function publicErrorText(value) {
+    const raw = redactSecrets(value || '');
+    if (!raw) return '';
+    if (looksLikePythonTraceback(raw)) {
+      return sanitizeColabCliFailure({ stderr: raw, exitCode: null }).message;
+    }
+    return raw;
+  }
+
+  function stableModeOr(fallback) {
+    if (activeMode === 'qwen' || activeMode === 'hemmingway') return activeMode;
+    if (fallback === 'qwen' || fallback === 'hemmingway' || fallback === 'stopped') return fallback;
+    return 'qwen';
+  }
+
+  async function rollbackSwitching(previousMode) {
+    try {
+      await refreshModeFromDaemon();
+    } catch (e) {}
+    if (activeMode === 'switching' || activeMode === 'stopped' || !ACTIVE_MODES[activeMode]) {
+      activeMode = stableModeOr(previousMode);
+    }
+    if (activeMode === 'switching') {
+      activeMode = stableModeOr(previousMode);
+    }
+  }
+
   function snapshot() {
     const now = nowFn();
     const idleRemainingSec = idleDeadline > now ? Math.max(0, Math.ceil((idleDeadline - now) / 1000)) : 0;
@@ -72,7 +100,7 @@ function createQwenLifecycle(deps) {
       idleRemainingSec: idleRemainingSec,
       idleTimeoutMs: idleTimeoutMs,
       waking: Boolean(waking),
-      lastError: lastError ? redactSecrets(lastError) : null
+      lastError: lastError ? publicErrorText(lastError) : null
     };
   }
 
@@ -244,10 +272,12 @@ function createQwenLifecycle(deps) {
       healthy = false;
       activeMode = 'stopped';
       state = QWEN_STATES.ERROR;
-      lastError = redactSecrets((err && err.message) || 'qwen_wake_failed');
+      lastError = publicErrorText((err && err.structured && err.structured.message) || (err && err.message) || 'qwen_wake_failed');
       emitSseEvent('qwen.wake.failed', { hostname: hostname, error: lastError });
       throw err;
     } finally {
+      waking = false;
+      if (activeMode === 'switching') activeMode = 'stopped';
       wakeInFlight = null;
     }
   }
@@ -292,42 +322,59 @@ function createQwenLifecycle(deps) {
         return snapshot();
       }
     }
+    const previousMode = (activeMode === 'qwen' || activeMode === 'hemmingway') ? activeMode : initialMode;
     activeMode = 'switching';
     emitSseEvent('qwen.mode.switching', { hostname: hostname, to: want, activeIp: activeIp });
-    let res;
     try {
-      res = await fetchFn(modeBaseUrl() + '/mode', {
-        method: 'POST',
-        headers: modeHeaders(true),
-        body: JSON.stringify({ mode: want }),
-        signal: AbortSignal.timeout(modeSwitchTimeoutMs)
-      });
-    } catch (e) {
-      activeMode = 'switching';
-      const err = new Error('qwen_mode_daemon_unreachable');
-      err.status = 503;
+      let res;
+      try {
+        res = await fetchFn(modeBaseUrl() + '/mode', {
+          method: 'POST',
+          headers: modeHeaders(true),
+          body: JSON.stringify({ mode: want }),
+          signal: AbortSignal.timeout(modeSwitchTimeoutMs)
+        });
+      } catch (e) {
+        const err = new Error('qwen_mode_daemon_unreachable');
+        err.status = 503;
+        err.error = 'qwen_mode_daemon_unreachable';
+        err.fallbackEligible = true;
+        throw err;
+      }
+      const body = await readJsonSafe(res);
+      if (!res || res.status !== 200) {
+        const err = new Error((body && body.error) || ('qwen_mode_http_' + (res && res.status)));
+        err.status = res && res.status >= 400 && res.status < 600 ? res.status : 502;
+        err.error = (body && body.error) || 'qwen_mode_switch_failed';
+        err.fallbackEligible = true;
+        throw err;
+      }
+      const reported = String((body && (body.activeMode || body.mode)) || want).trim().toLowerCase();
+      activeMode = reported === 'qwen' || reported === 'hemmingway' ? reported : want;
+      healthy = want === 'hemmingway' ? await probeHemmingwayHealth(activeIp) : await probeHealth(activeIp);
+      if (!healthy && res.status === 200 && !body) {
+        healthy = true;
+      }
+      if (!healthy) {
+        const err = new Error(want + '_health_not_200');
+        err.status = 503;
+        err.error = want + '_health_not_200';
+        err.fallbackEligible = true;
+        throw err;
+      }
+      noteActivity();
+      emitSseEvent('qwen.mode.ready', { hostname: hostname, activeMode: activeMode, activeIp: activeIp });
+      return snapshot();
+    } catch (err) {
+      lastError = publicErrorText((err && err.message) || 'qwen_mode_switch_failed');
+      await rollbackSwitching(previousMode);
+      emitSseEvent('qwen.mode.failed', { hostname: hostname, error: lastError, activeMode: activeMode });
       throw err;
+    } finally {
+      if (activeMode === 'switching') {
+        activeMode = previousMode;
+      }
     }
-    const body = await readJsonSafe(res);
-    if (!res || res.status !== 200) {
-      const err = new Error((body && body.error) || ('qwen_mode_http_' + (res && res.status)));
-      err.status = res && res.status >= 400 && res.status < 600 ? res.status : 502;
-      throw err;
-    }
-    const reported = String((body && (body.activeMode || body.mode)) || want).trim().toLowerCase();
-    activeMode = reported === 'qwen' || reported === 'hemmingway' ? reported : want;
-    healthy = want === 'hemmingway' ? await probeHemmingwayHealth(activeIp) : await probeHealth(activeIp);
-    if (!healthy && res.status === 200 && !body) {
-      healthy = true;
-    }
-    if (!healthy) {
-      const err = new Error(want + '_health_not_200');
-      err.status = 503;
-      throw err;
-    }
-    noteActivity();
-    emitSseEvent('qwen.mode.ready', { hostname: hostname, activeMode: activeMode, activeIp: activeIp });
-    return snapshot();
   }
 
   function ensureMode(target, opts) {
@@ -361,6 +408,7 @@ function createQwenLifecycle(deps) {
 
   async function runSleep(opts) {
     clearIdleTimer();
+    const previousMode = (activeMode === 'qwen' || activeMode === 'hemmingway') ? activeMode : 'stopped';
     state = QWEN_STATES.STOPPING;
     waking = false;
     activeMode = 'switching';
@@ -377,9 +425,13 @@ function createQwenLifecycle(deps) {
       return snapshot();
     } catch (err) {
       state = QWEN_STATES.ERROR;
-      lastError = redactSecrets((err && err.message) || 'qwen_sleep_failed');
+      lastError = publicErrorText((err && err.message) || 'qwen_sleep_failed');
+      activeMode = previousMode === 'stopped' ? 'qwen' : previousMode;
       throw err;
     } finally {
+      if (activeMode === 'switching') {
+        activeMode = previousMode === 'stopped' ? 'stopped' : previousMode;
+      }
       stopInFlight = null;
     }
   }
@@ -416,7 +468,7 @@ function createQwenLifecycle(deps) {
 
   function markUnhealthy(error) {
     healthy = false;
-    if (error) lastError = redactSecrets(error);
+    if (error) lastError = publicErrorText(error);
     if (state === QWEN_STATES.ONLINE) state = QWEN_STATES.IDLE;
   }
 

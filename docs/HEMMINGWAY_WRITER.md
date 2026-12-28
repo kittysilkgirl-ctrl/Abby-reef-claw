@@ -15,6 +15,8 @@ Hemmingway-1.5 runs on `colab-qwen-g4`, the same Colab G4 card as `qwen4-35b-a3b
 
 A Qwen chat turn that arrives while the card is in `hemmingway` mode returns immediately to Gemini, then Grok, and switches back to `qwen` in the background.
 
+A Writer turn that finds Hemmingway switching or unavailable, or that asks for `gemma-4-31b` while `GEMMA_VLLM_URL` is empty, falls back to the configured Gemini route. Writer fallback does not use xAI or Grok. If neither `GEMMA_VLLM_URL` nor `GEMINI_API_KEY` is configured, the edge returns HTTP 503 with `writer_fallback_not_configured`.
+
 `GET /abby-edge/api/qwen/status` and `GET /v1/writer/status` report `activeMode` as `qwen`, `hemmingway`, `switching`, or `stopped`.
 
 ## Weights on wake

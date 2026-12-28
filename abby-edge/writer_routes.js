@@ -1,5 +1,15 @@
 'use strict';
 
+const {
+  isFallbackEligible,
+  geminiConfigured,
+  gemmaConfigured,
+  structuredWriterError,
+  writeWithGeminiFallback,
+  fallbackUnconfiguredError
+} = require('./writer_fallback.js');
+const { normaliseModelTarget } = require('./hemmingway_writer.js');
+
 function matchWriterPath(cleanPath) {
   const p = String(cleanPath || '');
   if (p === '/v1/writer/status') return { kind: 'status' };
@@ -22,6 +32,7 @@ function createWriterRoutes(deps) {
   const commitD028Reef = d.commitD028Reef;
   const emitSseEvent = typeof d.emitSseEvent === 'function' ? d.emitSseEvent : function () {};
   const nowFn = typeof d.nowFn === 'function' ? d.nowFn : Date.now;
+  const invokeGeminiCall = d.invokeGeminiCall;
 
   function qwenSnap() {
     return qwenLifecycle && typeof qwenLifecycle.snapshot === 'function'
@@ -72,6 +83,7 @@ function createWriterRoutes(deps) {
     if (!qwenLifecycle || typeof qwenLifecycle.ensureMode !== 'function') {
       const err = new Error('qwen_lifecycle_missing');
       err.status = 503;
+      err.fallbackEligible = true;
       throw err;
     }
     emitSseEvent('qwen.mode.switching', {
@@ -89,6 +101,52 @@ function createWriterRoutes(deps) {
     };
   }
 
+  function sendStructuredError(res, err, correlationId, startedAt, route) {
+    const status = (err && err.status) || 502;
+    sendJson(res, status, structuredWriterError(err, route + '_failed'), correlationId, startedAt, { route: route });
+  }
+
+  async function writePrimaryOrFallback(parsed, correlationId) {
+    const modelTarget = normaliseModelTarget(parsed.modelTarget || 'hemmingway-1.5');
+    const spec = Object.assign({}, parsed, { correlationId: correlationId, modelTarget: modelTarget });
+    try {
+      if (modelTarget === 'gemma-4-31b' && !gemmaConfigured(cfg)) {
+        const err = new Error('writer_primary_unavailable');
+        err.status = 503;
+        err.fallbackEligible = true;
+        throw err;
+      }
+      const host = await ensureWriterHost(modelTarget, correlationId);
+      const written = await writer.write(spec);
+      return { host: host, written: written };
+    } catch (err) {
+      if (!isFallbackEligible(err, modelTarget)) throw err;
+      if (!geminiConfigured(cfg, invokeGeminiCall)) {
+        if (modelTarget === 'gemma-4-31b' && !gemmaConfigured(cfg)) {
+          throw fallbackUnconfiguredError();
+        }
+        if (!gemmaConfigured(cfg) && !geminiConfigured(cfg, invokeGeminiCall)) {
+          throw fallbackUnconfiguredError();
+        }
+        throw err;
+      }
+      const written = await writeWithGeminiFallback(spec, {
+        cfg: cfg,
+        invokeGeminiCall: invokeGeminiCall,
+        nowFn: nowFn
+      });
+      return {
+        host: {
+          activeMode: 'gemini-fallback',
+          gpuMode: 'gemini-fallback',
+          hostname: 'gemini',
+          activeIp: ''
+        },
+        written: written
+      };
+    }
+  }
+
   async function handle(req, res, cleanPath, startedAt) {
     const matched = matchWriterPath(cleanPath);
     if (!matched) return false;
@@ -103,7 +161,7 @@ function createWriterRoutes(deps) {
         const body = await statusPayload();
         sendJson(res, 200, body, '', startedAt, { route: 'writer_status' });
       } catch (err) {
-        sendJson(res, 503, { ok: false, error: String((err && err.message) || 'writer_status_failed') }, '', startedAt, { route: 'writer_status' });
+        sendStructuredError(res, err, '', startedAt, 'writer_status');
       }
       return true;
     }
@@ -148,20 +206,23 @@ function createWriterRoutes(deps) {
           const result = await qwenLifecycle.ensureMode(mode, { correlationId: correlationId });
           sendJson(res, 200, Object.assign({ ok: true, correlationId: correlationId, gpuMode: result.activeMode }, result), correlationId, startedAt, { route: 'gpu_mode' });
         } catch (err) {
-          const status = (err && err.status) || 502;
-          sendJson(res, status, {
-            ok: false,
-            error: String((err && err.message) || 'gpu_mode_failed')
-          }, correlationId, startedAt, { route: 'gpu_mode' });
+          sendStructuredError(res, err, correlationId, startedAt, 'gpu_mode');
+        } finally {
+          if (qwenLifecycle && typeof qwenLifecycle.snapshot === 'function') {
+            const snap = qwenLifecycle.snapshot();
+            if (snap && snap.activeMode === 'switching' && typeof qwenLifecycle.refreshHealth === 'function') {
+              try { await qwenLifecycle.refreshHealth(); } catch (e) {}
+            }
+          }
         }
         return true;
       }
 
       try {
-        const modelTarget = String(parsed.modelTarget || 'hemmingway-1.5');
-        const host = await ensureWriterHost(modelTarget, correlationId);
-        const written = await writer.write(parsed);
-        if (qwenLifecycle && typeof qwenLifecycle.noteActivity === 'function') {
+        const outcome = await writePrimaryOrFallback(parsed, correlationId);
+        const host = outcome.host;
+        const written = outcome.written;
+        if (qwenLifecycle && typeof qwenLifecycle.noteActivity === 'function' && !written.fallbackUsed) {
           qwenLifecycle.noteActivity();
         }
 
@@ -192,7 +253,7 @@ function createWriterRoutes(deps) {
         }] : [];
 
         const branchWrap = [{
-          leg: 'hemmingway',
+          leg: written.fallbackUsed ? 'gemini' : 'hemmingway',
           ok: true,
           status: 'ok',
           durationMs: written.durationMs,
@@ -226,7 +287,9 @@ function createWriterRoutes(deps) {
           gpuMode: host.gpuMode || 'hemmingway',
           activeMode: host.activeMode || 'hemmingway',
           hostname: host.hostname || 'colab-qwen-g4',
-          license: written.license
+          license: written.license,
+          fallbackUsed: Boolean(written.fallbackUsed),
+          fallbackProvider: written.fallbackProvider || ''
         });
 
         sendJson(res, 200, {
@@ -243,15 +306,20 @@ function createWriterRoutes(deps) {
           mode: written.mode,
           thinkingLevel: written.thinkingLevel,
           temperature: written.temperature,
+          fallbackUsed: Boolean(written.fallbackUsed),
+          fallbackProvider: written.fallbackProvider || '',
           drive: drive,
           reef: reef
         }, correlationId, startedAt, { route: 'writer_hemmingway' });
       } catch (err) {
-        const status = (err && err.status) || 502;
-        sendJson(res, status, {
-          ok: false,
-          error: String((err && err.message) || 'writer_failed')
-        }, correlationId, startedAt, { route: 'writer_hemmingway' });
+        sendStructuredError(res, err, correlationId, startedAt, 'writer_hemmingway');
+      } finally {
+        if (qwenLifecycle && typeof qwenLifecycle.snapshot === 'function') {
+          const snap = qwenLifecycle.snapshot();
+          if (snap && snap.activeMode === 'switching' && typeof qwenLifecycle.refreshHealth === 'function') {
+            try { await qwenLifecycle.refreshHealth(); } catch (e) {}
+          }
+        }
       }
       return true;
     }
