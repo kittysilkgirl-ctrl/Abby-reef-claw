@@ -81,24 +81,49 @@ function createHemmingwayWriter(deps) {
   const cfg = d.cfg || {};
   const fetchFn = typeof d.fetchFn === 'function' ? d.fetchFn : fetch;
   const nowFn = typeof d.nowFn === 'function' ? d.nowFn : Date.now;
-  const gpuLifecycle = d.gpuLifecycle || null;
-  const defaultUrl = String(cfg.hemmingwayVllmUrl || 'http://comfy-render-1:8001/v1/chat/completions');
+  const qwenLifecycle = d.qwenLifecycle || null;
+  const defaultUrl = String(cfg.hemmingwayVllmUrl || 'http://colab-qwen-g4:8001/v1/chat/completions');
   const gemmaUrl = String(cfg.gemmaVllmUrl || '');
   const timeoutMs = Number(cfg.hemmingwayTimeoutMs) > 0 ? Number(cfg.hemmingwayTimeoutMs) : 180000;
   const defaultMaxTokens = Number(cfg.hemmingwayMaxTokens) > 0 ? Number(cfg.hemmingwayMaxTokens) : 32768;
+  const hemmingwayPort = Number(cfg.hemmingwayVllmPort) > 0 ? Number(cfg.hemmingwayVllmPort) : 8001;
 
-  function liveGpuUrl(url) {
-    if (gpuLifecycle && typeof gpuLifecycle.rewriteGpuServiceUrl === 'function') {
-      return gpuLifecycle.rewriteGpuServiceUrl(url) || url;
+  function adoptedQwenIp() {
+    if (!qwenLifecycle || typeof qwenLifecycle.snapshot !== 'function') return '';
+    const snap = qwenLifecycle.snapshot() || {};
+    return String(snap.activeIp || '').trim();
+  }
+
+  function hostIsManaged(hostname) {
+    const host = String(hostname || '').toLowerCase();
+    return host === 'colab-qwen-g4' || host === 'comfy-render-1' || host.indexOf('comfy-render-1') === 0;
+  }
+
+  function liveQwenUrl(url) {
+    const raw = String(url || '');
+    const ip = adoptedQwenIp();
+    if (!raw) {
+      return ip ? ('http://' + ip + ':' + hemmingwayPort + '/v1/chat/completions') : defaultUrl.replace('comfy-render-1', 'colab-qwen-g4');
     }
-    return url;
+    try {
+      const parsed = new URL(raw);
+      if (hostIsManaged(parsed.hostname)) {
+        parsed.hostname = ip || 'colab-qwen-g4';
+        if (!parsed.port) parsed.port = String(hemmingwayPort);
+        return parsed.toString();
+      }
+    } catch (e) {}
+    if (raw.indexOf('comfy-render-1') !== -1) {
+      return raw.split('comfy-render-1').join(ip || 'colab-qwen-g4');
+    }
+    return raw;
   }
 
   function resolveEndpoint(modelTarget) {
     if (modelTarget === 'gemma-4-31b') {
       return gemmaUrl;
     }
-    return liveGpuUrl(defaultUrl);
+    return liveQwenUrl(defaultUrl);
   }
 
   function healthUrlFromChat(chatUrl) {
@@ -115,7 +140,10 @@ function createHemmingwayWriter(deps) {
   }
 
   async function probeHealth() {
-    const healthUrl = liveGpuUrl(String(cfg.hemmingwayHealthUrl || ''));
+    const configuredHealth = String(cfg.hemmingwayHealthUrl || '');
+    const healthUrl = configuredHealth
+      ? liveQwenUrl(configuredHealth.indexOf('/health') !== -1 ? configuredHealth : (configuredHealth.replace(/\/+$/, '') + '/health'))
+      : liveQwenUrl('').replace(/\/v1\/chat\/completions$/, '/health');
     if (!healthUrl) return { ok: false, status: 0 };
     try {
       const headers = {};

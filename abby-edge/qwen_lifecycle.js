@@ -11,6 +11,13 @@ const QWEN_STATES = {
   ERROR: 'ERROR'
 };
 
+const ACTIVE_MODES = {
+  qwen: true,
+  hemmingway: true,
+  switching: true,
+  stopped: true
+};
+
 function createQwenLifecycle(deps) {
   const d = deps || {};
   const cfg = d.cfg || {};
@@ -26,7 +33,11 @@ function createQwenLifecycle(deps) {
   const hostname = String(cfg.qwenTailscaleHostname || 'colab-qwen-g4');
   const idleTimeoutMs = Number(cfg.qwenIdleTimeoutMs) > 0 ? Number(cfg.qwenIdleTimeoutMs) : 1800000;
   const healthPort = Number(cfg.qwenVllmPort) > 0 ? Number(cfg.qwenVllmPort) : 8000;
+  const hemmingwayPort = Number(cfg.hemmingwayVllmPort) > 0 ? Number(cfg.hemmingwayVllmPort) : 8001;
+  const modePort = Number(cfg.qwenModeDaemonPort) > 0 ? Number(cfg.qwenModeDaemonPort) : 8792;
   const healthPath = String(cfg.qwenHealthPath || '/health');
+  const modeSwitchTimeoutMs = Number(cfg.qwenModeSwitchTimeoutMs) > 0 ? Number(cfg.qwenModeSwitchTimeoutMs) : 900000;
+  const initialMode = String(cfg.qwenInitialMode || 'qwen').trim().toLowerCase() === 'hemmingway' ? 'hemmingway' : 'qwen';
 
   let state = QWEN_STATES.STOPPED;
   let activeIp = String(cfg.qwenTailscaleIp || '');
@@ -38,16 +49,25 @@ function createQwenLifecycle(deps) {
   let wakeInFlight = null;
   let stopInFlight = null;
   let waking = false;
+  let activeMode = 'stopped';
+  let modeFlight = null;
+  let modeFlightTarget = '';
+
+  function modeToken() {
+    return String(cfg.qwenModeDaemonToken || cfg.gpuModeDaemonToken || '');
+  }
 
   function snapshot() {
     const now = nowFn();
     const idleRemainingSec = idleDeadline > now ? Math.max(0, Math.ceil((idleDeadline - now) / 1000)) : 0;
+    const mode = state === QWEN_STATES.STOPPED ? 'stopped' : (ACTIVE_MODES[activeMode] ? activeMode : 'stopped');
     return {
       backend: provisioner && typeof provisioner.resolveBackendName === 'function' ? provisioner.resolveBackendName() : String(cfg.qwenBackend || 'colab'),
       state: state,
       activeIp: activeIp || '',
       hostname: hostname,
       healthy: Boolean(healthy),
+      activeMode: mode,
       circuitBreaker: getCircuitSnapshot(),
       idleRemainingSec: idleRemainingSec,
       idleTimeoutMs: idleTimeoutMs,
@@ -105,8 +125,12 @@ function createQwenLifecycle(deps) {
     });
   }
 
+  function hostForProbe(ip) {
+    return ip || activeIp || hostname;
+  }
+
   async function probeHealth(ip) {
-    const host = ip || activeIp || hostname;
+    const host = hostForProbe(ip);
     const url = 'http://' + host + ':' + healthPort + healthPath;
     try {
       const res = await fetchFn(url, { method: 'GET', signal: AbortSignal.timeout(2500) });
@@ -114,6 +138,58 @@ function createQwenLifecycle(deps) {
     } catch (e) {
       return false;
     }
+  }
+
+  async function probeHemmingwayHealth(ip) {
+    const host = hostForProbe(ip);
+    const url = 'http://' + host + ':' + hemmingwayPort + healthPath;
+    try {
+      const headers = {};
+      if (cfg.hemmingwayApiKey) headers.Authorization = 'Bearer ' + cfg.hemmingwayApiKey;
+      const res = await fetchFn(url, { method: 'GET', headers: headers, signal: AbortSignal.timeout(2500) });
+      return Boolean(res && res.status === 200);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function modeHeaders(json) {
+    const headers = {};
+    const token = modeToken();
+    if (token) headers.Authorization = 'Bearer ' + token;
+    if (json) headers['Content-Type'] = 'application/json';
+    return headers;
+  }
+
+  function modeBaseUrl() {
+    return 'http://' + hostForProbe(activeIp) + ':' + modePort;
+  }
+
+  async function readJsonSafe(res) {
+    if (!res || typeof res.json !== 'function') return null;
+    try {
+      return await res.json();
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function refreshModeFromDaemon() {
+    if (!activeIp && !hostname) return activeMode;
+    try {
+      const res = await fetchFn(modeBaseUrl() + '/mode', {
+        method: 'GET',
+        headers: modeHeaders(false),
+        signal: AbortSignal.timeout(2500)
+      });
+      if (!res || res.status !== 200) return activeMode;
+      const body = await readJsonSafe(res);
+      const mode = String((body && (body.activeMode || body.mode)) || '').trim().toLowerCase();
+      if (mode === 'qwen' || mode === 'hemmingway' || mode === 'switching') {
+        activeMode = mode;
+      }
+    } catch (e) {}
+    return activeMode;
   }
 
   async function adoptLiveIp() {
@@ -135,6 +211,7 @@ function createQwenLifecycle(deps) {
   async function runWake() {
     waking = true;
     state = QWEN_STATES.WAKING;
+    activeMode = 'switching';
     lastError = '';
     emitSseEvent('qwen.wake.started', { hostname: hostname, backend: snapshot().backend });
     try {
@@ -143,7 +220,15 @@ function createQwenLifecycle(deps) {
       }
       await provisioner.provision();
       const ip = await adoptLiveIp();
-      healthy = await probeHealth(ip || activeIp);
+      await refreshModeFromDaemon();
+      if (activeMode !== 'qwen' && activeMode !== 'hemmingway') {
+        activeMode = initialMode;
+      }
+      if (activeMode === 'hemmingway') {
+        healthy = await probeHemmingwayHealth(ip || activeIp);
+      } else {
+        healthy = await probeHealth(ip || activeIp);
+      }
       if (!healthy) {
         throw new Error('qwen_health_not_200');
       }
@@ -151,12 +236,13 @@ function createQwenLifecycle(deps) {
       state = QWEN_STATES.ONLINE;
       waking = false;
       armIdleTimer();
-      emitSseEvent('qwen.wake.completed', { hostname: hostname, activeIp: activeIp, healthy: true });
-      logFn({ msg: 'qwen_wake_completed', hostname: hostname, activeIp: activeIp });
+      emitSseEvent('qwen.wake.completed', { hostname: hostname, activeIp: activeIp, healthy: true, activeMode: activeMode });
+      logFn({ msg: 'qwen_wake_completed', hostname: hostname, activeIp: activeIp, activeMode: activeMode });
       return snapshot();
     } catch (err) {
       waking = false;
       healthy = false;
+      activeMode = 'stopped';
       state = QWEN_STATES.ERROR;
       lastError = redactSecrets((err && err.message) || 'qwen_wake_failed');
       emitSseEvent('qwen.wake.failed', { hostname: hostname, error: lastError });
@@ -185,16 +271,106 @@ function createQwenLifecycle(deps) {
     return pending;
   }
 
+  async function runEnsureMode(target) {
+    const want = String(target || '').trim().toLowerCase();
+    if (want !== 'qwen' && want !== 'hemmingway') {
+      const err = new Error('invalid_mode');
+      err.status = 400;
+      throw err;
+    }
+    if (state !== QWEN_STATES.ONLINE || !healthy || !activeIp) {
+      await wake();
+    } else {
+      await adoptLiveIp();
+    }
+    await refreshModeFromDaemon();
+    if (activeMode === want) {
+      const ready = want === 'hemmingway' ? await probeHemmingwayHealth(activeIp) : await probeHealth(activeIp);
+      if (ready) {
+        healthy = true;
+        noteActivity();
+        return snapshot();
+      }
+    }
+    activeMode = 'switching';
+    emitSseEvent('qwen.mode.switching', { hostname: hostname, to: want, activeIp: activeIp });
+    let res;
+    try {
+      res = await fetchFn(modeBaseUrl() + '/mode', {
+        method: 'POST',
+        headers: modeHeaders(true),
+        body: JSON.stringify({ mode: want }),
+        signal: AbortSignal.timeout(modeSwitchTimeoutMs)
+      });
+    } catch (e) {
+      activeMode = 'switching';
+      const err = new Error('qwen_mode_daemon_unreachable');
+      err.status = 503;
+      throw err;
+    }
+    const body = await readJsonSafe(res);
+    if (!res || res.status !== 200) {
+      const err = new Error((body && body.error) || ('qwen_mode_http_' + (res && res.status)));
+      err.status = res && res.status >= 400 && res.status < 600 ? res.status : 502;
+      throw err;
+    }
+    const reported = String((body && (body.activeMode || body.mode)) || want).trim().toLowerCase();
+    activeMode = reported === 'qwen' || reported === 'hemmingway' ? reported : want;
+    healthy = want === 'hemmingway' ? await probeHemmingwayHealth(activeIp) : await probeHealth(activeIp);
+    if (!healthy && res.status === 200 && !body) {
+      healthy = true;
+    }
+    if (!healthy) {
+      const err = new Error(want + '_health_not_200');
+      err.status = 503;
+      throw err;
+    }
+    noteActivity();
+    emitSseEvent('qwen.mode.ready', { hostname: hostname, activeMode: activeMode, activeIp: activeIp });
+    return snapshot();
+  }
+
+  function ensureMode(target, opts) {
+    const want = String(target || '').trim().toLowerCase();
+    if (modeFlight && modeFlightTarget === want) return modeFlight;
+    if (modeFlight) {
+      const prior = modeFlight;
+      const chained = prior.then(function () {
+        return ensureMode(want, opts);
+      }, function () {
+        return ensureMode(want, opts);
+      });
+      return chained;
+    }
+    modeFlightTarget = want;
+    modeFlight = runEnsureMode(want).finally(function () {
+      modeFlight = null;
+      modeFlightTarget = '';
+    });
+    return modeFlight;
+  }
+
+  function prepareForQwenInference() {
+    if (activeMode === 'hemmingway' || activeMode === 'switching' || modeFlight) {
+      const pending = ensureMode('qwen');
+      pending.catch(function () {});
+      return { ready: false, reason: 'switching_to_qwen', activeMode: 'switching' };
+    }
+    return { ready: true, reason: '', activeMode: activeMode === 'stopped' ? 'qwen' : activeMode };
+  }
+
   async function runSleep(opts) {
     clearIdleTimer();
     state = QWEN_STATES.STOPPING;
     waking = false;
+    activeMode = 'switching';
     try {
       if (provisioner && typeof provisioner.stop === 'function') {
         await provisioner.stop();
       }
       healthy = false;
       activeIp = '';
+      activeMode = 'stopped';
       onAdoptIp('');
       state = QWEN_STATES.STOPPED;
       emitSseEvent('qwen.sleep.completed', { hostname: hostname, reason: (opts && opts.reason) || 'manual' });
@@ -216,8 +392,21 @@ function createQwenLifecycle(deps) {
   }
 
   async function refreshHealth() {
+    if (state === QWEN_STATES.STOPPED) {
+      activeMode = 'stopped';
+      healthy = false;
+      return snapshot();
+    }
     if (activeIp || hostname) {
-      healthy = await probeHealth(activeIp);
+      await refreshModeFromDaemon();
+      if (activeMode === 'hemmingway') {
+        healthy = await probeHemmingwayHealth(activeIp);
+      } else if (activeMode === 'switching') {
+        healthy = false;
+      } else {
+        healthy = await probeHealth(activeIp);
+        if (healthy && (activeMode === 'stopped' || !activeMode)) activeMode = 'qwen';
+      }
       if (healthy && state !== QWEN_STATES.WAKING && state !== QWEN_STATES.STOPPING) {
         state = QWEN_STATES.ONLINE;
       }
@@ -244,6 +433,8 @@ function createQwenLifecycle(deps) {
     adoptLiveIp: adoptLiveIp,
     refreshHealth: refreshHealth,
     markUnhealthy: markUnhealthy,
+    ensureMode: ensureMode,
+    prepareForQwenInference: prepareForQwenInference,
     dispose: dispose,
     QWEN_STATES: QWEN_STATES
   };

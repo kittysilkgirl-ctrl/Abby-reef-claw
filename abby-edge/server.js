@@ -724,6 +724,22 @@ function buildConfig(env, overrides) {
     qwenWakeTimeoutMs: o.qwenWakeTimeoutMs || Number(e.QWEN_WAKE_TIMEOUT_MS || 180000),
     qwenBootstrapTimeoutMs: o.qwenBootstrapTimeoutMs || Number(e.QWEN_BOOTSTRAP_TIMEOUT_MS || 900000),
     qwenHealthPath: o.qwenHealthPath || e.QWEN_HEALTH_PATH || '/health',
+    qwenInitialMode: o.qwenInitialMode || e.QWEN_INITIAL_MODE || 'qwen',
+    qwenModeDaemonPort: o.qwenModeDaemonPort || Number(e.QWEN_MODE_DAEMON_PORT || 8792),
+    qwenModeDaemonToken: o.qwenModeDaemonToken !== undefined
+      ? o.qwenModeDaemonToken
+      : (e.QWEN_MODE_DAEMON_TOKEN || e.GPU_MODE_DAEMON_TOKEN || ''),
+    gpuModeDaemonToken: o.gpuModeDaemonToken !== undefined
+      ? o.gpuModeDaemonToken
+      : (e.GPU_MODE_DAEMON_TOKEN || e.QWEN_MODE_DAEMON_TOKEN || ''),
+    qwenModeSwitchTimeoutMs: o.qwenModeSwitchTimeoutMs || Number(e.QWEN_MODE_SWITCH_TIMEOUT_MS || 900000),
+    qwenModeDaemonScript: o.qwenModeDaemonScript || e.QWEN_MODE_DAEMON_SCRIPT || '',
+    hemmingwayVllmPort: o.hemmingwayVllmPort || Number(e.HEMMINGWAY_VLLM_PORT || 8001),
+    hemmingwayGcsUri: o.hemmingwayGcsUri !== undefined ? o.hemmingwayGcsUri : (e.HEMMINGWAY_GCS_URI || ''),
+    qwenGcsUri: o.qwenGcsUri !== undefined ? o.qwenGcsUri : (e.QWEN_GCS_URI || ''),
+    hemmingwayPrepullOnWake: o.hemmingwayPrepullOnWake !== undefined
+      ? Boolean(o.hemmingwayPrepullOnWake)
+      : !/^(0|false|no|off)$/i.test(String(e.HEMMINGWAY_PREPULL_ON_WAKE === undefined ? 'true' : e.HEMMINGWAY_PREPULL_ON_WAKE)),
     qwenExecFileFn: o.qwenExecFileFn || null,
     qwenFetch: o.qwenFetch || null,
     gcpSpotBackend: o.gcpSpotBackend || null,
@@ -775,7 +791,7 @@ function buildConfig(env, overrides) {
     comfyRenderUrl: o.comfyRenderUrl !== undefined ? o.comfyRenderUrl : (e.COMFY_RENDER_URL || ''),
     hemmingwayVllmUrl: o.hemmingwayVllmUrl !== undefined
       ? o.hemmingwayVllmUrl
-      : (e.HEMMINGWAY_VLLM_URL || 'http://comfy-render-1:8001/v1/chat/completions'),
+      : (e.HEMMINGWAY_VLLM_URL || 'http://colab-qwen-g4:8001/v1/chat/completions'),
     hemmingwayHealthUrl: o.hemmingwayHealthUrl !== undefined
       ? o.hemmingwayHealthUrl
       : (e.HEMMINGWAY_HEALTH_URL || (e.HEMMINGWAY_VLLM_URL || o.hemmingwayVllmUrl
@@ -989,11 +1005,29 @@ function createEdgeApp(overrides) {
   function applyQwenTailscaleTarget(ip) {
     const host = String(ip || '').trim() || String(cfg.qwenTailscaleHostname || 'colab-qwen-g4');
     const port = Number(cfg.qwenVllmPort) > 0 ? Number(cfg.qwenVllmPort) : 8000;
+    const hemmingwayPort = Number(cfg.hemmingwayVllmPort) > 0 ? Number(cfg.hemmingwayVllmPort) : 8001;
+    const modePort = Number(cfg.qwenModeDaemonPort) > 0 ? Number(cfg.qwenModeDaemonPort) : 8792;
     cfg.qwenTailscaleIp = String(ip || '').trim();
     cfg.vllmBaseUrl = 'http://' + host + ':' + port + '/v1';
     cfg.vllmUrl = cfg.vllmBaseUrl + '/chat/completions';
     cfg.vllmHealthUrl = 'http://' + host + ':' + port + '/health';
     cfg.vllmModelsUrl = cfg.vllmBaseUrl + '/models';
+    cfg.qwenModeDaemonUrl = 'http://' + host + ':' + modePort;
+    function managedHost(raw) {
+      try {
+        const parsed = new URL(String(raw || ''));
+        const name = String(parsed.hostname || '').toLowerCase();
+        return !name || name === 'colab-qwen-g4' || name.indexOf('comfy-render-1') === 0;
+      } catch (e) {
+        return true;
+      }
+    }
+    if (managedHost(cfg.hemmingwayVllmUrl)) {
+      cfg.hemmingwayVllmUrl = 'http://' + host + ':' + hemmingwayPort + '/v1/chat/completions';
+    }
+    if (managedHost(cfg.hemmingwayHealthUrl)) {
+      cfg.hemmingwayHealthUrl = 'http://' + host + ':' + hemmingwayPort + '/health';
+    }
   }
 
   function resetQwenCircuit() {
@@ -1717,6 +1751,21 @@ function createEdgeApp(overrides) {
     const extra = extraOpts || {};
     const usedModel = extra.model || cfg.qwenModel;
     const t0 = cfg.nowFn();
+    if (qwenLifecycle && typeof qwenLifecycle.prepareForQwenInference === 'function') {
+      const prep = qwenLifecycle.prepareForQwenInference();
+      if (prep && prep.ready === false) {
+        return {
+          leg: 'qwen',
+          ok: false,
+          status: 'unreachable',
+          timeoutMs: timeoutMs,
+          durationMs: cfg.nowFn() - t0,
+          error: String(prep.reason || 'qwen_mode_unavailable'),
+          model: usedModel,
+          activeMode: prep.activeMode || 'switching'
+        };
+      }
+    }
     if (!cfg.vllmKey) {
       return { leg: 'qwen', ok: false, status: 'error', timeoutMs: timeoutMs, durationMs: 0, error: 'vllm_key_missing', model: usedModel };
     }
@@ -2540,30 +2589,11 @@ function createEdgeApp(overrides) {
     nowFn: cfg.nowFn,
     fetchFn: cfg.comfyFetch || fetch,
     gpuLifecycle: gpuLifecycle,
+    getQwenSnapshot: function () { return qwenLifecycle ? qwenLifecycle.snapshot() : null; },
     tailscaleStatusFn: cfg.tailscaleStatusFn,
     execFileFn: cfg.networkExecFileFn,
     pingFn: cfg.networkPingFn,
     tcpProbeFn: cfg.networkTcpProbeFn
-  });
-
-  const hemmingwayWriter = (overrides && overrides.hemmingwayWriter) || createHemmingwayWriter({
-    cfg: cfg,
-    fetchFn: cfg.gpuFetch || cfg.comfyFetch || fetch,
-    nowFn: cfg.nowFn,
-    gpuLifecycle: gpuLifecycle
-  });
-
-  const writerRoutes = createWriterRoutes({
-    cfg: cfg,
-    writer: hemmingwayWriter,
-    gpuLifecycle: gpuLifecycle,
-    driveSink: driveSink,
-    authoriseRequest: authoriseRequest,
-    sendJson: sendJson,
-    readJsonBody: readJsonBody,
-    commitD028Reef: commitD028Reef,
-    emitSseEvent: emitSseEvent,
-    nowFn: cfg.nowFn
   });
 
   const qwenProvisioner = (overrides && overrides.qwenProvisioner) || createQwenProvisioner({
@@ -2590,6 +2620,27 @@ function createEdgeApp(overrides) {
       if (cfg.quietLogs) return;
       console.log(JSON.stringify(Object.assign({ ts: new Date(cfg.nowFn()).toISOString() }, entry || {})));
     }
+  });
+
+  const hemmingwayWriter = (overrides && overrides.hemmingwayWriter) || createHemmingwayWriter({
+    cfg: cfg,
+    fetchFn: cfg.gpuFetch || cfg.comfyFetch || fetch,
+    nowFn: cfg.nowFn,
+    qwenLifecycle: qwenLifecycle
+  });
+
+  const writerRoutes = createWriterRoutes({
+    cfg: cfg,
+    writer: hemmingwayWriter,
+    qwenLifecycle: qwenLifecycle,
+    gpuLifecycle: gpuLifecycle,
+    driveSink: driveSink,
+    authoriseRequest: authoriseRequest,
+    sendJson: sendJson,
+    readJsonBody: readJsonBody,
+    commitD028Reef: commitD028Reef,
+    emitSseEvent: emitSseEvent,
+    nowFn: cfg.nowFn
   });
 
   function sendUnknownOutcome(res, err, correlationId, startedAt, routeName) {
@@ -2735,12 +2786,14 @@ function createEdgeApp(overrides) {
   function handleHealth(res, startedAt) {
     const now = cfg.nowFn();
     const gpuSnap = gpuLifecycle && gpuLifecycle.snapshot ? gpuLifecycle.snapshot() : {};
+    const qwenSnap = qwenLifecycle && qwenLifecycle.snapshot ? qwenLifecycle.snapshot() : {};
     sendJson(res, 200, {
       status: 'ok',
       version: 'd075',
-      gpuMode: gpuSnap.gpuMode || 'unknown',
+      gpuMode: qwenSnap.activeMode || gpuSnap.gpuMode || 'unknown',
+      activeMode: qwenSnap.activeMode || 'stopped',
       hemmingwayConfigured: Boolean(cfg.hemmingwayApiKey && cfg.hemmingwayVllmUrl),
-      hemmingwayHealthy: Boolean(gpuSnap.hemmingwayHealthy),
+      hemmingwayHealthy: Boolean(qwenSnap.activeMode === 'hemmingway' && qwenSnap.healthy),
       activeZone: gpuSnap.activeZone || cfg.gcpZone || 'europe-west1-b',
       activeInstanceName: gpuSnap.activeInstanceName || cfg.gcpVmName || 'comfy-render-1',
       activeIp: gpuSnap.activeIp || '',
@@ -3564,7 +3617,7 @@ function createEdgeApp(overrides) {
       return;
     }
 
-    if (cleanPath === '/v1/writer/status' || cleanPath === '/v1/writer/hemmingway' || cleanPath === '/v1/gpu/mode') {
+    if (cleanPath === '/v1/writer/status' || cleanPath === '/v1/writer/hemmingway' || cleanPath === '/v1/gpu/mode' || cleanPath === '/v1/qwen/mode') {
       writerRoutes.handle(req, res, cleanPath, startedAt).catch(function (err) {
         sendJson(res, 500, { error: String((err && err.message) || 'writer_route_failed') }, '', startedAt);
       });

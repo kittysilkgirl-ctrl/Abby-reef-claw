@@ -272,9 +272,7 @@ function createNetworkStatus(deps) {
     const comfyServices = await probeComfyServices();
     const clawServices = await probeClawServices();
     let life = gpuLifecycle && typeof gpuLifecycle.snapshot === 'function' ? gpuLifecycle.snapshot() : {};
-    if (gpuLifecycle && typeof gpuLifecycle.getGpuModeSnapshot === 'function' && (cfg.gpuModeDaemonUrl || cfg.hemmingwayHealthUrl)) {
-      try { life = await gpuLifecycle.getGpuModeSnapshot(); } catch (e) {}
-    }
+    const qwenSnap = typeof d.getQwenSnapshot === 'function' ? (d.getQwenSnapshot() || {}) : {};
 
     nodes.forEach(function (node) {
       const key = hostnameKey(node.hostname);
@@ -282,13 +280,21 @@ function createNetworkStatus(deps) {
         node.services = comfyServices;
         node.gcp_status = comfyServices.gcp_status;
         node.lifecycle_state = life.lifecycle_state;
-        node.gpuMode = life.gpuMode || 'unknown';
-        node.hemmingwayHealthy = Boolean(life.hemmingwayHealthy);
+        node.gpuMode = 'comfyui';
+        node.role = 'comfyui-only';
+        node.hemmingwayHealthy = false;
         node.cooldown_remaining_sec = life.cooldown_remaining_sec || 0;
         node.activeZone = life.activeZone || '';
         node.activeInstanceName = life.activeInstanceName || '';
         node.activeIp = life.activeIp || '';
         node.billingTier = life.billingTier || '';
+      } else if (key === 'colab-qwen-g4') {
+        node.activeMode = qwenSnap.activeMode || 'stopped';
+        node.gpuMode = qwenSnap.activeMode || 'stopped';
+        node.qwenHealthy = Boolean(qwenSnap.healthy && qwenSnap.activeMode === 'qwen');
+        node.hemmingwayHealthy = Boolean(qwenSnap.healthy && qwenSnap.activeMode === 'hemmingway');
+        node.lifecycle_state = qwenSnap.state || 'STOPPED';
+        node.activeIp = qwenSnap.activeIp || node.tailscale_ip || '';
       } else if (key === 'claw-vm' || node.is_self) {
         node.services = clawServices;
       }

@@ -1369,7 +1369,12 @@ function createGpuLifecycle(deps) {
 
   async function ensureGpuMode(targetMode, opts) {
     const target = String(targetMode || '').trim().toLowerCase();
-    if (target !== 'comfyui' && target !== 'hemmingway') {
+    if (target === 'hemmingway') {
+      const err = new Error('hemmingway_not_on_comfy');
+      err.status = 409;
+      throw err;
+    }
+    if (target !== 'comfyui') {
       const err = new Error('invalid_mode');
       err.status = 400;
       throw err;

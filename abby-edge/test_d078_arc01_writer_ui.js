@@ -24,7 +24,9 @@ describe('D-079 /ARC01 Writer surface', function () {
     assert.ok(html.indexOf('id="writerPrompt"') !== -1);
     assert.ok(html.indexOf('id="btnWriterVoice"') !== -1);
     assert.ok(html.indexOf('Save to Drive') !== -1);
-    assert.ok(html.indexOf('Switch GPU Mode (Hemmingway / ComfyUI)') !== -1);
+    assert.ok(html.indexOf('Switch colab-qwen-g4 mode (Qwen / Hemmingway)') !== -1);
+    assert.ok(html.indexOf('colab-qwen-g4') !== -1);
+    assert.ok(html.indexOf('ComfyUI only') !== -1);
     assert.ok(html.indexOf('Thinking Trace') !== -1);
     assert.ok(html.indexOf('Copy Prose') !== -1);
     assert.ok(html.indexOf('Send Back to Rewrite') !== -1);
@@ -40,17 +42,15 @@ describe('D-079 /ARC01 Writer surface', function () {
     assert.ok(html.indexOf('/v1/writer/hemmingway') !== -1);
     assert.ok(html.indexOf('/v1/writer/status') !== -1);
     assert.ok(html.indexOf('/v1/gpu/mode') !== -1);
-    assert.ok(html.indexOf('WAKING_GPU') !== -1);
-    assert.ok(html.indexOf('SWITCHING_GPU_MODE') !== -1);
-    assert.ok(html.indexOf('Waking GPU...') !== -1);
+    assert.ok(html.indexOf('qwen.mode.switching') !== -1);
     assert.ok(html.indexOf('Switching to Hemmingway...') !== -1);
     assert.ok(html.indexOf('Hemmingway Ready') !== -1);
-    assert.ok(html.indexOf('Busy: ComfyUI Rendering') !== -1);
-    assert.ok(html.indexOf('r.status === 409') !== -1);
     assert.ok(html.indexOf('Your draft is still here') !== -1);
     assert.ok(html.indexOf('writerThinkingWrap").open = false') !== -1);
-    assert.ok(html.indexOf('GPU mode:') !== -1);
+    assert.ok(html.indexOf('colab-qwen-g4 mode:') !== -1);
+    assert.ok(html.indexOf('ComfyUI only') !== -1);
     assert.ok(html.indexOf('idle watchdog:') !== -1);
+    assert.strictEqual(html.indexOf('Switch GPU Mode (Hemmingway / ComfyUI)'), -1);
   });
 
   it('keeps the OpenClaw skill on the non-commercial boundary and D-051', function () {
