@@ -614,7 +614,9 @@ const REEF_D084_INDEX_STATEMENTS = [
   'DEFINE INDEX IF NOT EXISTS idx_subject_key ON TABLE adhesive_token FIELDS subjectKey;',
   'DEFINE INDEX IF NOT EXISTS idx_gravity ON TABLE adhesive_token FIELDS gravity;',
   'DEFINE INDEX IF NOT EXISTS idx_superseded ON TABLE adhesive_token FIELDS superseded;',
-  'DEFINE INDEX IF NOT EXISTS idx_session ON TABLE adhesive_token FIELDS sessionId;'
+  'DEFINE INDEX IF NOT EXISTS idx_session ON TABLE adhesive_token FIELDS sessionId;',
+  'DEFINE TABLE IF NOT EXISTS supersedes TYPE RELATION IN adhesive_token OUT adhesive_token;',
+  'DEFINE TABLE IF NOT EXISTS adheres_to TYPE RELATION IN adhesive_token OUT adhesive_token;'
 ];
 
 module.exports = {

@@ -14,12 +14,15 @@ const INDEX_STATEMENTS = [
   'DEFINE INDEX IF NOT EXISTS idx_subject_key ON TABLE adhesive_token FIELDS subjectKey;',
   'DEFINE INDEX IF NOT EXISTS idx_gravity ON TABLE adhesive_token FIELDS gravity;',
   'DEFINE INDEX IF NOT EXISTS idx_superseded ON TABLE adhesive_token FIELDS superseded;',
-  'DEFINE INDEX IF NOT EXISTS idx_session ON TABLE adhesive_token FIELDS sessionId;'
+  'DEFINE INDEX IF NOT EXISTS idx_session ON TABLE adhesive_token FIELDS sessionId;',
+  'DEFINE TABLE IF NOT EXISTS supersedes TYPE RELATION IN adhesive_token OUT adhesive_token;',
+  'DEFINE TABLE IF NOT EXISTS adheres_to TYPE RELATION IN adhesive_token OUT adhesive_token;'
 ];
 
 function parseArgs(argv) {
   return {
-    dryRun: argv.indexOf('--dry-run') !== -1
+    dryRun: argv.indexOf('--dry-run') !== -1,
+    writeBackup: argv.indexOf('--write-backup') !== -1
   };
 }
 
@@ -66,6 +69,28 @@ function lastRows(statements) {
   return [];
 }
 
+function sanitizeSurrealDetail(value, cfg) {
+  let text = '';
+  if (value == null) text = '';
+  else if (typeof value === 'string') text = value;
+  else {
+    try { text = JSON.stringify(value); } catch (e) { text = String(value); }
+  }
+  if (cfg && cfg.pass) text = text.split(String(cfg.pass)).join('[redacted]');
+  if (cfg && cfg.user && cfg.pass) {
+    const basic = Buffer.from(String(cfg.user) + ':' + String(cfg.pass)).toString('base64');
+    if (basic) text = text.split(basic).join('[redacted]');
+  }
+  text = text.replace(/Basic\s+[A-Za-z0-9+/=]+/gi, 'Basic [redacted]');
+  text = text.replace(/(pass(word)?|secret|token|authorization)\s*[:=]\s*\S+/gi, '$1=[redacted]');
+  return text.replace(/\s+/g, ' ').trim().slice(0, 240);
+}
+
+function surrealFailure(code, detail, cfg) {
+  const clean = sanitizeSurrealDetail(detail, cfg);
+  return new Error(clean ? (code + ':' + clean) : code);
+}
+
 async function surrealQuery(cfg, sqlText, vars) {
   if (!cfg.pass) throw new Error('surreal_unconfigured');
   const auth = Buffer.from(cfg.user + ':' + cfg.pass).toString('base64');
@@ -83,12 +108,14 @@ async function surrealQuery(cfg, sqlText, vars) {
   });
   if (!r.ok) throw new Error('surreal_http_' + r.status);
   const rpcData = await r.json();
-  if (rpcData && rpcData.error) throw new Error('surreal_rpc_error');
+  if (rpcData && rpcData.error) {
+    throw surrealFailure('surreal_rpc_error', rpcData.error.message || rpcData.error.detail || rpcData.error, cfg);
+  }
   const statements = Array.isArray(rpcData)
     ? rpcData
     : (rpcData && Array.isArray(rpcData.result) ? rpcData.result : []);
   const bad = statements.find(function (s) { return s && s.status && s.status !== 'OK'; });
-  if (bad) throw new Error('surreal_statement_failed');
+  if (bad) throw surrealFailure('surreal_statement_failed', bad.result || bad.detail || bad, cfg);
   return statements;
 }
 
@@ -150,11 +177,39 @@ function classify(rows) {
   return { facetNull: facetNull, poison: poison, smoke: smoke, unverified: unverified, seeds: seeds, deleteIds: deleteIds };
 }
 
-async function exportBackup(rows) {
-  fs.writeFileSync(BACKUP_PATH, JSON.stringify({ exportedAt: new Date().toISOString(), count: rows.length, rows: rows }, null, 2));
-  const st = fs.statSync(BACKUP_PATH);
+function backupStamp(now) {
+  return String(now || new Date().toISOString()).replace(/[:.]/g, '-');
+}
+
+function resolveBackupTarget(opts) {
+  const options = opts || {};
+  const primary = options.primaryPath || BACKUP_PATH;
+  const exists = fs.existsSync(primary);
+  if (options.dryRun && exists && !options.writeBackup) {
+    return { path: primary, write: false, preserved: true, sibling: false };
+  }
+  if (exists) {
+    const dir = path.dirname(primary);
+    const base = path.basename(primary, '.json');
+    return {
+      path: path.join(dir, base + '.' + backupStamp(options.now) + '.json'),
+      write: true,
+      preserved: true,
+      sibling: true
+    };
+  }
+  return { path: primary, write: true, preserved: false, sibling: false };
+}
+
+async function exportBackup(rows, backupPath) {
+  const target = backupPath || BACKUP_PATH;
+  if (fs.existsSync(target) && target === BACKUP_PATH) {
+    throw new Error('backup_exists');
+  }
+  fs.writeFileSync(target, JSON.stringify({ exportedAt: new Date().toISOString(), count: rows.length, rows: rows }, null, 2));
+  const st = fs.statSync(target);
   if (!st || !st.size) throw new Error('backup_empty');
-  return { path: BACKUP_PATH, bytes: st.size, count: rows.length };
+  return { path: target, bytes: st.size, count: rows.length };
 }
 
 async function main() {
@@ -168,8 +223,16 @@ async function main() {
 
   const allStmts = await surrealQuery(cfg, 'SELECT * FROM adhesive_token;', {});
   const rows = lastRows(allStmts);
-  const backup = await exportBackup(rows);
-  if (!fs.existsSync(BACKUP_PATH) || fs.statSync(BACKUP_PATH).size <= 0) {
+  const backupPlan = resolveBackupTarget({ dryRun: args.dryRun, writeBackup: args.writeBackup });
+  let backup;
+  if (backupPlan.write) {
+    backup = await exportBackup(rows, backupPlan.path);
+  } else {
+    const st = fs.statSync(backupPlan.path);
+    if (!st || !st.size) throw new Error('backup_empty');
+    backup = { path: backupPlan.path, bytes: st.size, count: rows.length, preserved: true };
+  }
+  if (!backup || !backup.path || !fs.existsSync(backup.path) || fs.statSync(backup.path).size <= 0) {
     throw new Error('backup_missing');
   }
 
@@ -198,6 +261,7 @@ async function main() {
     for (let i = 0; i < plan.seeds.length; i += 1) {
       if (plan.deleteIds.indexOf(plan.seeds[i]) !== -1) continue;
       await surrealQuery(
+        cfg,
         'UPDATE $id SET gravity = $gravity, status = $status, superseded = $superseded;',
         { id: plan.seeds[i], gravity: 'PINNED', status: 'confirmed', superseded: false }
       );
@@ -218,7 +282,7 @@ const isDirect = process.argv[1] && path.resolve(process.argv[1]) === path.resol
 
 if (isDirect) {
   main().catch(function (err) {
-    console.log(JSON.stringify({ ok: false, error: String((err && err.message) || err).slice(0, 160) }));
+    console.log(JSON.stringify({ ok: false, error: String((err && err.message) || err).slice(0, 400) }));
     process.exit(1);
   });
 }
@@ -227,11 +291,14 @@ export {
   BACKUP_PATH,
   POISON_IDS,
   SMOKE_MARKERS,
+  INDEX_STATEMENTS,
   classify,
   isFacetNull,
   isPoison,
   isSmoke,
   isUnverifiedFact,
   isSeedRow,
-  parseArgs
+  parseArgs,
+  resolveBackupTarget,
+  sanitizeSurrealDetail
 };
