@@ -338,6 +338,20 @@ function buildConsoleHtml(opts) {
     '</div>\n' +
     '<p class="status" id="gpuPowerStatus"></p>\n' +
     '</div>\n' +
+    '<div class="card" id="qwenPowerCard">\n' +
+    '<h3>colab-qwen-g4</h3>\n' +
+    '<p class="badge" id="qwenPowerBadge">Qwen UNKNOWN</p>\n' +
+    '<p class="caption" id="qwenBackendCaption">Backend: colab</p>\n' +
+    '<p class="caption" id="qwenStateCaption">State: STOPPED</p>\n' +
+    '<p class="caption" id="qwenIpCaption">Tailscale IP: none</p>\n' +
+    '<p class="caption" id="qwenIdleCaption">Idle sleep: idle</p>\n' +
+    '<p class="caption" id="qwenCircuitCaption">Circuit breaker: closed</p>\n' +
+    '<div class="row">\n' +
+    '<button type="button" class="primary" id="btnQwenWake">Wake Qwen</button>\n' +
+    '<button type="button" class="danger" id="btnQwenSleep">Stop Qwen</button>\n' +
+    '</div>\n' +
+    '<p class="status" id="qwenPowerStatus"></p>\n' +
+    '</div>\n' +
     '<div id="networkNodeList"></div>\n' +
     '<p class="status" id="networkStatusLine"></p>\n' +
     '</section>\n' +
@@ -2516,6 +2530,7 @@ function buildConsoleHtml(opts) {
     '    }\n' +
     '    renderNetworkCards(r.json || {});\n' +
     '    renderGpuPower(r.json || {});\n' +
+    '    refreshQwenPower().catch(function () {});\n' +
     '    if ($("networkStatusLine")) $("networkStatusLine").textContent = verify ? "Verified ping complete." : "Tailnet snapshot loaded.";\n' +
     '  }\n' +
     '  async function wakeGpu() {\n' +
@@ -2547,6 +2562,49 @@ function buildConsoleHtml(opts) {
     '    renderGpuPower(r.json || {});\n' +
     '    if ($("gpuPowerStatus")) $("gpuPowerStatus").textContent = "Sleep accepted. GCP " + ((r.json && r.json.gcp_status) || "") + ".";\n' +
     '    refreshNetworkStatus(false).catch(function () {});\n' +
+    '  }\n' +
+    '  function renderQwenPower(info) {\n' +
+    '    var data = info || {};\n' +
+    '    var healthy = data.healthy === true;\n' +
+    '    var state = data.state || "UNKNOWN";\n' +
+    '    if ($("qwenPowerBadge")) $("qwenPowerBadge").textContent = healthy ? "Qwen ONLINE" : ("Qwen " + state);\n' +
+    '    if ($("qwenBackendCaption")) $("qwenBackendCaption").textContent = "Backend: " + (data.backend || "colab");\n' +
+    '    if ($("qwenStateCaption")) $("qwenStateCaption").textContent = "State: " + state + (data.waking ? " · waking" : "");\n' +
+    '    if ($("qwenIpCaption")) $("qwenIpCaption").textContent = "Tailscale IP: " + (data.activeIp || "none");\n' +
+    '    if ($("qwenIdleCaption")) {\n' +
+    '      var idle = Number(data.idleRemainingSec || 0);\n' +
+    '      $("qwenIdleCaption").textContent = idle > 0 ? ("Idle sleep in " + idle + " s") : "Idle sleep: idle";\n' +
+    '    }\n' +
+    '    var circuit = data.circuitBreaker || {};\n' +
+    '    if ($("qwenCircuitCaption")) $("qwenCircuitCaption").textContent = "Circuit breaker: " + (circuit.state || "closed");\n' +
+    '  }\n' +
+    '  async function refreshQwenPower() {\n' +
+    '    var r = await getJson("/api/qwen/status");\n' +
+    '    if (!r.ok) {\n' +
+    '      if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = (r.json && r.json.error) || "Qwen status failed.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    renderQwenPower(r.json || {});\n' +
+    '  }\n' +
+    '  async function wakeQwen() {\n' +
+    '    if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = "Waking colab-qwen-g4.";\n' +
+    '    var r = await postJson("/api/qwen/wake", {}, true);\n' +
+    '    if (!r.ok) {\n' +
+    '      if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = (r.json && r.json.error) || "Wake Qwen failed.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    renderQwenPower(r.json || {});\n' +
+    '    if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = "Wake accepted. State " + ((r.json && r.json.state) || "") + ".";\n' +
+    '  }\n' +
+    '  async function sleepQwen() {\n' +
+    '    if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = "Stopping colab-qwen-g4.";\n' +
+    '    var r = await postJson("/api/qwen/sleep", {}, true);\n' +
+    '    if (!r.ok) {\n' +
+    '      if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = (r.json && r.json.error) || "Stop Qwen failed.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    renderQwenPower(r.json || {});\n' +
+    '    if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = "Stop accepted. State " + ((r.json && r.json.state) || "") + ".";\n' +
     '  }\n' +
 
     '  function readStudioPhoto() {\n' +
@@ -2995,6 +3053,8 @@ function buildConsoleHtml(opts) {
     '  if ($("btnNetworkVerify")) $("btnNetworkVerify").addEventListener("click", function () { refreshNetworkStatus(true); });\n' +
     '  if ($("btnGpuWake")) $("btnGpuWake").addEventListener("click", function () { wakeGpu(); });\n' +
     '  if ($("btnGpuSleep")) $("btnGpuSleep").addEventListener("click", function () { sleepGpu(); });\n' +
+    '  if ($("btnQwenWake")) $("btnQwenWake").addEventListener("click", function () { wakeQwen(); });\n' +
+    '  if ($("btnQwenSleep")) $("btnQwenSleep").addEventListener("click", function () { sleepQwen(); });\n' +
 
     '  restoreStoredModels();\n' +
     '  $("perLegToggle").addEventListener("change", renderChrome);\n' +

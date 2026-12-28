@@ -1,0 +1,244 @@
+'use strict';
+
+const { spawn } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+
+const SECRET_PATTERNS = [
+  /tskey-[0-9A-Za-z_-]{8,}/g,
+  /ya29\.[0-9A-Za-z._-]+/g,
+  /Bearer\s+[0-9A-Za-z._\-]+/gi,
+  /TAILSCALE_AUTHKEY_QWEN=\S+/g
+];
+
+function redactSecrets(text) {
+  let out = String(text || '');
+  SECRET_PATTERNS.forEach(function (re) {
+    out = out.replace(re, '[redacted]');
+  });
+  return out;
+}
+
+function firstTailscaleIpv4(statusJson, hostname) {
+  const data = statusJson && typeof statusJson === 'object' ? statusJson : {};
+  const want = String(hostname || 'colab-qwen-g4').toLowerCase();
+  const nodes = [];
+  if (data.Self) nodes.push(data.Self);
+  const peers = data.Peer && typeof data.Peer === 'object' ? data.Peer : {};
+  Object.keys(peers).forEach(function (key) {
+    nodes.push(peers[key]);
+  });
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i] || {};
+    const host = String(node.HostName || (node.Hostinfo && node.Hostinfo.Hostname) || '').replace(/\.$/, '').toLowerCase();
+    const dns = String(node.DNSName || '').replace(/\.$/, '').toLowerCase();
+    if (host !== want && dns.indexOf(want) !== 0) continue;
+    const ips = node.TailscaleIPs || node.AllowedIPs || [];
+    for (let j = 0; j < ips.length; j += 1) {
+      const ip = String(ips[j] || '').split('/')[0];
+      if (/^100\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip)) return ip;
+    }
+  }
+  return '';
+}
+
+function defaultExecFile(bin, args, opts) {
+  const options = opts || {};
+  return new Promise(function (resolve, reject) {
+    const child = spawn(bin, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: options.env || process.env
+    });
+    let stdout = '';
+    let stderr = '';
+    const timeoutMs = Number(options.timeout) > 0 ? Number(options.timeout) : 120000;
+    const timer = setTimeout(function () {
+      try { child.kill('SIGTERM'); } catch (e) {}
+    }, timeoutMs);
+    child.stdout.on('data', function (chunk) { stdout += String(chunk); });
+    child.stderr.on('data', function (chunk) { stderr += String(chunk); });
+    child.on('error', function (err) {
+      clearTimeout(timer);
+      err.stdout = stdout;
+      err.stderr = stderr;
+      reject(err);
+    });
+    child.on('close', function (code) {
+      clearTimeout(timer);
+      if (code !== 0) {
+        const err = new Error(redactSecrets(stderr || ('exit_' + code)));
+        err.code = code;
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+        return;
+      }
+      resolve({ stdout: stdout, stderr: stderr });
+    });
+    if (options.stdin) {
+      child.stdin.end(String(options.stdin));
+    } else {
+      child.stdin.end();
+    }
+  });
+}
+
+function createColabBackend(deps) {
+  const d = deps || {};
+  const cfg = d.cfg || {};
+  const execFileFn = typeof d.execFileFn === 'function'
+    ? d.execFileFn
+    : (cfg.quietLogs
+      ? async function () {
+        const err = new Error('colab_cli_unavailable_in_test_mode');
+        err.status = 503;
+        throw err;
+      }
+      : defaultExecFile);
+  const logFn = typeof d.logFn === 'function' ? d.logFn : function () {};
+  const cliBin = String(cfg.colabCliBin || 'colab');
+  const sessionName = String(cfg.colabSessionName || 'colab-qwen-g4');
+  const gpu = String(cfg.colabGpu || 'G4');
+  const extraNewArgs = String(cfg.colabNewArgs || '').trim();
+  const bootstrapPath = String(cfg.qwenBootstrapScript || path.join(__dirname, '..', 'ops', 'qwen-colab-bootstrap.sh'));
+  const authMode = String(cfg.colabAuth || 'oauth2');
+
+  function cliArgs(rest) {
+    const args = [];
+    if (authMode) args.push('--auth=' + authMode);
+    return args.concat(rest);
+  }
+
+  async function runCli(rest, opts) {
+    const args = cliArgs(rest);
+    logFn({ msg: 'qwen_colab_cli', bin: cliBin, args: args.filter(function (a) { return String(a).indexOf('tskey-') === -1; }) });
+    try {
+      return await execFileFn(cliBin, args, opts || {});
+    } catch (err) {
+      const wrapped = new Error(redactSecrets((err && (err.stderr || err.message)) || 'colab_cli_failed'));
+      wrapped.status = 502;
+      wrapped.code = err && err.code;
+      throw wrapped;
+    }
+  }
+
+  async function provision() {
+    const newArgs = ['new', '-s', sessionName, '--gpu', gpu];
+    if (extraNewArgs) {
+      extraNewArgs.split(/\s+/).forEach(function (part) {
+        if (part) newArgs.push(part);
+      });
+    }
+    await runCli(newArgs, { timeout: Number(cfg.qwenWakeTimeoutMs) > 0 ? Number(cfg.qwenWakeTimeoutMs) : 180000 });
+
+    const remoteScript = '/content/qwen-colab-bootstrap.sh';
+    if (fs.existsSync(bootstrapPath)) {
+      await runCli(['upload', '-s', sessionName, bootstrapPath, remoteScript]);
+    }
+
+    const authKey = String(cfg.tailscaleAuthKeyQwen || '');
+    const modelName = String(cfg.qwenModelName || cfg.qwenModel || 'qwen4-35b-a3b');
+    const hfModel = String(cfg.qwenHfModel || modelName);
+    const port = String(cfg.qwenVllmPort || 8000);
+    const hostname = String(cfg.qwenTailscaleHostname || 'colab-qwen-g4');
+    const extraVllm = String(cfg.qwenVllmExtraArgs || '--enable-prefix-caching');
+
+    const remoteCmd = [
+      'IFS= read -r TAILSCALE_AUTHKEY_QWEN',
+      'export TAILSCALE_AUTHKEY_QWEN',
+      'export QWEN_MODEL_NAME=' + JSON.stringify(modelName),
+      'export QWEN_HF_MODEL=' + JSON.stringify(hfModel),
+      'export QWEN_VLLM_PORT=' + JSON.stringify(port),
+      'export QWEN_TAILSCALE_HOSTNAME=' + JSON.stringify(hostname),
+      'export QWEN_VLLM_EXTRA_ARGS=' + JSON.stringify(extraVllm),
+      'bash ' + remoteScript
+    ].join('; ');
+
+    await runCli(['ssh', '-s', sessionName, '--', 'bash', '-lc', remoteCmd], {
+      timeout: Number(cfg.qwenBootstrapTimeoutMs) > 0 ? Number(cfg.qwenBootstrapTimeoutMs) : 900000,
+      stdin: authKey + '\n'
+    });
+
+    return { ok: true, backend: 'colab', sessionName: sessionName, hostname: hostname };
+  }
+
+  async function stop() {
+    await runCli(['stop', '-s', sessionName], { timeout: 120000 });
+    return { ok: true, backend: 'colab', stopped: true };
+  }
+
+  return {
+    name: 'colab',
+    provision: provision,
+    stop: stop
+  };
+}
+
+function createGcpSpotBackend(deps) {
+  const d = deps || {};
+  const injected = d.gcpSpotBackend || null;
+
+  async function provision() {
+    if (injected && typeof injected.provision === 'function') return injected.provision();
+    const err = new Error('gcp_spot_not_configured');
+    err.status = 501;
+    throw err;
+  }
+
+  async function stop() {
+    if (injected && typeof injected.stop === 'function') return injected.stop();
+    const err = new Error('gcp_spot_not_configured');
+    err.status = 501;
+    throw err;
+  }
+
+  return {
+    name: 'gcp_spot',
+    provision: provision,
+    stop: stop
+  };
+}
+
+function createQwenProvisioner(deps) {
+  const d = deps || {};
+  const cfg = d.cfg || {};
+  const backends = {
+    colab: (d.backends && d.backends.colab) || createColabBackend(d),
+    gcp_spot: (d.backends && d.backends.gcp_spot) || createGcpSpotBackend(d)
+  };
+
+  function resolveBackendName() {
+    const raw = String(cfg.qwenBackend || 'colab').trim().toLowerCase();
+    return raw === 'gcp_spot' ? 'gcp_spot' : 'colab';
+  }
+
+  function getBackend() {
+    return backends[resolveBackendName()];
+  }
+
+  async function provision() {
+    return getBackend().provision();
+  }
+
+  async function stop() {
+    return getBackend().stop();
+  }
+
+  return {
+    resolveBackendName: resolveBackendName,
+    getBackend: getBackend,
+    provision: provision,
+    stop: stop,
+    firstTailscaleIpv4: firstTailscaleIpv4,
+    redactSecrets: redactSecrets
+  };
+}
+
+module.exports = {
+  createQwenProvisioner: createQwenProvisioner,
+  createColabBackend: createColabBackend,
+  createGcpSpotBackend: createGcpSpotBackend,
+  firstTailscaleIpv4: firstTailscaleIpv4,
+  redactSecrets: redactSecrets,
+  defaultExecFile: defaultExecFile
+};
