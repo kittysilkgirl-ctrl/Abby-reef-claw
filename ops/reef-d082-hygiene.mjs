@@ -4,7 +4,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const BACKUP_PATH = '/tmp/reef-backup-pre-d082.json';
+const DEFAULT_BACKUP_DIR = '/tmp';
+const BACKUP_FILENAME = 'reef-backup-pre-d082.json';
+const BACKUP_PATH = DEFAULT_BACKUP_DIR + '/' + BACKUP_FILENAME;
 const POISON_IDS = [
   'adhesive_token:88dk3v943opsoky9x39l',
   'adhesive_token:4yogrv8s9s99pxh7uf0e'
@@ -181,9 +183,23 @@ function backupStamp(now) {
   return String(now || new Date().toISOString()).replace(/[:.]/g, '-');
 }
 
+function resolveBackupDir(opts) {
+  const options = opts || {};
+  if (options.backupDir && String(options.backupDir).trim()) return String(options.backupDir).trim();
+  const envDir = process.env.REEF_BACKUP_DIR;
+  if (envDir && String(envDir).trim()) return String(envDir).trim();
+  return DEFAULT_BACKUP_DIR;
+}
+
+function resolveBackupPath(opts) {
+  const options = opts || {};
+  if (options.primaryPath && String(options.primaryPath).trim()) return String(options.primaryPath).trim();
+  return path.join(resolveBackupDir(options), BACKUP_FILENAME);
+}
+
 function resolveBackupTarget(opts) {
   const options = opts || {};
-  const primary = options.primaryPath || BACKUP_PATH;
+  const primary = resolveBackupPath(options);
   const exists = fs.existsSync(primary);
   if (options.dryRun && exists && !options.writeBackup) {
     return { path: primary, write: false, preserved: true, sibling: false };
@@ -201,9 +217,11 @@ function resolveBackupTarget(opts) {
   return { path: primary, write: true, preserved: false, sibling: false };
 }
 
-async function exportBackup(rows, backupPath) {
-  const target = backupPath || BACKUP_PATH;
-  if (fs.existsSync(target) && target === BACKUP_PATH) {
+async function exportBackup(rows, backupPath, opts) {
+  const primary = resolveBackupPath(opts);
+  const target = backupPath || primary;
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  if (fs.existsSync(target) && target === primary) {
     throw new Error('backup_exists');
   }
   fs.writeFileSync(target, JSON.stringify({ exportedAt: new Date().toISOString(), count: rows.length, rows: rows }, null, 2));
@@ -289,6 +307,8 @@ if (isDirect) {
 
 export {
   BACKUP_PATH,
+  BACKUP_FILENAME,
+  DEFAULT_BACKUP_DIR,
   POISON_IDS,
   SMOKE_MARKERS,
   INDEX_STATEMENTS,
@@ -299,6 +319,8 @@ export {
   isUnverifiedFact,
   isSeedRow,
   parseArgs,
+  resolveBackupDir,
+  resolveBackupPath,
   resolveBackupTarget,
   sanitizeSurrealDetail
 };

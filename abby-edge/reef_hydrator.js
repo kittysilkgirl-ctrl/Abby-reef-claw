@@ -190,14 +190,14 @@ function createReefHydrator(deps) {
     const keys = extractSubjectKeysFromQuery(query);
     const bm25 = q
       ? await queryRows(
-        'SELECT id, subject, subjectKey, canonicalKeywords, keywords, facts, gravity, status, superseded, quarantined, sessionId, historyId, searchText, facet, committedAt, search::score(1) AS score FROM adhesive_token WHERE facet = $facet AND searchText @@ $q AND (superseded IS NONE OR superseded = false) AND (quarantined IS NONE OR quarantined = false) LIMIT 40;',
+        'SELECT id, subject, subjectKey, canonicalKeywords, keywords, facts, gravity, status, superseded, quarantined, sessionId, historyId, searchText, facet, committedAt, createdAt, updatedAt, search::score(1) AS score FROM adhesive_token WHERE facet = $facet AND searchText @@ $q AND (superseded IS NONE OR superseded = false) AND (quarantined IS NONE OR quarantined = false) ORDER BY committedAt DESC LIMIT 40;',
         { facet: 'subject_fact', q: q }
       )
       : [];
     const exact = [];
     for (let i = 0; i < keys.length; i += 1) {
       const rows = await queryRows(
-        'SELECT id, subject, subjectKey, canonicalKeywords, keywords, facts, gravity, status, superseded, quarantined, sessionId, historyId, searchText, facet, committedAt FROM adhesive_token WHERE facet = $facet AND subjectKey = $subjectKey AND (superseded IS NONE OR superseded = false) LIMIT 12;',
+        'SELECT id, subject, subjectKey, canonicalKeywords, keywords, facts, gravity, status, superseded, quarantined, sessionId, historyId, searchText, facet, committedAt, createdAt, updatedAt FROM adhesive_token WHERE facet = $facet AND subjectKey = $subjectKey AND (superseded IS NONE OR superseded = false) ORDER BY committedAt DESC LIMIT 12;',
         { facet: 'subject_fact', subjectKey: keys[i] }
       );
       rows.forEach(function (row) { exact.push(row); });
@@ -246,7 +246,7 @@ function createReefHydrator(deps) {
 
   async function loadPinnedFallback() {
     const rows = await queryRows(
-      'SELECT id, subject, subjectKey, canonicalKeywords, keywords, facts, gravity, status, superseded, quarantined, sessionId, historyId, searchText, facet, committedAt FROM adhesive_token WHERE facet = $facet AND gravity = $gravity AND (superseded IS NONE OR superseded = false) AND (quarantined IS NONE OR quarantined = false) LIMIT 24;',
+      'SELECT id, subject, subjectKey, canonicalKeywords, keywords, facts, gravity, status, superseded, quarantined, sessionId, historyId, searchText, facet, committedAt, createdAt, updatedAt FROM adhesive_token WHERE facet = $facet AND gravity = $gravity AND (superseded IS NONE OR superseded = false) AND (quarantined IS NONE OR quarantined = false) ORDER BY committedAt DESC LIMIT 24;',
       { facet: 'subject_fact', gravity: 'PINNED' }
     );
     return sortFacts(rows.filter(isHydratableFact)).slice(0, FACT_LIMIT);

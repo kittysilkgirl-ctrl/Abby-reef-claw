@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
@@ -71,6 +72,10 @@ function createMemoryReef() {
       return [{ status: 'OK', result: hits }];
     }
 
+    if (text.indexOf('SELECT in, out FROM supersedes') !== -1) {
+      return [{ status: 'OK', result: edges.supersedes.map(function (e) { return { in: e.in, out: e.out }; }) }];
+    }
+
     if (text.indexOf('->adheres_to->') !== -1) {
       const hits = edges.adheres_to.filter(function (e) { return e.in === v.id; }).map(function (e) {
         return findById(e.out);
@@ -129,9 +134,33 @@ function createMemoryReef() {
     }
 
     if (text.indexOf('WHERE facet = $facet AND (superseded IS NONE OR superseded = false)') !== -1) {
-      const hits = rows.filter(function (r) {
-        return r.facet === 'subject_fact' && r.superseded !== true;
+      const supersededOut = {};
+      edges.supersedes.forEach(function (e) { supersededOut[String(e.out)] = true; });
+      let hits = rows.filter(function (r) {
+        if (r.facet !== 'subject_fact' || r.superseded === true) return false;
+        if (supersededOut[String(r.id)]) return false;
+        if (Array.isArray(v.subjectKeys) && v.subjectKeys.length) {
+          if (v.subjectKeys.indexOf(r.subjectKey) === -1) return false;
+        }
+        if (v.serverId) {
+          const server = String(r.serverId || r.server_id || r.correlationId || '');
+          if (server !== String(v.serverId)) return false;
+        }
+        if (v.clientId) {
+          const client = String(r.clientId || r.client_id || '');
+          if (client !== String(v.clientId)) return false;
+        }
+        if (v.sessionId && String(r.sessionId || '') !== String(v.sessionId)) return false;
+        return true;
       }).map(clone);
+      hits.sort(function (a, b) {
+        const tb = Date.parse(b.updatedAt || b.committedAt || b.createdAt || '') || 0;
+        const ta = Date.parse(a.updatedAt || a.committedAt || a.createdAt || '') || 0;
+        return tb - ta;
+      });
+      const limitMatch = text.match(/LIMIT\s+(\d+)/i);
+      const limit = limitMatch ? Number(limitMatch[1]) : (Number(v.limit) || hits.length);
+      if (Number.isFinite(limit) && limit > 0) hits = hits.slice(0, limit);
       return [{ status: 'OK', result: hits }];
     }
 
@@ -386,12 +415,17 @@ describe('D-084 hygiene script logic', function () {
 
   it('never overwrites an existing pre-d082 backup and writes a timestamped sibling on re-run', async function () {
     const hygiene = await import('../ops/reef-d082-hygiene.mjs');
-    const primary = hygiene.BACKUP_PATH;
-    const existed = fs.existsSync(primary);
-    const original = existed ? fs.readFileSync(primary) : null;
+    const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reef-d088-backup-'));
+    const previousDir = process.env.REEF_BACKUP_DIR;
+    process.env.REEF_BACKUP_DIR = backupDir;
+    const primary = hygiene.resolveBackupPath();
     const marker = Buffer.from(JSON.stringify({ marker: 'preserve-pre-d082', at: Date.now() }));
-    fs.writeFileSync(primary, marker);
     try {
+      assert.strictEqual(hygiene.BACKUP_PATH, '/tmp/reef-backup-pre-d082.json');
+      assert.strictEqual(hygiene.DEFAULT_BACKUP_DIR, '/tmp');
+      assert.strictEqual(primary, path.join(backupDir, 'reef-backup-pre-d082.json'));
+      fs.writeFileSync(primary, marker);
+
       const dry = hygiene.resolveBackupTarget({ dryRun: true, writeBackup: false, now: '2026-12-28T16:00:00.000Z' });
       assert.strictEqual(dry.path, primary);
       assert.strictEqual(dry.write, false);
@@ -402,8 +436,7 @@ describe('D-084 hygiene script logic', function () {
       assert.strictEqual(live.write, true);
       assert.strictEqual(live.preserved, true);
       assert.strictEqual(live.sibling, true);
-      assert.ok(live.path.indexOf('/tmp/reef-backup-pre-d082.') === 0);
-      assert.ok(live.path.indexOf(primary) !== 0 || live.path !== primary);
+      assert.ok(live.path.indexOf(path.join(backupDir, 'reef-backup-pre-d082.')) === 0);
       assert.notStrictEqual(live.path, primary);
       fs.writeFileSync(live.path, JSON.stringify({ sibling: true }));
       assert.deepStrictEqual(fs.readFileSync(primary), marker);
@@ -413,10 +446,9 @@ describe('D-084 hygiene script logic', function () {
       assert.notStrictEqual(forcedDry.path, primary);
       assert.deepStrictEqual(fs.readFileSync(primary), marker);
     } finally {
-      if (existed) fs.writeFileSync(primary, original);
-      else fs.unlinkSync(primary);
-      const sibling = '/tmp/reef-backup-pre-d082.2026-12-28T16-00-00-000Z.json';
-      if (fs.existsSync(sibling)) fs.unlinkSync(sibling);
+      if (previousDir === undefined) delete process.env.REEF_BACKUP_DIR;
+      else process.env.REEF_BACKUP_DIR = previousDir;
+      fs.rmSync(backupDir, { recursive: true, force: true });
     }
   });
 });
