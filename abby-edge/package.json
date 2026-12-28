@@ -1,12 +1,12 @@
 {
   "name": "abby-edge",
-  "version": "0.71.0",
+  "version": "0.72.0",
   "private": true,
-  "description": "Abby Reef loopback TLS edge router, SurrealDB D-028 persistence client, 3-stage CR workflow, jailed drive.file Asset Sink, temporary /ARC01 mobile console, live Jira GW panel, D-064 chat perimeter, D-065 sliding sessions with WebAuthn passkeys, D-066 live web search with Google browser research augmentation, D-067 per-query models, D-068 truth-gated prequery with multi-query Google research, D-069 Qwen-first prompt builder, D-070 clean regeneration guards, and D-071 self-hosted Wan 2.2 Studio on comfy-render-1",
+  "description": "Abby Reef loopback TLS edge router, SurrealDB D-028 persistence client, 3-stage CR workflow, jailed drive.file Asset Sink, temporary /ARC01 mobile console, live Jira GW panel, D-064 chat perimeter, D-065 sliding sessions with WebAuthn passkeys, D-066 live web search with Google browser research augmentation, D-067 per-query models, D-068 truth-gated prequery with multi-query Google research, D-069 Qwen-first prompt builder, D-070 clean regeneration guards, D-071 self-hosted Wan 2.2 Studio on comfy-render-1, and D-072 GPU auto-wake/sleep with verified Tailnet Network status",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node test_d053_slice.js && node test_d054_slice.js && node test_d055_workflow.js && node test_d056_workflow.js && node test_d058_drive_sink.js && node test_d059_gkimage.js && node test_d060_console.js && node test_jira_bridge.js && node test_fanout_perimeter.js && node --test test_d065_passkey_session.js && node --test test_web_research.js && node --test test_models_and_media.js && node --test test_d068_truth_research.js && node --test test_d069_prompt_builder.js && node --test test_d071_comfy_render.js"
+    "test": "node test_d053_slice.js && node test_d054_slice.js && node test_d055_workflow.js && node test_d056_workflow.js && node test_d058_drive_sink.js && node test_d059_gkimage.js && node test_d060_console.js && node test_jira_bridge.js && node test_fanout_perimeter.js && node --test test_d065_passkey_session.js && node --test test_web_research.js && node --test test_models_and_media.js && node --test test_d068_truth_research.js && node --test test_d069_prompt_builder.js && node --test test_d071_comfy_render.js && node --test test_d072_gpu_lifecycle.js"
   },
   "engines": {
     "node": ">=20.0.0"
