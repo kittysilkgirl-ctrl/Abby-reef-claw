@@ -819,15 +819,17 @@ function buildConfig(env, overrides) {
       : (e.HEMMINGWAY_VLLM_URL || 'http://colab-qwen-g4:8001/v1/chat/completions'),
     hemmingwayHealthUrl: o.hemmingwayHealthUrl !== undefined
       ? o.hemmingwayHealthUrl
-      : (e.HEMMINGWAY_HEALTH_URL || (e.HEMMINGWAY_VLLM_URL || o.hemmingwayVllmUrl
-        ? (function () {
-          try {
-            return new URL(o.hemmingwayVllmUrl || e.HEMMINGWAY_VLLM_URL).origin + '/health';
-          } catch (err) {
-            return '';
-          }
-        })()
-        : '')),
+      : (e.HEMMINGWAY_HEALTH_URL || (function () {
+        try {
+          const chatUrl = o.hemmingwayVllmUrl !== undefined
+            ? o.hemmingwayVllmUrl
+            : (e.HEMMINGWAY_VLLM_URL || 'http://colab-qwen-g4:8001/v1/chat/completions');
+          if (!chatUrl) return '';
+          return new URL(chatUrl).origin + '/health';
+        } catch (err) {
+          return '';
+        }
+      })()),
     hemmingwayApiKey: o.hemmingwayApiKey !== undefined
       ? o.hemmingwayApiKey
       : (e.HEMMINGWAY_VLLM_API_KEY || ''),
@@ -868,7 +870,8 @@ function buildConfig(env, overrides) {
     networkStatusCacheMs: o.networkStatusCacheMs || Number(e.ABBY_NETWORK_STATUS_CACHE_MS || 20000),
     surrealCachePort: o.surrealCachePort || Number(e.ABBY_SURREAL_CACHE_PORT || 8811),
     surrealHistoryPort: o.surrealHistoryPort || Number(e.ABBY_SURREAL_HISTORY_PORT || 8812),
-    caddyHealthUrl: o.caddyHealthUrl || e.ABBY_CADDY_HEALTH_URL || 'http://127.0.0.1/',
+    surrealHealthUrl: o.surrealHealthUrl || e.ABBY_SURREAL_HEALTH_URL || 'http://127.0.0.1:8000/health',
+    caddyHealthUrl: o.caddyHealthUrl || e.ABBY_CADDY_HEALTH_URL || 'http://127.0.0.1:2019/config/',
     tailscaleStatusFn: o.tailscaleStatusFn || null,
     networkExecFileFn: o.networkExecFileFn || null,
     networkPingFn: o.networkPingFn || null,
@@ -2928,7 +2931,9 @@ function createEdgeApp(overrides) {
       version: 'd075',
       gpuMode: qwenSnap.activeMode || gpuSnap.gpuMode || 'unknown',
       activeMode: qwenSnap.activeMode || 'stopped',
-      hemmingwayConfigured: Boolean(cfg.hemmingwayApiKey && cfg.hemmingwayVllmUrl),
+      hemmingwayConfigured: Boolean(hemmingwayWriter && typeof hemmingwayWriter.isConfigured === 'function'
+        ? hemmingwayWriter.isConfigured()
+        : cfg.hemmingwayVllmUrl),
       hemmingwayHealthy: Boolean(qwenSnap.activeMode === 'hemmingway' && qwenSnap.healthy),
       activeZone: gpuSnap.activeZone || cfg.gcpZone || 'europe-west1-b',
       activeInstanceName: gpuSnap.activeInstanceName || cfg.gcpVmName || 'comfy-render-1',
