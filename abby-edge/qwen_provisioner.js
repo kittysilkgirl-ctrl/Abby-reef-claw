@@ -185,6 +185,13 @@ function createColabBackend(deps) {
     const qwenGcs = String(cfg.qwenGcsUri || '');
     const modeToken = String(cfg.qwenModeDaemonToken || cfg.gpuModeDaemonToken || '');
     const hemmingwayKey = String(cfg.hemmingwayApiKey || '');
+    const layout = String(cfg.qwenG4Layout || 'coresident').trim().toLowerCase() === 'exclusive' ? 'exclusive' : 'coresident';
+    const qwenQuant = String(cfg.qwenQuantization || 'fp8');
+    const hemmingwayQuant = String(cfg.hemmingwayQuantization || 'fp8');
+    const qwenMaxLen = String(cfg.qwenMaxModelLen || 32768);
+    const hemmingwayMaxLen = String(cfg.hemmingwayMaxModelLen || 32768);
+    const qwenMem = String(cfg.qwenGpuMemFraction || 0.46);
+    const hemmingwayMem = String(cfg.hemmingwayGpuMemFraction || 0.46);
 
     const remoteCmd = [
       'IFS= read -r TAILSCALE_AUTHKEY_QWEN',
@@ -203,6 +210,13 @@ function createColabBackend(deps) {
       'export HEMMINGWAY_GCS_URI=' + JSON.stringify(hemmingwayGcs),
       'export QWEN_GCS_URI=' + JSON.stringify(qwenGcs),
       'export QWEN_MODE_DAEMON_PY=/content/qwen-mode-daemon.py',
+      'export QWEN_G4_LAYOUT=' + JSON.stringify(layout),
+      'export QWEN_QUANTIZATION=' + JSON.stringify(qwenQuant),
+      'export HEMMINGWAY_QUANTIZATION=' + JSON.stringify(hemmingwayQuant),
+      'export QWEN_MAX_MODEL_LEN=' + JSON.stringify(qwenMaxLen),
+      'export HEMMINGWAY_MAX_MODEL_LEN=' + JSON.stringify(hemmingwayMaxLen),
+      'export QWEN_GPU_MEM_FRACTION=' + JSON.stringify(qwenMem),
+      'export HEMMINGWAY_GPU_MEM_FRACTION=' + JSON.stringify(hemmingwayMem),
       'bash ' + remoteScript
     ].join('; ');
 
@@ -219,10 +233,16 @@ function createColabBackend(deps) {
     return { ok: true, backend: 'colab', stopped: true };
   }
 
+  async function listSessions() {
+    const result = await runCli(['sessions'], { timeout: 30000 });
+    return String((result && result.stdout) || '');
+  }
+
   return {
     name: 'colab',
     provision: provision,
-    stop: stop
+    stop: stop,
+    listSessions: listSessions
   };
 }
 
@@ -276,11 +296,18 @@ function createQwenProvisioner(deps) {
     return getBackend().stop();
   }
 
+  async function listSessions() {
+    const backend = getBackend();
+    if (backend && typeof backend.listSessions === 'function') return backend.listSessions();
+    return '';
+  }
+
   return {
     resolveBackendName: resolveBackendName,
     getBackend: getBackend,
     provision: provision,
     stop: stop,
+    listSessions: listSessions,
     firstTailscaleIpv4: firstTailscaleIpv4,
     redactSecrets: redactSecrets
   };

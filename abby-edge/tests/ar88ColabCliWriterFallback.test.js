@@ -189,7 +189,8 @@ describe('AR-88 / D-086 colab-cli HOME, switching rollback, Gemini fallback', fu
       cfg: {
         qwenIdleTimeoutMs: 60000,
         qwenTailscaleHostname: 'colab-qwen-g4',
-        qwenModeDaemonPort: 8792
+        qwenModeDaemonPort: 8792,
+        qwenG4Layout: 'exclusive'
       },
       provisioner: {
         resolveBackendName: function () { return 'colab'; },

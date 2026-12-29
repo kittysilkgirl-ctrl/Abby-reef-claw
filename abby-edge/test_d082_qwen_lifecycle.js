@@ -185,7 +185,7 @@ describe('D-082 Qwen Colab auto-wake, self-healing, routes, and /ARC01 card', fu
   it('runs colab stop after the idle timeout', async function () {
     let stops = 0;
     const life = createQwenLifecycle({
-      cfg: { qwenIdleTimeoutMs: 40, qwenAutoWake: true },
+      cfg: { qwenIdleTimeoutMs: 40, qwenAutoWake: true, qwenG4Layout: 'exclusive' },
       provisioner: {
         resolveBackendName: function () { return 'colab'; },
         provision: async function () { return { ok: true }; },

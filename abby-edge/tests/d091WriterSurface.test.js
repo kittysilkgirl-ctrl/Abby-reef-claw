@@ -72,7 +72,7 @@ describe('D-091 Writer surface strings and behaviour', function () {
     assert.ok(html.indexOf('id="writerAuthorLabel"') !== -1);
     assert.ok(html.indexOf('id="btnWriterCopy"') !== -1);
     assert.ok(html.indexOf('id="writerAdvanced"') !== -1);
-    assert.ok(html.indexOf('This takes a few minutes and pauses Qwen while Hemmingway runs.') !== -1);
+    assert.ok(html.indexOf('Hemmingway runs alongside Qwen. Wake takes a few minutes if the G4 is asleep.') !== -1);
     assert.ok(html.indexOf('pbOn || writerOn') !== -1);
     assert.ok(html.indexOf('max-width:412px') !== -1);
     assert.ok(html.indexOf('prefers-reduced-motion') !== -1);

@@ -757,6 +757,22 @@ function buildConfig(env, overrides) {
       : (e.GPU_MODE_DAEMON_TOKEN || e.QWEN_MODE_DAEMON_TOKEN || ''),
     qwenModeSwitchTimeoutMs: o.qwenModeSwitchTimeoutMs || Number(e.QWEN_MODE_SWITCH_TIMEOUT_MS || 900000),
     qwenModeDaemonScript: o.qwenModeDaemonScript || e.QWEN_MODE_DAEMON_SCRIPT || '',
+    qwenG4Layout: (function () {
+      const raw = String(o.qwenG4Layout !== undefined ? o.qwenG4Layout : (e.QWEN_G4_LAYOUT || 'coresident')).trim().toLowerCase();
+      return raw === 'exclusive' ? 'exclusive' : 'coresident';
+    })(),
+    qwenAutoRewake: o.qwenAutoRewake !== undefined
+      ? Boolean(o.qwenAutoRewake)
+      : !/^(0|false|no|off)$/i.test(String(e.QWEN_AUTO_REWAKE === undefined ? 'true' : e.QWEN_AUTO_REWAKE)),
+    qwenWatchdogIntervalMs: o.qwenWatchdogIntervalMs || Number(e.QWEN_WATCHDOG_INTERVAL_MS || 60000),
+    qwenRewakeBackoffMs: o.qwenRewakeBackoffMs !== undefined ? o.qwenRewakeBackoffMs : (e.QWEN_REWAKE_BACKOFF_MS || ''),
+    qwenStateDir: o.qwenStateDir !== undefined ? o.qwenStateDir : (e.ABBY_EDGE_STATE_DIR || '/var/lib/abby-edge'),
+    qwenQuantization: o.qwenQuantization || e.QWEN_QUANTIZATION || 'fp8',
+    hemmingwayQuantization: o.hemmingwayQuantization || e.HEMMINGWAY_QUANTIZATION || 'fp8',
+    qwenMaxModelLen: o.qwenMaxModelLen || Number(e.QWEN_MAX_MODEL_LEN || 32768),
+    hemmingwayMaxModelLen: o.hemmingwayMaxModelLen || Number(e.HEMMINGWAY_MAX_MODEL_LEN || 32768),
+    qwenGpuMemFraction: o.qwenGpuMemFraction || Number(e.QWEN_GPU_MEM_FRACTION || 0.46),
+    hemmingwayGpuMemFraction: o.hemmingwayGpuMemFraction || Number(e.HEMMINGWAY_GPU_MEM_FRACTION || 0.46),
     hemmingwayVllmPort: o.hemmingwayVllmPort || Number(e.HEMMINGWAY_VLLM_PORT || 8001),
     hemmingwayGcsUri: o.hemmingwayGcsUri !== undefined ? o.hemmingwayGcsUri : (e.HEMMINGWAY_GCS_URI || ''),
     qwenGcsUri: o.qwenGcsUri !== undefined ? o.qwenGcsUri : (e.QWEN_GCS_URI || ''),
@@ -2747,7 +2763,9 @@ function createEdgeApp(overrides) {
   });
 
   qwenLifecycle = (overrides && overrides.qwenLifecycle) || createQwenLifecycle({
-    cfg: cfg,
+    cfg: Object.assign({}, cfg, {
+      qwenStateDir: (cfg.quietLogs && !(overrides && overrides.qwenStateDir)) ? '' : cfg.qwenStateDir
+    }),
     provisioner: qwenProvisioner,
     nowFn: cfg.nowFn,
     fetchFn: cfg.qwenFetch || fetch,
@@ -5405,6 +5423,15 @@ if (require.main === module) {
     console.error(JSON.stringify({ ts: new Date().toISOString(), msg: 'abby-edge reef index warning', error: String((err && err.message) || err) }));
   });
   app.server.listen(app.cfg.port, app.cfg.host, function () {
+    if (app.qwenLifecycle && typeof app.qwenLifecycle.start === 'function') {
+      app.qwenLifecycle.start().catch(function (err) {
+        console.error(JSON.stringify({
+          ts: new Date().toISOString(),
+          msg: 'qwen_lifecycle_start_failed',
+          error: String((err && err.message) || err)
+        }));
+      });
+    }
     console.log(JSON.stringify({
       ts: new Date().toISOString(),
       msg: 'abby-edge listening (d078)',

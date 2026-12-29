@@ -5,7 +5,7 @@ description: Route personal prose drafting, rewriting, humanising, and dialogue 
 
 # Hemmingway-1.5 Writer
 
-When SK asks for drafting, rewriting, humanising, or dialogue, call the loopback writer on claw-vm. The edge runs Hemmingway on `colab-qwen-g4`, mutually exclusive with Qwen. Do not send those jobs to `comfy-render-1`, ComfyUI, Grok media, or a public model host.
+When SK asks for drafting, rewriting, humanising, or dialogue, call the loopback writer on claw-vm. The edge runs Hemmingway on `colab-qwen-g4`. Default layout is co-resident with Qwen. Exclusive layout keeps the older mutual-exclusion switch. Do not send those jobs to `comfy-render-1`, ComfyUI, Grok media, or a public model host.
 
 ```bash
 curl -sS http://127.0.0.1:8790/v1/writer/hemmingway \
@@ -29,7 +29,7 @@ curl -sS http://127.0.0.1:8790/v1/writer/hemmingway \
 ## Reply handling
 - Return the `text` field as the prose.
 - Keep `thinking` separate. Do not paste the thinking trace into the finished prose unless SK asks.
-- If the edge reports that `colab-qwen-g4` is switching models, tell SK calmly and retry after the card is ready. ComfyUI on `comfy-render-1` is unrelated to Writer.
+- If exclusive layout reports that `colab-qwen-g4` is switching models, tell SK calmly and retry after the card is ready. Co-resident layout does not switch models. ComfyUI on `comfy-render-1` is unrelated to Writer.
 
 ## Formatting
 - British English throughout.

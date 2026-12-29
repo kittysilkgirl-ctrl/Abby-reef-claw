@@ -106,7 +106,8 @@ describe('D-083 Hemmingway on colab-qwen-g4', function () {
         qwenAutoWake: true,
         qwenTailscaleHostname: 'colab-qwen-g4',
         qwenModeDaemonPort: 8792,
-        hemmingwayVllmPort: 8001
+        hemmingwayVllmPort: 8001,
+        qwenG4Layout: 'exclusive'
       },
       provisioner: provisioner,
       tailscaleStatusFn: async function () {
@@ -260,6 +261,7 @@ describe('D-083 Hemmingway on colab-qwen-g4', function () {
         grokUrl: origin + '/grok/chat/completions',
         xaiKey: 'xai-k',
         qwenBackend: 'colab',
+        qwenG4Layout: 'exclusive',
         qwenAutoWake: true,
         surrealRpcUrl: origin + '/rpc',
         surrealPass: 'surreal-p',
