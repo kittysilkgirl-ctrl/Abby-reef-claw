@@ -25,6 +25,111 @@ function defaultShaperEnabled(mode, route) {
   return String(mode || '').toUpperCase() !== 'CHAT';
 }
 
+function escapeHtml(text) {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+  function renderSafeMarkdown(src) {
+  const escaped = escapeHtml(src);
+  const lines = escaped.split(/\n/);
+  const out = [];
+  let inList = false;
+  let inCode = false;
+  const codeLines = [];
+  function closeList() {
+    if (inList) {
+      out.push('</ul>');
+      inList = false;
+    }
+  }
+  function closeCode() {
+    if (inCode) {
+      out.push('<pre><code>' + codeLines.join('\n') + '</code></pre>');
+      codeLines.length = 0;
+      inCode = false;
+    }
+  }
+  function inline(text) {
+    return String(text || '')
+      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/\*([^*]+)\*/g, '<em>$1</em>')
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" rel="noreferrer" target="_blank">$1</a>');
+  }
+  lines.forEach(function (line) {
+    if (/^```/.test(line.trim())) {
+      closeList();
+      if (inCode) closeCode();
+      else inCode = true;
+      return;
+    }
+    if (inCode) {
+      codeLines.push(line);
+      return;
+    }
+    if (/^\s*\|/.test(line) || /^\s*[-:| ]+$/.test(line)) {
+      closeList();
+      out.push('<p>' + inline(line) + '</p>');
+      return;
+    }
+    const bullet = line.match(/^\s*[-*]\s+(.*)$/);
+    if (bullet) {
+      if (!inList) {
+        out.push('<ul>');
+        inList = true;
+      }
+      out.push('<li>' + inline(bullet[1]) + '</li>');
+      return;
+    }
+    closeList();
+    if (!line.trim()) {
+      out.push('');
+      return;
+    }
+    out.push('<p>' + inline(line) + '</p>');
+  });
+  closeList();
+  closeCode();
+  return out.join('');
+}
+
+function answerProviderLabel(response) {
+  const r = response || {};
+  const provider = String(r.provider || r.fallbackProvider || r.leg || '').toLowerCase();
+  if (r.fallbackUsed === true && (provider.indexOf('gemini') !== -1 || !provider || provider === 'openclaw')) {
+    return 'Answered by Gemini (Qwen asleep)';
+  }
+  if (provider.indexOf('grok') !== -1) return 'Answered by Grok';
+  if (provider.indexOf('qwen') !== -1) return 'Answered by Qwen';
+  if (provider.indexOf('gemini') !== -1) return 'Answered by Gemini';
+  if (provider === 'openclaw' || provider === 'abby') return 'Answered by Abby';
+  return '';
+}
+
+function qwenCircuitCaption(circuit, qwenSnap) {
+  const snap = qwenSnap || {};
+  const state = String(snap.state || '').toUpperCase();
+  if (state === 'STOPPED' || snap.activeMode === 'stopped' || snap.healthy === false && state !== 'ONLINE' && state !== 'WAKING') {
+    return 'Qwen asleep';
+  }
+  const c = circuit || {};
+  const stateName = c.state || (c.open ? 'open' : 'closed');
+  if (stateName === 'closed') return 'Qwen circuit: closed';
+  return 'Qwen circuit: ' + stateName;
+}
+
+function qwenWakeFailureText(payload) {
+  const raw = String((payload && (payload.error || payload.message || payload.lastError)) || '');
+  if (/sign-in|oauth|auth|login|credential/i.test(raw)) return 'Wake failed: Colab sign-in needed';
+  if (raw) return 'Wake failed: ' + raw;
+  return 'Wake failed.';
+}
+
 function writerUsedCloudFallback(payload) {
   const body = payload && typeof payload === 'object' ? payload : {};
   if (body.fallbackUsed === true) return true;
@@ -97,7 +202,7 @@ function buildConsoleHtml(opts) {
     '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n' +
     '<meta name="theme-color" content="#0B0E14">\n' +
     '<meta name="referrer" content="no-referrer">\n' +
-    '<meta name="apple-mobile-web-app-capable" content="yes">\n' +
+    '<meta name="mobile-web-app-capable" content="yes">\n' +
     '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">\n' +
     '<title>Abby Reef Console</title>\n' +
     '<link rel="manifest" href="' + manifestHref + '">\n' +
@@ -115,7 +220,12 @@ function buildConsoleHtml(opts) {
     '.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n' +
     '.grow{flex:1 1 160px}\n' +
     '.muted{color:var(--muted);font-size:13px}\n' +
-    '.status{min-height:24px;color:var(--muted)}\n' +
+    '.status{min-height:24px;color:var(--muted);overflow-wrap:anywhere;word-break:break-word;white-space:normal}\n' +
+    '.caption{overflow-wrap:anywhere;word-break:break-word;white-space:normal}\n' +
+    '.replyBody{display:flex;flex-direction:column;gap:8px}\n' +
+    '.replyBody p,.replyBody li{margin:0}\n' +
+    '.replyBody ul{margin:0;padding-left:1.2em}\n' +
+    '.replyBody code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:#0F1520;border-radius:6px;padding:1px 4px}\n' +
     '.pill[aria-pressed="true"],.leg[aria-pressed="true"]{border-color:var(--cyan);color:var(--cyan)}\n' +
     '.primary{background:#1C3340;border-color:#2E5A66;color:var(--cyan)}\n' +
     '.danger{border-color:#6A3A3A;color:var(--bad)}\n' +
@@ -127,7 +237,8 @@ function buildConsoleHtml(opts) {
     'textarea{min-height:120px;resize:vertical}\n' +
     '.hidden{display:none !important}\n' +
     '.turn{border-top:1px solid var(--line);padding-top:10px;display:flex;flex-direction:column;gap:8px}\n' +
-    '.caption{min-height:20px;font-size:13px;color:var(--muted)}\n' +
+    '.caption{min-height:20px;font-size:13px;color:var(--muted);overflow-wrap:anywhere;word-break:break-word;white-space:normal}\n' +
+    '#hdr .caption,#hdr .status{max-width:100%}\n' +
     '.badge{display:inline-flex;align-items:center;min-height:32px;padding:4px 10px;border-radius:999px;border:1px solid var(--line);color:var(--cyan);font-size:13px}\n' +
     '.badgeDown{border-color:#6A3A3A;color:var(--bad)}\n' +
     '.badgeWarn{border-color:#8A6A2A;color:var(--warn)}\n' +
@@ -547,6 +658,8 @@ function buildConsoleHtml(opts) {
     '    writerModel: "hemmingway-1.5",\n' +
     '    writerGpuMode: "idle",\n' +
     '    writerLastFallback: false,\n' +
+    '    qwenSnap: {},\n' +
+    '    shaperOnReply: false,\n' +
     '    writerProse: ""\n' +
     '  };\n' +
     '  var MODES = ["CHAT", "DEV", "DOCS", "RESEARCH", "STUDIO"];\n' +
@@ -1308,6 +1421,7 @@ function buildConsoleHtml(opts) {
     '  function renderHealth(h) {\n' +
     '    state.lastHealthAt = Date.now();\n' +
     '    $("connCaption").textContent = "Connection: Connected";\n' +
+    '    if (h && h.qwen) state.qwenSnap = h.qwen;\n' +
     '    renderQwenCircuit(h && h.qwenCircuit);\n' +
     '    var pools = (h && h.pools) || {};\n' +
     '    $("poolCaption").textContent = "In flight: " + String(pools.inFlight == null ? "?" : pools.inFlight);\n' +
@@ -1325,7 +1439,7 @@ function buildConsoleHtml(opts) {
     '    var stateName = snap.state || (snap.open ? "open" : "closed");\n' +
     '    var extra = snap.lastError ? (" · " + snap.lastError) : "";\n' +
     '    state.qwenCircuitOpen = Boolean(snap.open);\n' +
-    '    $("circuitCaption").textContent = "Qwen circuit: " + stateName + extra;\n' +
+    '    $("circuitCaption").textContent = qwenCircuitCaption(snap, state.qwenSnap || {});\n' +
     '  }\n' +
     '  function normalizeMobileTypos(text) {\n' +
     '    var out = String(text || "");\n' +
@@ -1389,7 +1503,7 @@ function buildConsoleHtml(opts) {
     '    state.sse.addEventListener("reef.turn.committed", function (ev) {\n' +
     '      var data = {};\n' +
     '      try { data = JSON.parse(ev.data); } catch (e) {}\n' +
-    '      setStatus("Reef turn committed. History 8812 then cache 8811. historyId " + (data.historyId || ""));\n' +
+    '      setStatus("Saved.");\n' +
     '    });\n' +
     '    state.sse.addEventListener("drive.asset.saved", function (ev) {\n' +
     '      var data = {};\n' +
@@ -1832,14 +1946,16 @@ function buildConsoleHtml(opts) {
     '      card.appendChild(planBox);\n' +
     '    }\n' +
     '    var pre = response.preQuery;\n' +
-    '    if (pre && Array.isArray(pre.shapedFactList) && pre.shapedFactList.length) {\n' +
+    '    var showFacts = pre && Array.isArray(pre.shapedFactList) && pre.shapedFactList.length && state.shaperOnReply !== false;\n' +
+    '    if (showFacts) {\n' +
     '      var factBox = document.createElement("section");\n' +
     '      factBox.className = "factCard";\n' +
     '      var factTitle = document.createElement("h3");\n' +
     '      factTitle.textContent = "Shaped Fact List";\n' +
     '      var factMeta = document.createElement("p");\n' +
     '      factMeta.className = "caption";\n' +
-    '      factMeta.textContent = "Provider " + String(pre.provider || "unknown") + (pre.model ? (" · " + pre.model) : "");\n' +
+    '      var providerName = String(pre.provider || "").trim();\n' +
+    '      factMeta.textContent = providerName ? ("Provider " + providerName + (pre.model ? (" · " + pre.model) : "")) : "Provider Reef";\n' +
     '      var pills = document.createElement("div");\n' +
     '      pills.className = "factPills";\n' +
     '      pre.shapedFactList.forEach(function (fact) {\n' +
@@ -1957,13 +2073,21 @@ function buildConsoleHtml(opts) {
     '    card.className = "turn";\n' +
     '    var h = document.createElement("h3");\n' +
     '    h.textContent = title;\n' +
-    '    var pre = document.createElement("pre");\n' +
-    '    pre.textContent = body;\n' +
+    '    var reply = document.createElement("div");\n' +
+    '    reply.className = "replyBody";\n' +
+    '    reply.innerHTML = renderSafeMarkdown(body);\n' +
     '    card.appendChild(h);\n' +
+    '    var providerLabel = answerProviderLabel(meta && meta.response);\n' +
+    '    if (providerLabel) {\n' +
+    '      var providerEl = document.createElement("p");\n' +
+    '      providerEl.className = "caption";\n' +
+    '      providerEl.textContent = providerLabel;\n' +
+    '      card.appendChild(providerEl);\n' +
+    '    }\n' +
     '    if (meta && meta.response && Array.isArray(meta.response.branches)) {\n' +
     '      renderFanoutDetails(card, meta.response);\n' +
     '    } else {\n' +
-    '      card.appendChild(pre);\n' +
+    '      card.appendChild(reply);\n' +
     '      if (meta && meta.response) renderFanoutDetails(card, meta.response);\n' +
     '    }\n' +
     '    if (meta && meta.imageUrl) {\n' +
@@ -2092,7 +2216,9 @@ function buildConsoleHtml(opts) {
     '          sessionId: ensureChatSession(),\n' +
     '          sessionTurns: state.sessionTurns.slice()\n' +
     '        }, true);\n' +
+    '        if (q.json && q.json.qwen) state.qwenSnap = q.json.qwen;\n' +
     '        if (q.json && q.json.qwenCircuit) renderQwenCircuit(q.json.qwenCircuit);\n' +
+    '        state.shaperOnReply = Boolean($("autoShape") && $("autoShape").checked);\n' +
     '        addTurn("Abby reply", (q.json && q.json.reply) || JSON.stringify(q.json), {\n' +
     '          correlationId: q.headers["X-Correlation-Id"],\n' +
     '          clientRequestId: q.headers["X-Client-Request-Id"],\n' +
@@ -2105,6 +2231,7 @@ function buildConsoleHtml(opts) {
     '        state.sessionTurns.push({ role: "user", text: text });\n' +
     '        state.sessionTurns.push({ role: "assistant", text: String((q.json && q.json.reply) || "") });\n' +
     '        if (state.sessionTurns.length > 40) state.sessionTurns = state.sessionTurns.slice(-40);\n' +
+    '        if (q.ok && $("composer")) $("composer").value = "";\n' +
     '      } else if (state.route === "fanout") {\n' +
     '        if (healthyTextLegBlocked()) {\n' +
     '          $("healthyLegGuard").classList.remove("hidden");\n' +
@@ -2137,6 +2264,7 @@ function buildConsoleHtml(opts) {
     '          geminiUseAntigravity: state.geminiUseAntigravity === true\n' +
     '        };\n' +
     '        if ($("saveDriveToggle").checked) body.saveToDrive = saveDriveSpec("drivePath", "driveMime", "driveLeg");\n' +
+    '        state.shaperOnReply = Boolean($("autoShape") && $("autoShape").checked);\n' +
     '        var f = await postJson("/fanout", body, true);\n' +
     '        var lines = ((f.json && f.json.branches) || []).map(function (b) {\n' +
     '          var body = b.ok ? b.reply : (b.error || "");\n' +
@@ -2147,6 +2275,7 @@ function buildConsoleHtml(opts) {
     '        }).join("\\n\\n");\n' +
     '        if (f.json && f.json.timedOut) lines = "Fan-out timed out. Completed branches are shown below.\\n\\n" + lines;\n' +
     '        if (f.json && f.json.qwenCircuit) renderQwenCircuit(f.json.qwenCircuit);\n' +
+    '        if (f.ok && $("composer")) $("composer").value = "";\n' +
     '        addTurn("Fan-out branches", lines || JSON.stringify(f.json), {\n' +
     '          correlationId: f.headers["X-Correlation-Id"],\n' +
     '          clientRequestId: f.headers["X-Client-Request-Id"],\n' +
@@ -2389,6 +2518,11 @@ function buildConsoleHtml(opts) {
     '  ' + writerUsedCloudFallback.toString().replace(/\n/g, '\n  ') + '\n' +
     '  ' + writerStatusLabel.toString().replace(/\n/g, '\n  ') + '\n' +
     '  ' + writerResultBadge.toString().replace(/\n/g, '\n  ') + '\n' +
+    '  ' + escapeHtml.toString().replace(/\n/g, '\n  ') + '\n' +
+    '  ' + renderSafeMarkdown.toString().replace(/\n/g, '\n  ') + '\n' +
+    '  ' + answerProviderLabel.toString().replace(/\n/g, '\n  ') + '\n' +
+    '  ' + qwenCircuitCaption.toString().replace(/\n/g, '\n  ') + '\n' +
+    '  ' + qwenWakeFailureText.toString().replace(/\n/g, '\n  ') + '\n' +
     '  function renderWriterChrome() {\n' +
     '    var modeHost = $("writerModePills");\n' +
     '    if (modeHost) {\n' +
@@ -2636,9 +2770,10 @@ function buildConsoleHtml(opts) {
     '    var data = info || {};\n' +
     '    var healthy = data.healthy === true;\n' +
     '    var state = data.state || "UNKNOWN";\n' +
-    '    if ($("qwenPowerBadge")) $("qwenPowerBadge").textContent = healthy ? "Qwen ONLINE" : ("Qwen " + state);\n' +
+    '    var asleep = !healthy && (state === "STOPPED" || state === "ERROR" || data.activeMode === "stopped");\n' +
+    '    if ($("qwenPowerBadge")) $("qwenPowerBadge").textContent = healthy ? "Qwen ONLINE" : (asleep ? "Qwen asleep" : ("Qwen " + state));\n' +
     '    if ($("qwenBackendCaption")) $("qwenBackendCaption").textContent = "Backend: " + (data.backend || "colab");\n' +
-    '    if ($("qwenStateCaption")) $("qwenStateCaption").textContent = "State: " + state + (data.waking ? " · waking" : "");\n' +
+    '    if ($("qwenStateCaption")) $("qwenStateCaption").textContent = asleep ? "State: asleep" : ("State: " + state + (data.waking ? " · waking" : ""));\n' +
     '    if ($("qwenIpCaption")) $("qwenIpCaption").textContent = "Tailscale IP: " + (data.activeIp || "none");\n' +
     '    if ($("qwenIdleCaption")) {\n' +
     '      var idle = Number(data.idleRemainingSec || 0);\n' +
@@ -2654,13 +2789,16 @@ function buildConsoleHtml(opts) {
     '      if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = (r.json && r.json.error) || "Qwen status failed.";\n' +
     '      return;\n' +
     '    }\n' +
+    '    state.qwenSnap = r.json || {};\n' +
     '    renderQwenPower(r.json || {});\n' +
+    '    if ($("circuitCaption")) $("circuitCaption").textContent = qwenCircuitCaption((r.json && r.json.circuitBreaker) || {}, r.json || {});\n' +
     '  }\n' +
     '  async function wakeQwen() {\n' +
     '    if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = "Waking colab-qwen-g4.";\n' +
     '    var r = await postJson("/api/qwen/wake", {}, true);\n' +
     '    if (!r.ok) {\n' +
-    '      if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = (r.json && r.json.error) || "Wake Qwen failed.";\n' +
+    '      if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = qwenWakeFailureText(r.json || {});\n' +
+    '      refreshQwenPower().catch(function () {});\n' +
     '      return;\n' +
     '    }\n' +
     '    renderQwenPower(r.json || {});\n' +
@@ -3280,6 +3418,11 @@ module.exports = {
   writerUsedCloudFallback: writerUsedCloudFallback,
   writerStatusLabel: writerStatusLabel,
   writerResultBadge: writerResultBadge,
+  escapeHtml: escapeHtml,
+  renderSafeMarkdown: renderSafeMarkdown,
+  answerProviderLabel: answerProviderLabel,
+  qwenCircuitCaption: qwenCircuitCaption,
+  qwenWakeFailureText: qwenWakeFailureText,
   buildManifest: buildManifest,
   buildConsoleHtml: buildConsoleHtml
 };

@@ -417,7 +417,8 @@ describe('Bug 4: displayed shaped facts use the D-088 newest-first active window
       surrealQuery: store.surrealQuery,
       queryText: 'what is our group size now?'
     });
-    assert.ok(loaded.length > 80);
+    assert.ok(loaded.length >= 1);
+    assert.ok(loaded.every(function (r) { return r.subjectKey === 'group_size'; }));
     assert.ok(loaded.some(function (r) { return (r.facts || []).indexOf('Our group size is 8') !== -1; }));
     assert.strictEqual(loaded.some(function (r) { return r.superseded === true; }), false);
     assert.strictEqual(loaded.some(function (r) { return (r.facts || []).indexOf('Our group size is 6') !== -1; }), false);

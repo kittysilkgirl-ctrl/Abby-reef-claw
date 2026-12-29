@@ -1,6 +1,6 @@
 'use strict';
 
-const { loadDisplayedSubjectFactRows } = require('./displayed_facts.js');
+const { loadDisplayedSubjectFactRows, deriveSubjectKeysFromQuery, dedupeFactLines } = require('./displayed_facts.js');
 
 const PROVIDER_CHAIN = ['qwen', 'grok', 'gemini'];
 const FACT_MAX = 24;
@@ -198,6 +198,7 @@ function createPrequeryFacts(deps) {
   const logFn = typeof d.logFn === 'function' ? d.logFn : function () {};
   const retrieveShapedFacts = typeof d.retrieveShapedFacts === 'function' ? d.retrieveShapedFacts : null;
   const loadActiveSubjectFacts = typeof d.loadActiveSubjectFacts === 'function' ? d.loadActiveSubjectFacts : null;
+  const isQwenReady = typeof d.isQwenReady === 'function' ? d.isQwenReady : null;
 
   function timeoutMs() {
     const n = Number(cfg.prequeryTimeoutMs || 5000);
@@ -209,6 +210,7 @@ function createPrequeryFacts(deps) {
     if (provider === 'qwen') {
       if (typeof invokeQwenRaw !== 'function') return { ok: false, error: 'qwen_unwired' };
       if (isQwenCircuitOpen()) return { ok: false, error: 'qwen_circuit_open' };
+      if (isQwenReady && !(await isQwenReady())) return { ok: false, error: 'qwen_asleep' };
       const res = await invokeQwenRaw(prompt, 512, tMs, correlationId, 0.1, 0.9, {
         systemInstruction: 'Return strict JSON only. Never invent facts.',
         model: cfg.qwenModel
@@ -250,7 +252,17 @@ function createPrequeryFacts(deps) {
     return { ok: false, error: 'unknown_provider' };
   }
 
-  async function extractWithFailover(userPrompt, correlationId) {
+  async function extractWithFailover(userPrompt, correlationId, opts) {
+    const o = opts || {};
+    if (o.fastWhenQwenAsleep === true && isQwenReady && !(await isQwenReady())) {
+      return {
+        provider: 'deterministic',
+        model: '',
+        extracted: deterministicExtract(userPrompt),
+        attempts: [{ provider: 'qwen', ok: false, error: 'qwen_asleep' }],
+        fallbackUsed: true
+      };
+    }
     const chain = resolveProviderChain(cfg.prequeryProvider || 'qwen');
     const prompt = buildExtractPrompt(userPrompt);
     const attempts = [];
@@ -299,6 +311,7 @@ function createPrequeryFacts(deps) {
       }
     }
     if (typeof surrealQuery !== 'function' && !loadActiveSubjectFacts) return { facts: [], retrievalMode: 'matched' };
+    if (!deriveSubjectKeysFromQuery(queryText).length) return { facts: [], retrievalMode: 'no_subject_keys' };
     try {
       const rows = await loadDisplayedSubjectFactRows({
         cfg: cfg,
@@ -306,21 +319,9 @@ function createPrequeryFacts(deps) {
         loadActiveSubjectFacts: loadActiveSubjectFacts,
         queryText: queryText
       });
-      const tokens = String(queryText || '').toLowerCase().match(/[a-z0-9][a-z0-9._-]{2,}/g) || [];
-      const matched = rows.filter(function (row) {
-        const hay = [row.subject, row.subjectKey, row.searchText, (row.facts || []).join(' '), (row.keywords || []).join(' '), (row.canonicalKeywords || []).join(' ')].join(' ').toLowerCase();
-        return tokens.some(function (tok) { return hay.indexOf(tok) !== -1; });
-      });
-      if (matched.length) {
-        return { facts: factsFromReefRows(matched), retrievalMode: 'matched' };
-      }
-      const pinned = rows.filter(function (row) {
-        const g = String((row && (row.gravity || row.tier)) || '').toUpperCase();
-        return g === 'PINNED' || !g;
-      });
-      return { facts: factsFromReefRows(pinned.length ? pinned : rows).slice(0, 16), retrievalMode: 'pinned_fallback' };
+      return { facts: dedupeFactLines(factsFromReefRows(rows)), retrievalMode: rows.length ? 'matched' : 'no_match' };
     } catch (e) {
-      return { facts: [], retrievalMode: 'pinned_fallback' };
+      return { facts: [], retrievalMode: 'unavailable' };
     }
   }
 
@@ -342,11 +343,15 @@ function createPrequeryFacts(deps) {
       };
     }
 
-    const extractedPack = await extractWithFailover(a.userPrompt || '', a.correlationId || '');
-    const reefPack = await loadReefSubjectFacts(a.userPrompt || '');
+    const packs = await Promise.all([
+      extractWithFailover(a.userPrompt || '', a.correlationId || '', { fastWhenQwenAsleep: a.fastWhenQwenAsleep === true }),
+      loadReefSubjectFacts(a.userPrompt || '')
+    ]);
+    const extractedPack = packs[0];
+    const reefPack = packs[1];
     const reefFacts = Array.isArray(reefPack.facts) ? reefPack.facts : [];
     const extracted = extractedPack.extracted || deterministicExtract(a.userPrompt || '');
-    const shapedFactList = mergeShapedFactList(reefFacts, extracted.userFacts);
+    const shapedFactList = dedupeFactLines(mergeShapedFactList(reefFacts, extracted.userFacts));
     logFn({
       msg: 'reef.shaped_facts',
       shapedFactListLength: shapedFactList.length,

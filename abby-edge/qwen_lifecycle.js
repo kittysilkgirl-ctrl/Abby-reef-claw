@@ -67,6 +67,9 @@ function createQwenLifecycle(deps) {
     if (looksLikePythonTraceback(raw)) {
       return sanitizeColabCliFailure({ stderr: raw, exitCode: null }).message;
     }
+    if (/oauth|unauthori[sz]ed|sign[- ]?in|login|credentials|auth/i.test(raw)) {
+      return 'Colab sign-in needed';
+    }
     return raw;
   }
 
@@ -300,11 +303,17 @@ function createQwenLifecycle(deps) {
       waking = false;
       healthy = false;
       activeMode = 'stopped';
-      state = QWEN_STATES.ERROR;
       lastError = publicErrorText((err && err.structured && err.structured.message) || (err && err.message) || 'qwen_wake_failed');
       lastWakeFailedAt = nowFn();
       recordLastWake(false, wakeSource, lastError);
-      emitSseEvent('qwen.wake.failed', { hostname: hostname, error: lastError });
+      let hostRunning = false;
+      try {
+        hostRunning = await probeHealth(activeIp);
+      } catch (e) {
+        hostRunning = false;
+      }
+      state = hostRunning ? QWEN_STATES.ERROR : QWEN_STATES.STOPPED;
+      emitSseEvent('qwen.wake.failed', { hostname: hostname, error: lastError, state: state });
       throw err;
     } finally {
       waking = false;
@@ -489,6 +498,15 @@ function createQwenLifecycle(deps) {
       activeMode = 'stopped';
       healthy = false;
       return snapshot();
+    }
+    if (state === QWEN_STATES.ERROR) {
+      const stillUp = await probeHealth(activeIp);
+      if (!stillUp) {
+        healthy = false;
+        activeMode = 'stopped';
+        state = QWEN_STATES.STOPPED;
+        return snapshot();
+      }
     }
     if (activeIp || hostname) {
       await refreshModeFromDaemon();

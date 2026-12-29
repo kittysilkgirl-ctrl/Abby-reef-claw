@@ -919,6 +919,8 @@ function buildConfig(env, overrides) {
     webauthnRpId: o.webauthnRpId || e.ABBY_WEBAUTHN_RP_ID || 'claw.codebabe.dev',
     webauthnOrigin: o.webauthnOrigin || e.ABBY_WEBAUTHN_ORIGIN || 'https://claw.codebabe.dev',
     qwenConnectTimeoutMs: o.qwenConnectTimeoutMs || Number(e.ABBY_QWEN_CONNECT_MS || 2500),
+    qwenReadyProbeTimeoutMs: o.qwenReadyProbeTimeoutMs || Number(e.ABBY_QWEN_READY_PROBE_MS || 1500),
+    qwenReadyCacheMs: o.qwenReadyCacheMs || Number(e.ABBY_QWEN_READY_CACHE_MS || 30000),
     qwenCbThreshold: o.qwenCbThreshold || Number(e.ABBY_QWEN_CB_THRESHOLD || 2),
     qwenCbCooldownMs: o.qwenCbCooldownMs || Number(e.ABBY_QWEN_CB_COOLDOWN_MS || 60000),
     defaultMaxTokens: clampInt(o.defaultMaxTokens || e.ABBY_DEFAULT_MAX_TOKENS, 4096, 64, 8192),
@@ -1847,13 +1849,15 @@ function createEdgeApp(overrides) {
       probe = await probeQwenHealth(healthUrl, modelsUrl, cfg.vllmKey, cfg.qwenConnectTimeoutMs);
     }
     if (!probe.ok) {
-      const prev = qwenCircuitFingerprint();
-      qwenCircuit.failures += 1;
-      qwenCircuit.lastError = String(probe.error || 'qwen_health_UNREACHABLE');
-      if (QWEN_FAST_TRIP_CODES.indexOf(String(probe.code || '')) !== -1 || qwenCircuit.failures >= cfg.qwenCbThreshold) {
-        qwenCircuit.openUntil = cfg.nowFn() + cfg.qwenCbCooldownMs;
+      if (extra.allowWake === true || extra.recordCircuit === true) {
+        const prev = qwenCircuitFingerprint();
+        qwenCircuit.failures += 1;
+        qwenCircuit.lastError = String(probe.error || 'qwen_health_UNREACHABLE');
+        if (QWEN_FAST_TRIP_CODES.indexOf(String(probe.code || '')) !== -1 || qwenCircuit.failures >= cfg.qwenCbThreshold) {
+          qwenCircuit.openUntil = cfg.nowFn() + cfg.qwenCbCooldownMs;
+        }
+        broadcastQwenCircuitIfChanged(prev);
       }
-      broadcastQwenCircuitIfChanged(prev);
       if (qwenLifecycle) {
         qwenLifecycle.markUnhealthy(qwenCircuit.lastError);
         if (extra.allowWake === true) qwenLifecycle.triggerBackgroundWake();
@@ -2502,17 +2506,24 @@ function createEdgeApp(overrides) {
     }
   }
 
+  let qwenReadyCache = { at: 0, ok: false };
   async function qwenAlreadyReachable() {
-    if (cfg.nowFn() < qwenCircuit.openUntil) return false;
+    const now = cfg.nowFn();
+    if (now < qwenCircuit.openUntil) return false;
+    if (qwenReadyCache.at && (now - qwenReadyCache.at) < cfg.qwenReadyCacheMs) {
+      return qwenReadyCache.ok === true;
+    }
+    const probeMs = cfg.qwenReadyProbeTimeoutMs;
     let healthUrl = cfg.vllmHealthUrl;
     let modelsUrl = cfg.vllmModelsUrl;
-    let probe = await probeQwenHealth(healthUrl, modelsUrl, cfg.vllmKey, cfg.qwenConnectTimeoutMs);
+    let probe = await probeQwenHealth(healthUrl, modelsUrl, cfg.vllmKey, probeMs);
     if (!probe.ok && cfg.qwenTailscaleIp && (probe.code === 'ENOTFOUND' || probe.code === 'EAI_AGAIN' || String(probe.error || '').indexOf('qwen_dns_unresolved') !== -1)) {
       healthUrl = rewriteUrlHost(cfg.vllmHealthUrl, cfg.qwenTailscaleIp);
       modelsUrl = rewriteUrlHost(cfg.vllmModelsUrl, cfg.qwenTailscaleIp);
-      probe = await probeQwenHealth(healthUrl, modelsUrl, cfg.vllmKey, cfg.qwenConnectTimeoutMs);
+      probe = await probeQwenHealth(healthUrl, modelsUrl, cfg.vllmKey, probeMs);
     }
-    return Boolean(probe && probe.ok);
+    qwenReadyCache = { at: cfg.nowFn(), ok: Boolean(probe && probe.ok) };
+    return qwenReadyCache.ok;
   }
 
   async function runQueryCloudFallback(query, correlationId, opts) {
@@ -2622,6 +2633,7 @@ function createEdgeApp(overrides) {
     invokeGeminiCall: invokeGeminiCall,
     surrealQuery: surrealQuery,
     isQwenCircuitOpen: function () { return cfg.nowFn() < qwenCircuit.openUntil; },
+    isQwenReady: qwenAlreadyReachable,
     loadActiveSubjectFacts: loadActiveSubjectFactsBound,
     logFn: function (entry) {
       if (cfg.quietLogs) return;
@@ -2635,7 +2647,8 @@ function createEdgeApp(overrides) {
     invokeGeminiCall: invokeGeminiCall,
     invokeGrokCall: invokeGrokCall,
     invokeQwenRaw: invokeQwenRaw,
-    isQwenCircuitOpen: function () { return cfg.nowFn() < qwenCircuit.openUntil; }
+    isQwenCircuitOpen: function () { return cfg.nowFn() < qwenCircuit.openUntil; },
+    isQwenReady: qwenAlreadyReachable
   });
 
   const promptBuilder = createPromptBuilder({
@@ -3040,7 +3053,8 @@ function createEdgeApp(overrides) {
       },
       qwenCircuit: Object.assign(snapshotQwenCircuit(qwenCircuit, now), {
         probeUrl: cfg.vllmHealthUrl
-      })
+      }),
+      qwen: qwenSnap
     }, '', startedAt, { route: 'health' });
   }
 
@@ -3619,10 +3633,11 @@ function createEdgeApp(overrides) {
             const slept = await qwenLifecycle.sleep({ reason: 'manual' });
             sendJson(res, 200, Object.assign({ ok: true }, slept), hdrCid, startedAt, { route: 'qwen_sleep' });
           } catch (err) {
+            const snap = qwenLifecycle.snapshot();
             sendJson(res, err.status || 502, {
               ok: false,
-              error: String((err && err.message) || 'qwen_lifecycle_failed'),
-              status: qwenLifecycle.snapshot()
+              error: snap.lastError || String((err && err.message) || 'qwen_lifecycle_failed'),
+              status: snap
             }, hdrCid, startedAt, { route: qwenMatch.kind === 'wake' ? 'qwen_wake' : 'qwen_sleep' });
           }
         });
@@ -4800,6 +4815,12 @@ function createEdgeApp(overrides) {
       }
 
       inFlight += 1;
+      let inFlightReleased = false;
+      function releaseInFlightOnce() {
+        if (inFlightReleased) return;
+        inFlightReleased = true;
+        inFlight = Math.max(0, inFlight - 1);
+      }
       try {
         if (isFanout) {
           const rawLegs = Array.isArray(parsed.legs) && parsed.legs.length ? parsed.legs : ['qwen', 'gemini', 'grok'];
@@ -5133,6 +5154,7 @@ function createEdgeApp(overrides) {
             fanoutTimedOut = true;
           }
           if (branches.some(function (b) { return b && b.timedOut; })) fanoutTimedOut = true;
+          releaseInFlightOnce();
           sendFanoutJson(anyOk || branches.some(function (b) { return b && b.ok; }) ? 200 : 502, {
             correlationId: correlationId,
             totalDurationMs: cfg.nowFn() - startedAt,
@@ -5169,27 +5191,32 @@ function createEdgeApp(overrides) {
           runtimeState: { ledger_status: 'unavailable' },
           todayLedger: { ledger_status: 'unavailable', jobs: [], turns: [] }
         };
-        try {
-          turnCtx = await runtimeAwareness.assembleTurnContext({ query: query, sessionHint: '' });
-        } catch (ctxErr) {
-          turnCtx.runtimeState = { ledger_status: 'unavailable' };
-          turnCtx.todayLedger = { ledger_status: 'unavailable', jobs: [], turns: [] };
-          turnCtx.runtimeBlock = formatRuntimeStateBlock({ ledger_status: 'unavailable', legs: ['Gemini', 'Qwen', 'Grok', 'Browser'] });
-          turnCtx.ledgerBlock = formatTodayLedgerBlock({ ledger_status: 'unavailable' });
-        }
+        const readyPromise = qwenAlreadyReachable().catch(function () { return false; });
+        const ctxPromise = runtimeAwareness.assembleTurnContext({ query: query, sessionHint: '' }).catch(function () {
+          return {
+            shapedFactList: [],
+            retrievalMode: 'matched',
+            runtimeState: { ledger_status: 'unavailable' },
+            todayLedger: { ledger_status: 'unavailable', jobs: [], turns: [] },
+            runtimeBlock: formatRuntimeStateBlock({ ledger_status: 'unavailable', legs: ['Gemini', 'Qwen', 'Grok', 'Browser'] }),
+            ledgerBlock: formatTodayLedgerBlock({ ledger_status: 'unavailable' })
+          };
+        });
+        const prePromise = prequeryFacts.runPreQuery({
+          userPrompt: query,
+          correlationId: correlationId,
+          skipPreQuery: parsed.skipPreQuery === true,
+          fastWhenQwenAsleep: true
+        }).catch(function () { return null; });
+        const parallel = await Promise.all([readyPromise, ctxPromise, prePromise]);
+        turnCtx = parallel[1] || turnCtx;
         let queryPre = { shapedFactList: turnCtx.shapedFactList || [], retrievalMode: turnCtx.retrievalMode || 'matched' };
-        try {
-          const pre = await prequeryFacts.runPreQuery({
-            userPrompt: query,
-            correlationId: correlationId,
-            skipPreQuery: parsed.skipPreQuery === true
-          });
-          if (pre && Array.isArray(pre.shapedFactList) && pre.shapedFactList.length) {
-            queryPre = pre;
-          } else if (!(queryPre.shapedFactList || []).length && pre && Array.isArray(pre.shapedFactList)) {
-            queryPre.shapedFactList = pre.shapedFactList;
-          }
-        } catch (preErr) {}
+        const pre = parallel[2];
+        if (pre && Array.isArray(pre.shapedFactList) && pre.shapedFactList.length) {
+          queryPre = pre;
+        } else if (pre && Array.isArray(pre.shapedFactList)) {
+          queryPre = Object.assign({}, queryPre, pre);
+        }
         if (!(queryPre.shapedFactList || []).length && (turnCtx.shapedFactList || []).length) {
           queryPre.shapedFactList = turnCtx.shapedFactList;
           queryPre.retrievalMode = turnCtx.retrievalMode;
@@ -5208,7 +5235,8 @@ function createEdgeApp(overrides) {
           } catch (planErr) {}
         }
         const sessionId = normalizeSessionId(parsed.sessionId);
-        if (sessionId) {
+        const sessionHydratePromise = (async function () {
+          if (!sessionId) return;
           chatSessions.mergeClientTurns(sessionId, parsed.sessionTurns);
           const existing = chatSessions.get(sessionId);
           if (!existing.turns.length && typeof surrealQuery === 'function' && cfg.surrealPass) {
@@ -5228,18 +5256,17 @@ function createEdgeApp(overrides) {
               if (hydrated.length) chatSessions.replaceTurns(sessionId, hydrated);
             } catch (hydrateErr) {}
           }
-        }
+        })();
+        const hydrationPromise = reefHydrator.hydrateTurn({
+          query: query,
+          sessionId: sessionId,
+          tokenBudget: cfg.hydratorTokenBudget
+        }).catch(function () { return { block: '', retrievalMode: 'matched' }; });
+        const hydratedPair = await Promise.all([sessionHydratePromise, hydrationPromise]);
         const sessionRec = sessionId ? chatSessions.get(sessionId) : { turns: [], facts: {} };
         const sessionHistoryBlock = formatSessionHistoryBlock(sessionRec.turns);
         const latestFactsBlock = formatLatestFactsBlock(sessionRec.facts);
-        let hydrationPack = { block: '', retrievalMode: 'matched' };
-        try {
-          hydrationPack = await reefHydrator.hydrateTurn({
-            query: query,
-            sessionId: sessionId,
-            tokenBudget: cfg.hydratorTokenBudget
-          });
-        } catch (hydErr) {}
+        const hydrationPack = hydratedPair[1] || { block: '', retrievalMode: 'matched' };
         const preparedQuery = injectRuntimeContext(query, {
           runtimeState: turnCtx.runtimeBlock,
           todayLedger: turnCtx.ledgerBlock,
@@ -5295,17 +5322,23 @@ function createEdgeApp(overrides) {
         } catch (re) {
           reef = { committed: false, error: String((re && re.message) || 'reef_commit_failed') };
         }
+        releaseInFlightOnce();
         sendJson(res, 200, {
           correlationId: correlationId,
           reply: gw.reply,
           fallbackUsed: Boolean(gw.fallbackUsed),
+          fallbackProvider: gw.fallbackProvider || '',
+          leg: gw.leg || (gw.fallbackUsed ? 'gemini-fallback' : 'openclaw'),
+          provider: gw.fallbackUsed ? (gw.fallbackProvider || 'gemini') : (gw.leg || 'openclaw'),
           reef: reef,
           webSearch: queryWebSearch,
           spellCorrectedQuery: queryPlan.spellCorrectedQuery || query,
           craftedQueries: queryPlan.craftedQueries,
           preQuery: {
             shapedFactList: queryPre.shapedFactList || [],
-            retrievalMode: queryPre.retrievalMode || turnCtx.retrievalMode || 'matched'
+            retrievalMode: queryPre.retrievalMode || turnCtx.retrievalMode || 'matched',
+            provider: queryPre.provider || '',
+            model: queryPre.model || ''
           },
           runtimeState: {
             ledger_status: (turnCtx.todayLedger && turnCtx.todayLedger.ledger_status) || 'unavailable'
@@ -5321,16 +5354,18 @@ function createEdgeApp(overrides) {
             connectedHistoryCount: Array.isArray(hydrationPack.connectedHistory) ? hydrationPack.connectedHistory.length : 0
           },
           researchAugmentation: researchAugmentation,
-          qwenCircuit: snapshotQwenCircuit(qwenCircuit, cfg.nowFn())
+          qwenCircuit: snapshotQwenCircuit(qwenCircuit, cfg.nowFn()),
+          qwen: qwenLifecycle && qwenLifecycle.snapshot ? qwenLifecycle.snapshot() : {}
         }, correlationId, startedAt, { route: 'query', fallbackUsed: Boolean(gw.fallbackUsed), reefCommitted: reef.committed });
       } catch (e) {
         const isTo = Boolean(e && (e.name === 'TimeoutError' || e.name === 'AbortError'));
+        releaseInFlightOnce();
         sendJson(res, 502, {
           error: isTo ? 'openclaw_timeout' : 'openclaw_unavailable',
           qwenCircuit: snapshotQwenCircuit(qwenCircuit, cfg.nowFn())
         }, correlationId, startedAt);
       } finally {
-        inFlight = Math.max(0, inFlight - 1);
+        releaseInFlightOnce();
       }
     });
     req.on('error', function () {
