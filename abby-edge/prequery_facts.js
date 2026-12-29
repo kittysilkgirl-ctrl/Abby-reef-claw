@@ -1,5 +1,7 @@
 'use strict';
 
+const { loadDisplayedSubjectFactRows } = require('./displayed_facts.js');
+
 const PROVIDER_CHAIN = ['qwen', 'grok', 'gemini'];
 const FACT_MAX = 24;
 const LIST_ITEM_MAX = 16;
@@ -195,6 +197,7 @@ function createPrequeryFacts(deps) {
   const isQwenCircuitOpen = typeof d.isQwenCircuitOpen === 'function' ? d.isQwenCircuitOpen : function () { return false; };
   const logFn = typeof d.logFn === 'function' ? d.logFn : function () {};
   const retrieveShapedFacts = typeof d.retrieveShapedFacts === 'function' ? d.retrieveShapedFacts : null;
+  const loadActiveSubjectFacts = typeof d.loadActiveSubjectFacts === 'function' ? d.loadActiveSubjectFacts : null;
 
   function timeoutMs() {
     const n = Number(cfg.prequeryTimeoutMs || 5000);
@@ -295,17 +298,17 @@ function createPrequeryFacts(deps) {
         return { facts: [], retrievalMode: 'pinned_fallback' };
       }
     }
-    if (typeof surrealQuery !== 'function') return { facts: [], retrievalMode: 'matched' };
+    if (typeof surrealQuery !== 'function' && !loadActiveSubjectFacts) return { facts: [], retrievalMode: 'matched' };
     try {
-      const stmts = await surrealQuery(
-        'SELECT subject, facts, facet, quarantined, gravity, tier, keywords, searchText FROM adhesive_token WHERE facet = $facet AND (quarantined IS NONE OR quarantined = false) LIMIT 80;',
-        { facet: 'subject_fact' }
-      );
-      const last = stmts && stmts.length ? stmts[stmts.length - 1] : null;
-      const rows = last && Array.isArray(last.result) ? last.result : [];
+      const rows = await loadDisplayedSubjectFactRows({
+        cfg: cfg,
+        surrealQuery: surrealQuery,
+        loadActiveSubjectFacts: loadActiveSubjectFacts,
+        queryText: queryText
+      });
       const tokens = String(queryText || '').toLowerCase().match(/[a-z0-9][a-z0-9._-]{2,}/g) || [];
       const matched = rows.filter(function (row) {
-        const hay = [row.subject, row.searchText, (row.facts || []).join(' '), (row.keywords || []).join(' ')].join(' ').toLowerCase();
+        const hay = [row.subject, row.subjectKey, row.searchText, (row.facts || []).join(' '), (row.keywords || []).join(' '), (row.canonicalKeywords || []).join(' ')].join(' ').toLowerCase();
         return tokens.some(function (tok) { return hay.indexOf(tok) !== -1; });
       });
       if (matched.length) {

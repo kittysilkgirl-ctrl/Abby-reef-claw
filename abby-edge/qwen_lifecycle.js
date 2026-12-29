@@ -39,6 +39,7 @@ function createQwenLifecycle(deps) {
   const healthPath = String(cfg.qwenHealthPath || '/health');
   const modeSwitchTimeoutMs = Number(cfg.qwenModeSwitchTimeoutMs) > 0 ? Number(cfg.qwenModeSwitchTimeoutMs) : 900000;
   const initialMode = String(cfg.qwenInitialMode || 'qwen').trim().toLowerCase() === 'hemmingway' ? 'hemmingway' : 'qwen';
+  const wakeFailCooldownMs = Number(cfg.qwenWakeFailCooldownMs) > 0 ? Number(cfg.qwenWakeFailCooldownMs) : 300000;
 
   let state = QWEN_STATES.STOPPED;
   let activeIp = String(cfg.qwenTailscaleIp || '');
@@ -53,6 +54,8 @@ function createQwenLifecycle(deps) {
   let activeMode = 'stopped';
   let modeFlight = null;
   let modeFlightTarget = '';
+  let lastWakeFailedAt = 0;
+  let lastWake = null;
 
   function modeToken() {
     return String(cfg.qwenModeDaemonToken || cfg.gpuModeDaemonToken || '');
@@ -100,7 +103,30 @@ function createQwenLifecycle(deps) {
       idleRemainingSec: idleRemainingSec,
       idleTimeoutMs: idleTimeoutMs,
       waking: Boolean(waking),
-      lastError: lastError ? publicErrorText(lastError) : null
+      lastError: lastError ? publicErrorText(lastError) : null,
+      lastWake: lastWake ? {
+        at: lastWake.at,
+        ok: Boolean(lastWake.ok),
+        source: lastWake.source || '',
+        error: lastWake.error || null
+      } : null,
+      wakeFailCooldownMs: wakeFailCooldownMs,
+      wakeFailCooldownRemainingMs: wakeFailCooldownRemainingMs()
+    };
+  }
+
+  function wakeFailCooldownRemainingMs() {
+    if (!(lastWakeFailedAt > 0) || !(wakeFailCooldownMs > 0)) return 0;
+    const remaining = (lastWakeFailedAt + wakeFailCooldownMs) - nowFn();
+    return remaining > 0 ? remaining : 0;
+  }
+
+  function recordLastWake(ok, source, error) {
+    lastWake = {
+      at: nowFn(),
+      ok: Boolean(ok),
+      source: String(source || ''),
+      error: error ? publicErrorText(error) : null
     };
   }
 
@@ -236,12 +262,13 @@ function createQwenLifecycle(deps) {
     return ip;
   }
 
-  async function runWake() {
+  async function runWake(source) {
+    const wakeSource = String(source || 'wake');
     waking = true;
     state = QWEN_STATES.WAKING;
     activeMode = 'switching';
     lastError = '';
-    emitSseEvent('qwen.wake.started', { hostname: hostname, backend: snapshot().backend });
+    emitSseEvent('qwen.wake.started', { hostname: hostname, backend: snapshot().backend, source: wakeSource });
     try {
       if (!provisioner || typeof provisioner.provision !== 'function') {
         throw new Error('qwen_provisioner_missing');
@@ -263,6 +290,8 @@ function createQwenLifecycle(deps) {
       resetCircuit();
       state = QWEN_STATES.ONLINE;
       waking = false;
+      lastWakeFailedAt = 0;
+      recordLastWake(true, wakeSource, '');
       armIdleTimer();
       emitSseEvent('qwen.wake.completed', { hostname: hostname, activeIp: activeIp, healthy: true, activeMode: activeMode });
       logFn({ msg: 'qwen_wake_completed', hostname: hostname, activeIp: activeIp, activeMode: activeMode });
@@ -273,6 +302,8 @@ function createQwenLifecycle(deps) {
       activeMode = 'stopped';
       state = QWEN_STATES.ERROR;
       lastError = publicErrorText((err && err.structured && err.structured.message) || (err && err.message) || 'qwen_wake_failed');
+      lastWakeFailedAt = nowFn();
+      recordLastWake(false, wakeSource, lastError);
       emitSseEvent('qwen.wake.failed', { hostname: hostname, error: lastError });
       throw err;
     } finally {
@@ -282,13 +313,15 @@ function createQwenLifecycle(deps) {
     }
   }
 
-  function wake() {
+  function wake(opts) {
+    const source = (opts && opts.source) || 'manual';
     if (wakeInFlight) return wakeInFlight;
     if (state === QWEN_STATES.ONLINE && healthy) {
       noteActivity();
+      recordLastWake(true, source, '');
       return Promise.resolve(snapshot());
     }
-    wakeInFlight = runWake();
+    wakeInFlight = runWake(source);
     return wakeInFlight;
   }
 
@@ -296,7 +329,15 @@ function createQwenLifecycle(deps) {
     if (cfg.qwenAutoWake === false) return Promise.resolve(snapshot());
     if (waking || wakeInFlight) return wakeInFlight;
     if (state === QWEN_STATES.ONLINE && healthy) return Promise.resolve(snapshot());
-    const pending = wake();
+    if (wakeFailCooldownRemainingMs() > 0) {
+      logFn({
+        msg: 'qwen_wake_skipped_fail_cooldown',
+        remainingMs: wakeFailCooldownRemainingMs(),
+        hostname: hostname
+      });
+      return Promise.resolve(snapshot());
+    }
+    const pending = wake({ source: 'background' });
     pending.catch(function () {});
     return pending;
   }

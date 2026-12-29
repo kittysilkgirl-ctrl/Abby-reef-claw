@@ -7,7 +7,7 @@ Edit this file anytime to update local help output. Zero API keys live on the Th
 - `Abbey "<message>"` — Sends `<message>` strictly to Abby (`POST /abby-edge/query` -> OpenClaw `127.0.0.1:18789`) with zero raw-AI fallback.
 - `Abbey help` | `Abbey --help` | `Abbey dialect` — Prints this local dialect file immediately without a network call.
 - `Abbey --json "<message>"` — Returns raw JSON response + SurrealDB `D-028` commit receipt.
-- `Abbey --jira-list` — Prints active `GW-*` tickets as bullet lines via `GET /abby-edge/v1/jira/issues`.
+- `Abbey --jira-list` — Prints active `AR-*` tickets as bullet lines via `GET /abby-edge/v1/jira/issues`. `GW-n` keys remain accepted as aliases of `AR-n`.
 
 ## 2. `aiall` — Multi-Engine Fan-Out, 3-Stage CR Gate & Drive Asset Upload
 - `aiall "<question>"` — Parallel fan-out across Qwen + Gemini + Grok (`POST /abby-edge/fanout`).
@@ -23,7 +23,7 @@ Edit this file anytime to update local help output. Zero API keys live on the Th
 ## 4. `Gem` — Gemini Only
 - `Gem "<prompt>"` — Calls `legs=["gemini"]` (`defaultMaxTokens=4096`).
 - Optional flags: `--max-tokens <int>`, `--save-drive <rel-path>`, `--json`.
-- `Gem --jira GW-6 [--post] [--note "..."]` — Runs a live Gem ticket audit through `POST /abby-edge/v1/jira/issues/GW-6/gem-review`. Preview is the default; `--post` writes the ADF verdict onto the ticket.
+- `Gem --jira AR-6 [--post] [--note "..."]` — Runs a live Gem ticket audit through `POST /abby-edge/v1/jira/issues/AR-6/gem-review`. `GW-6` is accepted as an alias of `AR-6`. Preview is the default; `--post` writes the ADF verdict onto the ticket.
 
 ## 5. `GK` — Grok Chat Only
 - `GK "<prompt>"` — Calls `legs=["grok"]` (`defaultMaxTokens=4096`).

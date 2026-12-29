@@ -25,6 +25,35 @@ function defaultShaperEnabled(mode, route) {
   return String(mode || '').toUpperCase() !== 'CHAT';
 }
 
+function writerUsedCloudFallback(payload) {
+  const body = payload && typeof payload === 'object' ? payload : {};
+  if (body.fallbackUsed === true) return true;
+  if (String(body.fallbackProvider || '').toLowerCase() === 'gemini') return true;
+  if (String(body.license || '').toLowerCase() === 'cloud-fallback') return true;
+  if (String(body.activeMode || body.gpuMode || '').toLowerCase() === 'gemini-fallback') return true;
+  return false;
+}
+
+function writerStatusLabel(data) {
+  const d = data || {};
+  if (d.activeMode === 'switching' || d.gpuMode === 'switching') return 'Switching models...';
+  if (d.lifecycle_state === 'WAKING' || d.lifecycle_state === 'STARTING') return 'Waking colab-qwen-g4...';
+  if (d.hemmingwayHealthy || d.activeMode === 'hemmingway' || d.gpuMode === 'hemmingway') return 'Hemmingway Ready';
+  if (d.activeMode === 'qwen') return 'Qwen loaded';
+  if (d.lifecycle_state === 'STOPPED' || d.activeMode === 'stopped' || !d.activeMode) return 'Asleep';
+  return 'Asleep';
+}
+
+function writerResultBadge(payload, statusData) {
+  if (writerUsedCloudFallback(payload)) return 'Gemini fallback';
+  const producedByHemmingway = payload && payload.ok !== false && !writerUsedCloudFallback(payload) &&
+    String((payload && (payload.modelTarget || payload.model)) || '').toLowerCase().indexOf('hemmingway') !== -1;
+  if (producedByHemmingway || (payload && payload.fallbackUsed !== true && String((payload && payload.license) || '') === 'CC-BY-NC-4.0')) {
+    return 'Hemmingway Ready';
+  }
+  return writerStatusLabel(statusData || payload);
+}
+
 function shouldShowWriterSwitchingBanner(status, payload) {
   var httpStatus = Number(status || 0);
   var body = payload && typeof payload === 'object' ? payload : {};
@@ -206,17 +235,17 @@ function buildConsoleHtml(opts) {
     '</section>\n' +
     '</section>\n' +
     '<section class="card hidden" id="jiraBoardCard">\n' +
-    '<h2>JIRA (GW)</h2>\n' +
+    '<h2>JIRA (AR)</h2>\n' +
     '<p class="muted" id="jiraHealthCaption">Jira status: checking</p>\n' +
     '<div class="row" id="jiraFilterPills"></div>\n' +
     '<div class="row">\n' +
     '<button type="button" id="btnJiraRefresh">Refresh</button>\n' +
-    '<button type="button" class="primary" id="btnJiraNew">+ New GW Ticket</button>\n' +
+    '<button type="button" class="primary" id="btnJiraNew">+ New AR Ticket</button>\n' +
     '</div>\n' +
     '<div class="hidden" id="jiraCreateSheet">\n' +
     '<label>Summary<input id="jiraNewSummary" type="text" maxlength="255"></label>\n' +
     '<label>Description<textarea id="jiraNewDescription"></textarea></label>\n' +
-    '<button type="button" class="primary" id="btnJiraCreate">Create GW ticket</button>\n' +
+    '<button type="button" class="primary" id="btnJiraCreate">Create AR ticket</button>\n' +
     '</div>\n' +
     '<div id="jiraIssueList"></div>\n' +
     '<p class="status" id="jiraBoardStatus"></p>\n' +
@@ -234,7 +263,7 @@ function buildConsoleHtml(opts) {
     '<div class="card hidden" id="jiraGemCard">\n' +
     '<h3 id="jiraGemVerdict">Gem verdict</h3>\n' +
     '<pre id="jiraGemBody"></pre>\n' +
-    '<button type="button" class="primary hidden" id="btnGemPost">Post Gem Verdict to GW-X</button>\n' +
+    '<button type="button" class="primary hidden" id="btnGemPost">Post Gem Verdict to AR-X</button>\n' +
     '</div>\n' +
     '<button type="button" id="btnLoadCrGate">Load into CR Gate</button>\n' +
     '<label>Quick comment<textarea id="jiraQuickComment"></textarea></label>\n' +
@@ -517,6 +546,7 @@ function buildConsoleHtml(opts) {
     '    writerThink: "xhigh",\n' +
     '    writerModel: "hemmingway-1.5",\n' +
     '    writerGpuMode: "idle",\n' +
+    '    writerLastFallback: false,\n' +
     '    writerProse: ""\n' +
     '  };\n' +
     '  var MODES = ["CHAT", "DEV", "DOCS", "RESEARCH", "STUDIO"];\n' +
@@ -1286,7 +1316,7 @@ function buildConsoleHtml(opts) {
     '    if (h && h.models) applyHealthModels(h.models);\n' +
     '    if ($("jiraHealthCaption")) {\n' +
     '      $("jiraHealthCaption").textContent = state.jiraConfigured\n' +
-    '        ? ("Jira status: configured for " + ((jira.allowedProjects || ["GW"]).join(", ")))\n' +
+    '        ? ("Jira status: configured for " + ((jira.allowedProjects || ["AR"]).join(", ")))\n' +
     '        : "Jira status: not configured on claw-vm";\n' +
     '    }\n' +
     '  }\n' +
@@ -1497,8 +1527,8 @@ function buildConsoleHtml(opts) {
     '      $("jiraBoardStatus").textContent = "Jira is not configured on claw-vm.";\n' +
     '      return;\n' +
     '    }\n' +
-    '    $("jiraBoardStatus").textContent = "Loading GW tickets.";\n' +
-    '    var qs = "/v1/jira/issues?project=GW&limit=25";\n' +
+    '    $("jiraBoardStatus").textContent = "Loading AR tickets.";\n' +
+    '    var qs = "/v1/jira/issues?project=AR&limit=25";\n' +
     '    if (state.jiraFilter && state.jiraFilter !== "All") qs += "&statusCategory=" + encodeURIComponent(state.jiraFilter);\n' +
     '    var listed = await getJson(qs);\n' +
     '    var host = $("jiraIssueList");\n' +
@@ -1532,7 +1562,7 @@ function buildConsoleHtml(opts) {
     '      btn.addEventListener("click", function () { openJiraTicket(issue.key); });\n' +
     '      host.appendChild(btn);\n' +
     '    });\n' +
-    '    $("jiraBoardStatus").textContent = "GW board refreshed.";\n' +
+    '    $("jiraBoardStatus").textContent = "AR board refreshed.";\n' +
     '  }\n' +
     '  function renderJiraTicket(issue) {\n' +
     '    state.jiraIssue = issue;\n' +
@@ -1591,7 +1621,7 @@ function buildConsoleHtml(opts) {
     '      state.jiraIssueKey = "";\n' +
     '      renderChrome();\n' +
     '    }));\n' +
-    '    surfaceHost.appendChild(pill("JIRA (GW)", state.surface === "jira" && !state.promptBuilderOpen, function () {\n' +
+    '    surfaceHost.appendChild(pill("JIRA (AR)", state.surface === "jira" && !state.promptBuilderOpen, function () {\n' +
     '      state.surface = "jira";\n' +
     '      state.promptBuilderOpen = false;\n' +
     '      state.jiraIssueKey = "";\n' +
@@ -2109,8 +2139,13 @@ function buildConsoleHtml(opts) {
     '        if ($("saveDriveToggle").checked) body.saveToDrive = saveDriveSpec("drivePath", "driveMime", "driveLeg");\n' +
     '        var f = await postJson("/fanout", body, true);\n' +
     '        var lines = ((f.json && f.json.branches) || []).map(function (b) {\n' +
-    '          return b.leg + " · " + b.status + " · " + b.durationMs + " ms\\n" + (b.ok ? b.reply : b.error);\n' +
+    '          var body = b.ok ? b.reply : (b.error || "");\n' +
+    '          if (b.timedOut || b.status === "timeout" || String(body).toLowerCase().indexOf("timed out") !== -1) {\n' +
+    '            body = "timed out" + (body && body !== "timed out" ? (" · " + body) : "");\n' +
+    '          }\n' +
+    '          return b.leg + " · " + b.status + " · " + b.durationMs + " ms\\n" + body;\n' +
     '        }).join("\\n\\n");\n' +
+    '        if (f.json && f.json.timedOut) lines = "Fan-out timed out. Completed branches are shown below.\\n\\n" + lines;\n' +
     '        if (f.json && f.json.qwenCircuit) renderQwenCircuit(f.json.qwenCircuit);\n' +
     '        addTurn("Fan-out branches", lines || JSON.stringify(f.json), {\n' +
     '          correlationId: f.headers["X-Correlation-Id"],\n' +
@@ -2351,15 +2386,9 @@ function buildConsoleHtml(opts) {
     '    renderGpuPower(r.json || {});\n' +
     '  }\n' +
     '  ' + shouldShowWriterSwitchingBanner.toString().replace(/\n/g, '\n  ') + '\n' +
-    '  function writerStatusLabel(data) {\n' +
-    '    var d = data || {};\n' +
-    '    if (d.activeMode === "switching" || d.gpuMode === "switching") return "Switching models...";\n' +
-    '    if (d.lifecycle_state === "WAKING" || d.lifecycle_state === "STARTING") return "Waking colab-qwen-g4...";\n' +
-    '    if (d.hemmingwayHealthy || d.activeMode === "hemmingway" || d.gpuMode === "hemmingway") return "Hemmingway Ready";\n' +
-    '    if (d.activeMode === "qwen") return "Qwen loaded";\n' +
-    '    if (d.lifecycle_state === "STOPPED" || d.activeMode === "stopped" || !d.activeMode) return "Asleep";\n' +
-    '    return "Asleep";\n' +
-    '  }\n' +
+    '  ' + writerUsedCloudFallback.toString().replace(/\n/g, '\n  ') + '\n' +
+    '  ' + writerStatusLabel.toString().replace(/\n/g, '\n  ') + '\n' +
+    '  ' + writerResultBadge.toString().replace(/\n/g, '\n  ') + '\n' +
     '  function renderWriterChrome() {\n' +
     '    var modeHost = $("writerModePills");\n' +
     '    if (modeHost) {\n' +
@@ -2406,10 +2435,11 @@ function buildConsoleHtml(opts) {
     '    }\n' +
     '    var data = r.json || {};\n' +
     '    state.writerGpuMode = data.activeMode || data.gpuMode || "stopped";\n' +
-    '    if ($("writerStatusPill")) $("writerStatusPill").textContent = writerStatusLabel(data);\n' +
+    '    if ($("writerStatusPill")) $("writerStatusPill").textContent = state.writerLastFallback ? "Gemini fallback" : writerStatusLabel(data);\n' +
     '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "colab-qwen-g4 mode: " + (data.activeMode || data.gpuMode || "unknown") + (data.hemmingwayConfigured ? "" : " · Hemmingway is not configured on claw-vm.");\n' +
     '  }\n' +
     '  async function sendWriterRequest() {\n' +
+    '    state.writerLastFallback = false;\n' +
     '    if ($("writerBusyBanner")) $("writerBusyBanner").classList.add("hidden");\n' +
     '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "Sending the writing request.";\n' +
     '    var body = {\n' +
@@ -2445,8 +2475,15 @@ function buildConsoleHtml(opts) {
     '        $("writerThinkingWrap").open = false;\n' +
     '      }\n' +
     '    }\n' +
-    '    if ($("writerStatusPill")) $("writerStatusPill").textContent = "Hemmingway Ready";\n' +
-    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "Prose ready. Licence " + (data.license || "CC-BY-NC-4.0") + ".";\n' +
+    '    state.writerLastFallback = writerUsedCloudFallback(data);\n' +
+    '    if (state.writerLastFallback) {\n' +
+    '      if ($("writerStatusPill")) $("writerStatusPill").textContent = "Gemini fallback";\n' +
+    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = "Prose ready via Gemini fallback. Licence cloud-fallback.";\n' +
+    '      refreshWriterStatus().catch(function () {});\n' +
+    '    } else {\n' +
+    '      if ($("writerStatusPill")) $("writerStatusPill").textContent = writerResultBadge(data, data);\n' +
+    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = "Prose ready. Licence " + (data.license || "CC-BY-NC-4.0") + ".";\n' +
+    '    }\n' +
     '  }\n' +
     '  async function switchWriterGpuMode() {\n' +
     '    var next = state.writerGpuMode === "hemmingway" ? "qwen" : "hemmingway";\n' +
@@ -3132,7 +3169,7 @@ function buildConsoleHtml(opts) {
     '  $("btnJiraCreate").addEventListener("click", async function () {\n' +
     '    $("jiraBoardStatus").textContent = "Creating GW ticket.";\n' +
     '    var r = await postJson("/v1/jira/issues", {\n' +
-    '      projectKey: "GW",\n' +
+    '      projectKey: "AR",\n' +
     '      summary: $("jiraNewSummary").value.trim(),\n' +
     '      description: $("jiraNewDescription").value,\n' +
     '      issueType: "Task"\n' +
@@ -3240,6 +3277,9 @@ module.exports = {
   shouldBypassShaper: shouldBypassShaper,
   defaultShaperEnabled: defaultShaperEnabled,
   shouldShowWriterSwitchingBanner: shouldShowWriterSwitchingBanner,
+  writerUsedCloudFallback: writerUsedCloudFallback,
+  writerStatusLabel: writerStatusLabel,
+  writerResultBadge: writerResultBadge,
   buildManifest: buildManifest,
   buildConsoleHtml: buildConsoleHtml
 };

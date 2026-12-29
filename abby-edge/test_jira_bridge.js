@@ -65,7 +65,7 @@ async function runTests() {
   assert.strictEqual(validateJiraBaseUrl('http://abbyreef.atlassian.net').ok, false);
   assert.strictEqual(validateJiraBaseUrl('https://evil.example').ok, false);
   assert.strictEqual(validateJiraBaseUrl('https://abbyreef.atlassian.net/').url, 'https://abbyreef.atlassian.net');
-  assert.strictEqual(parseIssueKey('GW-7').ok, true);
+  assert.strictEqual(parseIssueKey('AR-7').ok, true);
   assert.strictEqual(parseIssueKey('gw-7').issueKey, 'GW-7');
 
   const sample = [
@@ -112,18 +112,18 @@ async function runTests() {
       if (parsedUrl.pathname === '/rest/api/3/search/jql' && req.method === 'POST') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
-          issues: [adfIssue('GW-7', 'Live Jira panel')],
+          issues: [adfIssue('AR-7', 'Live Jira panel')],
           nextPageToken: body.nextPageToken ? '' : 'page-2',
           isLast: Boolean(body.nextPageToken)
         }));
         return;
       }
-      if (/^\/rest\/api\/3\/issue\/GW-7$/.test(parsedUrl.pathname) && req.method === 'GET') {
+      if (/^\/rest\/api\/3\/issue\/AR-7$/.test(parsedUrl.pathname) && req.method === 'GET') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(adfIssue('GW-7', 'Live Jira panel')));
+        res.end(JSON.stringify(adfIssue('AR-7', 'Live Jira panel')));
         return;
       }
-      if (parsedUrl.pathname === '/rest/api/3/issue/GW-7/transitions' && req.method === 'GET') {
+      if (parsedUrl.pathname === '/rest/api/3/issue/AR-7/transitions' && req.method === 'GET') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           transitions: [
@@ -135,15 +135,15 @@ async function runTests() {
       }
       if (parsedUrl.pathname === '/rest/api/3/issue' && req.method === 'POST') {
         res.writeHead(201, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ id: '10007', key: 'GW-8', self: 'https://abbyreef.atlassian.net/rest/api/3/issue/10007' }));
+        res.end(JSON.stringify({ id: '10007', key: 'AR-8', self: 'https://abbyreef.atlassian.net/rest/api/3/issue/10007' }));
         return;
       }
-      if (parsedUrl.pathname === '/rest/api/3/issue/GW-7/comment' && req.method === 'POST') {
+      if (parsedUrl.pathname === '/rest/api/3/issue/AR-7/comment' && req.method === 'POST') {
         res.writeHead(201, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ id: 'c-' + jiraCalls.length }));
         return;
       }
-      if (parsedUrl.pathname === '/rest/api/3/issue/GW-7/transitions' && req.method === 'POST') {
+      if (parsedUrl.pathname === '/rest/api/3/issue/AR-7/transitions' && req.method === 'POST') {
         res.writeHead(204);
         res.end();
         return;
@@ -228,7 +228,7 @@ async function runTests() {
     jiraBaseUrl: 'https://abbyreef.atlassian.net',
     jiraEmail: 'sk@example.com',
     jiraApiToken: JIRA_TOKEN,
-    jiraAllowedProjects: 'GW',
+    jiraAllowedProjects: 'AR',
     jiraFetch: function (url, init) {
       const rewritten = String(url).replace('https://abbyreef.atlassian.net', 'http://127.0.0.1:' + jiraPort);
       return fetch(rewritten, init);
@@ -246,43 +246,43 @@ async function runTests() {
     const healthJson = await health.json();
     assert.strictEqual(healthJson.version, 'd075');
     assert.strictEqual(healthJson.jira.configured, true);
-    assert.deepStrictEqual(healthJson.jira.allowedProjects, ['GW']);
+    assert.deepStrictEqual(healthJson.jira.allowedProjects, ['AR']);
     assert.ok(JSON.stringify(healthJson).indexOf(JIRA_TOKEN) === -1);
 
     const secrets = app.driveSink ? null : null;
     const sinkSrc = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
     assert.ok(sinkSrc.indexOf('cfg.jiraApiToken') !== -1);
 
-    const listed = await fetch(baseUrl + '/v1/jira/issues?project=GW&limit=25', {
+    const listed = await fetch(baseUrl + '/v1/jira/issues?project=AR&limit=25', {
       headers: { Authorization: 'Bearer ' + TOKEN }
     });
     assert.strictEqual(listed.status, 200);
     const listedJson = await listed.json();
-    assert.strictEqual(listedJson.issues[0].key, 'GW-7');
+    assert.strictEqual(listedJson.issues[0].key, 'AR-7');
     const searchCall = jiraCalls.find(function (c) { return c.path === '/rest/api/3/search/jql'; });
     assert.ok(searchCall, 'list must call /rest/api/3/search/jql');
-    assert.strictEqual(searchCall.body.jql, 'project = "GW" ORDER BY updated DESC');
+    assert.strictEqual(searchCall.body.jql, 'project = "AR" ORDER BY updated DESC');
     assert.deepStrictEqual(searchCall.body.fields, ['summary', 'status', 'issuetype', 'priority', 'assignee', 'labels', 'updated', 'created']);
     assert.strictEqual(searchCall.body.maxResults, 25);
     assert.ok(!jiraCalls.some(function (c) { return c.path === '/rest/api/3/search'; }), 'legacy /rest/api/3/search must never be called');
     assert.ok(searchCall.auth.indexOf('Basic ') === 0);
     assert.ok(searchCall.auth.indexOf(JIRA_TOKEN) === -1, 'raw token must not appear unencoded in a logged header assertion surface');
 
-    const paged = await fetch(baseUrl + '/v1/jira/issues?project=GW&nextPageToken=page-2', {
+    const paged = await fetch(baseUrl + '/v1/jira/issues?project=AR&nextPageToken=page-2', {
       headers: { Authorization: 'Bearer ' + TOKEN }
     });
     assert.strictEqual(paged.status, 200);
     const pageCall = jiraCalls.filter(function (c) { return c.path === '/rest/api/3/search/jql'; }).pop();
     assert.strictEqual(pageCall.body.nextPageToken, 'page-2');
 
-    const filtered = await fetch(baseUrl + '/v1/jira/issues?project=GW&statusCategory=' + encodeURIComponent('To Do'), {
+    const filtered = await fetch(baseUrl + '/v1/jira/issues?project=AR&statusCategory=' + encodeURIComponent('To Do'), {
       headers: { Authorization: 'Bearer ' + TOKEN }
     });
     assert.strictEqual(filtered.status, 200);
     const filterCall = jiraCalls.filter(function (c) { return c.path === '/rest/api/3/search/jql'; }).pop();
     assert.ok(filterCall.body.jql.indexOf('statusCategory = "To Do"') !== -1);
 
-    const got = await fetch(baseUrl + '/v1/jira/issues/GW-7', { headers: { Authorization: 'Bearer ' + TOKEN } });
+    const got = await fetch(baseUrl + '/v1/jira/issues/AR-7', { headers: { Authorization: 'Bearer ' + TOKEN } });
     assert.strictEqual(got.status, 200);
     const gotJson = await got.json();
     assert.ok(gotJson.description.indexOf('Live GW panel') !== -1);
@@ -302,21 +302,21 @@ async function runTests() {
       headers: bearer,
       body: JSON.stringify({
         correlationId: 'jira-create-1',
-        projectKey: 'GW',
-        summary: 'New GW ticket',
+        projectKey: 'AR',
+        summary: 'New AR ticket',
         description: '### Why\nNeed a panel.\n- stacked cards'
       })
     });
     assert.strictEqual(created.status, 200);
     const createdJson = await created.json();
-    assert.strictEqual(createdJson.key, 'GW-8');
+    assert.strictEqual(createdJson.key, 'AR-8');
     const createCall = jiraCalls.find(function (c) { return c.path === '/rest/api/3/issue' && c.method === 'POST'; });
     assert.strictEqual(createCall.body.fields.description.type, 'doc');
     assert.strictEqual(createCall.body.fields.description.version, 1);
     assert.strictEqual(adfContainsTable(createCall.body.fields.description), false);
 
     const beforeTransition = jiraCalls.length;
-    const moved = await fetch(baseUrl + '/v1/jira/issues/GW-7/transition', {
+    const moved = await fetch(baseUrl + '/v1/jira/issues/AR-7/transition', {
       method: 'POST',
       headers: bearer,
       body: JSON.stringify({
@@ -327,8 +327,8 @@ async function runTests() {
     });
     assert.strictEqual(moved.status, 200);
     const transCalls = jiraCalls.slice(beforeTransition);
-    const commentIdx = transCalls.findIndex(function (c) { return c.path === '/rest/api/3/issue/GW-7/comment' && c.method === 'POST'; });
-    const transIdx = transCalls.findIndex(function (c) { return c.path === '/rest/api/3/issue/GW-7/transitions' && c.method === 'POST'; });
+    const commentIdx = transCalls.findIndex(function (c) { return c.path === '/rest/api/3/issue/AR-7/comment' && c.method === 'POST'; });
+    const transIdx = transCalls.findIndex(function (c) { return c.path === '/rest/api/3/issue/AR-7/transitions' && c.method === 'POST'; });
     assert.ok(commentIdx !== -1 && transIdx !== -1 && commentIdx < transIdx, 'comment must post before transition');
     assert.deepStrictEqual(transCalls[transIdx].body, { transition: { id: '21' } });
     assert.ok(!transCalls[transIdx].body.update, 'transition payload must not embed update.comment');
@@ -339,7 +339,7 @@ async function runTests() {
       body: JSON.stringify({ token: TOKEN })
     });
     const sessionCookie = 'abby_session=' + cookieValue(mint.headers.get('set-cookie'));
-    const csrfMissing = await fetch(baseUrl + '/v1/jira/issues/GW-7/comment', {
+    const csrfMissing = await fetch(baseUrl + '/v1/jira/issues/AR-7/comment', {
       method: 'POST',
       headers: {
         Cookie: sessionCookie,
@@ -351,7 +351,7 @@ async function runTests() {
     assert.strictEqual(csrfMissing.status, 403);
 
     const rpcBeforeGem = rpcCalls.length;
-    const preview = await fetch(baseUrl + '/v1/jira/issues/GW-7/gem-review', {
+    const preview = await fetch(baseUrl + '/v1/jira/issues/AR-7/gem-review', {
       method: 'POST',
       headers: bearer,
       body: JSON.stringify({
@@ -370,7 +370,7 @@ async function runTests() {
     assert.strictEqual(gemCfg.temperature, 0.1);
     assert.strictEqual(gemCfg.responseMimeType, 'application/json');
 
-    const posted = await fetch(baseUrl + '/v1/jira/issues/GW-7/gem-review', {
+    const posted = await fetch(baseUrl + '/v1/jira/issues/AR-7/gem-review', {
       method: 'POST',
       headers: bearer,
       body: JSON.stringify({
@@ -398,7 +398,7 @@ async function runTests() {
     assert.ok(histPos !== -1 && cachePos !== -1 && histPos < cachePos, 'D-028 must commit 8812 before 8811');
 
     const html = await (await fetch(baseUrl + '/ARC01')).text();
-    assert.ok(html.indexOf('JIRA (GW)') !== -1);
+    assert.ok(html.indexOf('JIRA (AR)') !== -1);
     assert.ok(html.indexOf('<table') === -1);
     assert.ok(html.indexOf('display:grid') === -1 && html.indexOf('display: grid') === -1);
     assert.ok(html.indexOf(JIRA_TOKEN) === -1);
@@ -420,7 +420,7 @@ async function runTests() {
       });
       const ssrfJson = await ssrfHealth.json();
       assert.strictEqual(ssrfJson.jira.configured, false);
-      const ssrfList = await fetch('http://127.0.0.1:' + ssrfPort + '/v1/jira/issues?project=GW', {
+      const ssrfList = await fetch('http://127.0.0.1:' + ssrfPort + '/v1/jira/issues?project=AR', {
         headers: { Authorization: 'Bearer ' + TOKEN }
       });
       assert.strictEqual(ssrfList.status, 400);
@@ -434,13 +434,13 @@ async function runTests() {
       baseUrl: 'https://abbyreef.atlassian.net',
       email: 'sk@example.com',
       apiToken: JIRA_TOKEN,
-      allowedProjects: ['GW'],
+      allowedProjects: ['AR'],
       fetchFn: function (url, init) {
         const rewritten = String(url).replace('https://abbyreef.atlassian.net', 'http://127.0.0.1:' + jiraPort);
         return fetch(rewritten, init);
       }
     });
-    const direct = await bridge.listIssues({ projectKey: 'GW', limit: 99 });
+    const direct = await bridge.listIssues({ projectKey: 'AR', limit: 99 });
     assert.strictEqual(direct.maxResults, 50);
 
     console.log('PASS: Jira bridge scenarios passed (search/jql, ADF round-trip, comment-then-transition, project jail, SSRF, CSRF, D-028).');

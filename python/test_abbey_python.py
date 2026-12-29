@@ -220,12 +220,12 @@ class TestSixPersonasD059(unittest.TestCase):
         self.assertEqual(posted[0]["postToJira"], True)
 
         def fake_get(url: str, tok: str, timeout: int) -> tuple[int, str]:
-            self.assertIn("/v1/jira/issues?project=GW", url)
+            self.assertIn("/v1/jira/issues?project=AR", url)
             return 200, json.dumps({
                 "ok": True,
                 "issues": [
-                    {"key": "GW-7", "status": "In Progress", "summary": "Live Jira panel"},
-                    {"key": "GW-6", "status": "To Do", "summary": "Earlier ticket"},
+                    {"key": "AR-7", "status": "In Progress", "summary": "Live Jira panel"},
+                    {"key": "AR-6", "status": "To Do", "summary": "Earlier ticket"},
                 ],
             })
 
@@ -233,8 +233,8 @@ class TestSixPersonasD059(unittest.TestCase):
         with redirect_stdout(list_buf):
             rc_list = run_cli(["--persona", "Abbey", "--jira-list"], get_fn=fake_get, dialect_file=self.dialect_path)
         self.assertEqual(rc_list, 0)
-        self.assertIn("- GW-7 [In Progress] Live Jira panel", list_buf.getvalue())
-        self.assertIn("- GW-6 [To Do] Earlier ticket", list_buf.getvalue())
+        self.assertIn("- AR-7 [In Progress] Live Jira panel", list_buf.getvalue())
+        self.assertIn("- AR-6 [To Do] Earlier ticket", list_buf.getvalue())
         self.assertNotIn("|", list_buf.getvalue())
 
 
