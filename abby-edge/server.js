@@ -743,7 +743,8 @@ function buildConfig(env, overrides) {
     qwenTailscaleHostname: o.qwenTailscaleHostname || e.QWEN_TAILSCALE_HOSTNAME || 'colab-qwen-g4',
     qwenVllmExtraArgs: o.qwenVllmExtraArgs !== undefined ? o.qwenVllmExtraArgs : (e.QWEN_VLLM_EXTRA_ARGS || '--enable-prefix-caching'),
     qwenBootstrapScript: o.qwenBootstrapScript || e.QWEN_BOOTSTRAP_SCRIPT || '',
-    qwenWakeTimeoutMs: o.qwenWakeTimeoutMs || Number(e.QWEN_WAKE_TIMEOUT_MS || 180000),
+    qwenWakeTimeoutMs: o.qwenWakeTimeoutMs || Number(e.QWEN_WAKE_TIMEOUT_MS || 900000),
+    qwenColabGpuFallbacks: o.qwenColabGpuFallbacks !== undefined ? o.qwenColabGpuFallbacks : (e.QWEN_COLAB_GPU_FALLBACKS || ''),
     qwenWakeFailCooldownMs: o.qwenWakeFailCooldownMs || Number(e.QWEN_WAKE_FAIL_COOLDOWN_MS || 300000),
     qwenBootstrapTimeoutMs: o.qwenBootstrapTimeoutMs || Number(e.QWEN_BOOTSTRAP_TIMEOUT_MS || 900000),
     qwenHealthPath: o.qwenHealthPath || e.QWEN_HEALTH_PATH || '/health',
@@ -3644,8 +3645,16 @@ function createEdgeApp(overrides) {
           }
           try {
             if (qwenMatch.kind === 'wake') {
-              const woke = await qwenLifecycle.wake({ source: 'manual' });
-              sendJson(res, 200, Object.assign({ ok: true }, woke), hdrCid, startedAt, { route: 'qwen_wake' });
+              const current = qwenLifecycle.snapshot();
+              if (current.state === 'ONLINE' && current.healthy) {
+                const woke = await qwenLifecycle.wake({ source: 'manual' });
+                sendJson(res, 200, Object.assign({ ok: true }, woke), hdrCid, startedAt, { route: 'qwen_wake' });
+                return;
+              }
+              const pending = qwenLifecycle.wake({ source: 'manual' });
+              pending.catch(function () {});
+              const snap = qwenLifecycle.snapshot();
+              sendJson(res, 202, Object.assign({ ok: true, accepted: true }, snap, { state: snap.state === 'ONLINE' ? snap.state : 'WAKING', waking: true }), hdrCid, startedAt, { route: 'qwen_wake' });
               return;
             }
             const slept = await qwenLifecycle.sleep({ reason: 'manual' });

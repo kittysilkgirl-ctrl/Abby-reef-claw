@@ -124,7 +124,12 @@ function qwenCircuitCaption(circuit, qwenSnap) {
 }
 
 function qwenWakeFailureText(payload) {
-  const raw = String((payload && (payload.error || payload.message || payload.lastError)) || '');
+  const body = payload && typeof payload === 'object' ? payload : {};
+  const status = body.status && typeof body.status === 'object' ? body.status : {};
+  const raw = String(body.error || body.message || body.lastError || status.lastError || body.lastErrorCode || status.lastErrorCode || '');
+  if (/capacity_unavailable|no G4 free|\/tun\/m\/assign/i.test(raw)) {
+    return 'Colab has no G4 free right now. Retrying automatically.';
+  }
   if (/sign-in|oauth|auth|login|credential/i.test(raw)) return 'Wake failed: Colab sign-in needed';
   if (raw) return 'Wake failed: ' + raw;
   return 'Wake failed.';
@@ -2940,6 +2945,9 @@ function buildConsoleHtml(opts) {
     '        ? "Hosts Qwen and Hemmingway one at a time on the 96 GB card."\n' +
     '        : "Qwen and Hemmingway run together on the 96 GB card.";\n' +
     '    }\n' +
+    '    if ($("qwenPowerStatus") && (data.lastErrorCode === "capacity_unavailable" || data.lastError === "capacity_unavailable" || data.lastLossReason === "capacity_unavailable")) {\n' +
+    '      $("qwenPowerStatus").textContent = "Colab has no G4 free right now. Retrying automatically.";\n' +
+    '    }\n' +
     '  }\n' +
     '  async function refreshQwenPower() {\n' +
     '    var r = await getJson("/api/qwen/status");\n' +
@@ -2954,13 +2962,14 @@ function buildConsoleHtml(opts) {
     '  async function wakeQwen() {\n' +
     '    if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = "Waking colab-qwen-g4.";\n' +
     '    var r = await postJson("/api/qwen/wake", {}, true);\n' +
-    '    if (!r.ok) {\n' +
+    '    if (!r.ok && r.status !== 202) {\n' +
     '      if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = qwenWakeFailureText(r.json || {});\n' +
     '      refreshQwenPower().catch(function () {});\n' +
     '      return;\n' +
     '    }\n' +
     '    renderQwenPower(r.json || {});\n' +
-    '    if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = "Wake accepted. State " + ((r.json && r.json.state) || "") + ".";\n' +
+    '    if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = "Wake accepted. State " + ((r.json && r.json.state) || "WAKING") + ".";\n' +
+    '    refreshQwenPower().catch(function () {});\n' +
     '  }\n' +
     '  async function sleepQwen() {\n' +
     '    if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = "Stopping colab-qwen-g4.";\n' +

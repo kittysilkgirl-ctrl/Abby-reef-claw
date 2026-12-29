@@ -64,12 +64,29 @@ function looksLikePythonTraceback(text) {
   return TRACEBACK_RE.test(String(text || ''));
 }
 
+function looksLikeColabCapacityFailure(text) {
+  const raw = String(text || '');
+  if (!raw) return false;
+  if (/oauth|unauthori[sz]ed|sign[- ]?in|login required|credentials/i.test(raw) && !/\/tun\/m\/assign|capacity|no g4|tos not accepted/i.test(raw)) {
+    return false;
+  }
+  return /\/tun\/m\/assign|capacity[_\s-]?unavailable|no g4|g4.*(unavailable|capacity|free)|http\s*503|\b503\b|tos not accepted|terms of service/i.test(raw);
+}
+
 function sanitizeColabCliFailure(input) {
   const src = input || {};
   const exitCode = src.exitCode !== undefined && src.exitCode !== null
     ? src.exitCode
     : (src.code !== undefined && src.code !== null && src.code !== 'ENOENT' ? src.code : null);
   const raw = String(src.stderr || src.message || src.stdout || '');
+  if (looksLikeColabCapacityFailure(raw)) {
+    return {
+      ok: false,
+      error: 'capacity_unavailable',
+      message: 'capacity_unavailable',
+      exitCode: exitCode === undefined ? null : exitCode
+    };
+  }
   const traceback = looksLikePythonTraceback(raw);
   const message = traceback || !raw
     ? 'Colab CLI failed while talking to colab-qwen-g4.'
@@ -112,6 +129,7 @@ module.exports = {
   ensureColabCliHome: ensureColabCliHome,
   buildColabCliEnv: buildColabCliEnv,
   looksLikePythonTraceback: looksLikePythonTraceback,
+  looksLikeColabCapacityFailure: looksLikeColabCapacityFailure,
   sanitizeColabCliFailure: sanitizeColabCliFailure,
   prepareColabCliSpawn: prepareColabCliSpawn
 };

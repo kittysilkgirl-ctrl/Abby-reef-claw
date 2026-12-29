@@ -38,7 +38,11 @@ A Writer turn that finds Hemmingway unavailable, or that asks for `gemma-4-31b` 
 
 Co-resident layout does not arm the 30-minute idle reaper. The runtime stays up until Stop Qwen or `POST /abby-edge/api/qwen/sleep`.
 
-A deliberate stop clears the persisted should-be-up flag under `/var/lib/abby-edge`. A wake sets that flag. If Colab recycles or loses the runtime and the stop was not deliberate, `abby-edge` re-provisions it. `QWEN_AUTO_REWAKE` defaults to true. The watchdog probes health and `colab sessions` about every 60 seconds and uses backoff of 1, 2, 5, 10, then 15 minutes. Status records `lastLossReason` as `recycled`, `lost`, or `deliberate_stop`, plus `lastRewakeAt`.
+A deliberate stop clears the persisted should-be-up flag under `/var/lib/abby-edge`. A wake sets that flag. If Colab recycles or loses the runtime and the stop was not deliberate, `abby-edge` re-provisions it. `QWEN_AUTO_REWAKE` defaults to true. The watchdog probes health and `colab sessions` about every 60 seconds and uses backoff of 1, 2, 5, 10, then 15 minutes. Status records `lastLossReason` as `recycled`, `lost`, `capacity_unavailable`, or `deliberate_stop`, plus `lastRewakeAt`.
+
+`POST /abby-edge/api/qwen/wake` returns HTTP 202 with state `WAKING` and continues provision in the background. `QWEN_WAKE_TIMEOUT_MS` defaults to `900000` so `colab new` can keep retrying a Colab HTTP 503 on `/tun/m/assign`. A capacity or ToS failure is `capacity_unavailable`, distinct from Colab sign-in errors. The Network card then says `Colab has no G4 free right now. Retrying automatically.` While the should-be-up flag is set, the co-resident watchdog retries capacity failures with the same backoff.
+
+`QWEN_COLAB_GPU_FALLBACKS` defaults to empty, so wake stays G4-only. If it is set, for example `A100,L4`, those GPUs are tried after a G4 capacity failure. Co-resident layout needs an 80-96 GB card. A smaller fallback GPU switches that runtime to exclusive layout and logs the change.
 
 Exclusive layout keeps the D-082 idle timer.
 
@@ -86,6 +90,8 @@ Co-resident layout does not start the mode daemon.
 QWEN_BACKEND=colab
 QWEN_G4_LAYOUT=coresident
 QWEN_AUTO_REWAKE=true
+QWEN_WAKE_TIMEOUT_MS=900000
+QWEN_COLAB_GPU_FALLBACKS=
 QWEN_QUANTIZATION=fp8
 HEMMINGWAY_QUANTIZATION=fp8
 QWEN_MAX_MODEL_LEN=32768

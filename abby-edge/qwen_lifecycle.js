@@ -72,8 +72,10 @@ function createQwenLifecycle(deps) {
   const modeSwitchTimeoutMs = Number(cfg.qwenModeSwitchTimeoutMs) > 0 ? Number(cfg.qwenModeSwitchTimeoutMs) : 900000;
   const initialMode = String(cfg.qwenInitialMode || 'qwen').trim().toLowerCase() === 'hemmingway' ? 'hemmingway' : 'qwen';
   const wakeFailCooldownMs = Number(cfg.qwenWakeFailCooldownMs) > 0 ? Number(cfg.qwenWakeFailCooldownMs) : 300000;
-  const layout = parseG4Layout(cfg.qwenG4Layout);
-  const coresident = layout === 'coresident';
+  const configuredLayout = parseG4Layout(cfg.qwenG4Layout);
+  let layout = configuredLayout;
+  let coresident = layout === 'coresident';
+  const configuredCoresident = configuredLayout === 'coresident';
   const autoRewake = cfg.qwenAutoRewake !== undefined ? Boolean(cfg.qwenAutoRewake) : true;
   const watchdogIntervalMs = Number(cfg.qwenWatchdogIntervalMs) > 0 ? Number(cfg.qwenWatchdogIntervalMs) : 60000;
   const rewakeBackoffMs = parseBackoffMs(cfg.qwenRewakeBackoffMs);
@@ -99,6 +101,7 @@ function createQwenLifecycle(deps) {
   let modeFlightTarget = '';
   let lastWakeFailedAt = 0;
   let lastWake = null;
+  let assignedGpu = String(cfg.colabGpu || 'G4');
   let shouldBeUp = false;
   let lastLossReason = '';
   let lastRewakeAt = 0;
@@ -116,6 +119,9 @@ function createQwenLifecycle(deps) {
   function publicErrorText(value) {
     const raw = redactSecrets(value || '');
     if (!raw) return '';
+    if (/capacity_unavailable/i.test(raw) || /\/tun\/m\/assign|no g4|tos not accepted/i.test(raw)) {
+      return 'capacity_unavailable';
+    }
     if (looksLikePythonTraceback(raw)) {
       return sanitizeColabCliFailure({ stderr: raw, exitCode: null }).message;
     }
@@ -123,6 +129,12 @@ function createQwenLifecycle(deps) {
       return 'Colab sign-in needed';
     }
     return raw;
+  }
+
+  function applyProvisionResult(result) {
+    const reported = result && result.layout ? parseG4Layout(result.layout) : configuredLayout;
+    layout = reported;
+    coresident = layout === 'coresident';
   }
 
   function stableModeOr(fallback) {
@@ -204,14 +216,16 @@ function createQwenLifecycle(deps) {
       qwenHealthy: Boolean(qwenHealthy),
       hemmingwayHealthy: Boolean(hemmingwayHealthy),
       layout: layout,
-      alwaysOn: Boolean(coresident),
-      idleSleepEnabled: Boolean(!coresident),
+      alwaysOn: Boolean(configuredCoresident),
+      idleSleepEnabled: Boolean(!configuredCoresident),
       activeMode: mode,
       circuitBreaker: getCircuitSnapshot(),
       idleRemainingSec: idleRemainingSec,
-      idleTimeoutMs: coresident ? 0 : idleTimeoutMs,
+      idleTimeoutMs: configuredCoresident ? 0 : idleTimeoutMs,
       waking: Boolean(waking),
       lastError: lastError ? publicErrorText(lastError) : null,
+      lastErrorCode: lastError && /capacity_unavailable/i.test(String(lastError)) ? 'capacity_unavailable' : (lastError ? 'wake_failed' : null),
+      assignedGpu: assignedGpu || '',
       lastWake: lastWake ? {
         at: lastWake.at,
         ok: Boolean(lastWake.ok),
@@ -221,7 +235,7 @@ function createQwenLifecycle(deps) {
       wakeFailCooldownMs: wakeFailCooldownMs,
       wakeFailCooldownRemainingMs: wakeFailCooldownRemainingMs(),
       shouldBeUp: Boolean(shouldBeUp),
-      autoRewake: Boolean(coresident && autoRewake),
+      autoRewake: Boolean(configuredCoresident && autoRewake),
       lastLossReason: lastLossReason || '',
       lastRewakeAt: lastRewakeAt || 0,
       lastRewakeReason: lastRewakeReason || '',
@@ -254,7 +268,7 @@ function createQwenLifecycle(deps) {
 
   function armIdleTimer() {
     clearIdleTimer();
-    if (coresident) return;
+    if (configuredCoresident) return;
     if (!(idleTimeoutMs > 0)) return;
     lastActivityAt = nowFn();
     idleDeadline = lastActivityAt + idleTimeoutMs;
@@ -407,12 +421,15 @@ function createQwenLifecycle(deps) {
     state = QWEN_STATES.WAKING;
     activeMode = coresident ? 'coresident' : 'switching';
     lastError = '';
+    setShouldBeUp(true);
     emitSseEvent('qwen.wake.started', { hostname: hostname, backend: snapshot().backend, source: wakeSource, layout: layout });
     try {
       if (!provisioner || typeof provisioner.provision !== 'function') {
         throw new Error('qwen_provisioner_missing');
       }
-      await provisioner.provision();
+      const provisioned = await provisioner.provision();
+      applyProvisionResult(provisioned);
+      if (provisioned && provisioned.gpu) assignedGpu = String(provisioned.gpu);
       const ip = await adoptLiveIp();
       await refreshModeFromDaemon();
       if (coresident) {
@@ -462,7 +479,11 @@ function createQwenLifecycle(deps) {
       qwenHealthy = false;
       hemmingwayHealthy = false;
       activeMode = 'stopped';
-      lastError = publicErrorText((err && err.structured && err.structured.message) || (err && err.message) || 'qwen_wake_failed');
+      lastError = publicErrorText(
+        (err && (err.error || err.code)) === 'capacity_unavailable'
+          ? 'capacity_unavailable'
+          : ((err && err.structured && err.structured.message) || (err && err.message) || 'qwen_wake_failed')
+      );
       lastWakeFailedAt = nowFn();
       recordLastWake(false, wakeSource, lastError);
       let hostRunning = false;
@@ -771,7 +792,7 @@ function createQwenLifecycle(deps) {
   }
 
   async function runWatchdogTick() {
-    if (!coresident || !autoRewake) return snapshot();
+    if (!configuredCoresident || !autoRewake) return snapshot();
     if (waking || wakeInFlight || stopInFlight) return snapshot();
     if (!shouldBeUp) return snapshot();
     await adoptLiveIp();
@@ -788,7 +809,8 @@ function createQwenLifecycle(deps) {
       nextRewakeAt = 0;
       return snapshot();
     }
-    const reason = sessionPresent === false ? 'recycled' : 'lost';
+    const capacityRetry = lastError === 'capacity_unavailable' || lastLossReason === 'capacity_unavailable';
+    const reason = capacityRetry ? 'capacity_unavailable' : (sessionPresent === false ? 'recycled' : 'lost');
     healthy = false;
     qwenHealthy = false;
     hemmingwayHealthy = false;
@@ -808,7 +830,12 @@ function createQwenLifecycle(deps) {
     } catch (err) {
       rewakeAttempt += 1;
       nextRewakeAt = nowFn() + backoffDelayMs(rewakeAttempt);
-      lastError = publicErrorText((err && err.message) || 'qwen_rewake_failed');
+      lastError = publicErrorText(
+        (err && (err.error || err.code)) === 'capacity_unavailable'
+          ? 'capacity_unavailable'
+          : ((err && err.message) || 'qwen_rewake_failed')
+      );
+      if (lastError === 'capacity_unavailable') lastLossReason = 'capacity_unavailable';
       writeIntent();
     }
     return snapshot();
@@ -823,7 +850,7 @@ function createQwenLifecycle(deps) {
   }
 
   function startWatchdog() {
-    if (!coresident || !autoRewake) return;
+    if (!configuredCoresident || !autoRewake) return;
     if (watchdogTimer) return;
     watchdogTimer = setInterval(function () {
       watchdogTick().catch(function () {});
@@ -835,7 +862,7 @@ function createQwenLifecycle(deps) {
     if (started) return snapshot();
     started = true;
     readIntent();
-    if (coresident && autoRewake && shouldBeUp) {
+    if (configuredCoresident && autoRewake && shouldBeUp) {
       await adoptLiveIp();
       await probeBoth(activeIp);
       if (!(qwenHealthy || hemmingwayHealthy)) {

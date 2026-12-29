@@ -373,10 +373,18 @@ describe('D-082 Qwen Colab auto-wake, self-healing, routes, and /ARC01 card', fu
         headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
         body: JSON.stringify({})
       });
-      assert.strictEqual(wake.status, 200);
+      assert.ok(wake.status === 200 || wake.status === 202);
       const woke = await wake.json();
       assert.strictEqual(woke.ok, true);
-      assert.strictEqual(woke.activeIp, '100.88.9.10');
+      let wokeSnap = woke;
+      for (let i = 0; i < 40 && wokeSnap.activeIp !== '100.88.9.10'; i += 1) {
+        await new Promise(function (resolve) { setTimeout(resolve, 25); });
+        const status = await fetch(baseUrl + '/api/qwen/status', {
+          headers: { Authorization: 'Bearer ' + TOKEN }
+        });
+        wokeSnap = await status.json();
+      }
+      assert.strictEqual(wokeSnap.activeIp, '100.88.9.10');
 
       const sleep = await fetch(baseUrl + '/abby-edge/api/qwen/sleep', {
         method: 'POST',

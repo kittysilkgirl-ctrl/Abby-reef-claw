@@ -16,6 +16,9 @@ const {
   DEFAULT_REWAKE_BACKOFF_MS
 } = require('../qwen_lifecycle.js');
 const { createWriterRoutes } = require('../writer_routes.js');
+const { createQwenProvisioner } = require('../qwen_provisioner.js');
+const { looksLikeColabCapacityFailure, sanitizeColabCliFailure } = require('../colab_cli_env.js');
+const { qwenWakeFailureText } = require('../console_ui.js');
 
 const TOKEN = 'edge-tok-ar92-coresident';
 const QWEN_IP = '100.101.22.92';
@@ -56,6 +59,8 @@ describe('AR-92 co-resident Qwen and Hemmingway', function () {
     assert.deepStrictEqual(parseBackoffMs(''), DEFAULT_REWAKE_BACKOFF_MS);
     const cfg = buildConfig({}, {});
     assert.strictEqual(cfg.qwenG4Layout, 'coresident');
+    assert.strictEqual(cfg.qwenWakeTimeoutMs, 900000);
+    assert.strictEqual(cfg.qwenColabGpuFallbacks, '');
     assert.strictEqual(cfg.qwenAutoRewake, true);
     assert.strictEqual(cfg.qwenGpuMemFraction, 0.46);
     assert.strictEqual(cfg.hemmingwayGpuMemFraction, 0.46);
@@ -81,6 +86,9 @@ describe('AR-92 co-resident Qwen and Hemmingway', function () {
     assert.ok(envExample.indexOf('QWEN_G4_LAYOUT=coresident') !== -1);
     assert.ok(mirrored.indexOf('QWEN_G4_LAYOUT=coresident') !== -1);
     assert.ok(envExample.indexOf('QWEN_AUTO_REWAKE=true') !== -1);
+    assert.ok(envExample.indexOf('QWEN_WAKE_TIMEOUT_MS=900000') !== -1);
+    assert.ok(envExample.indexOf('QWEN_COLAB_GPU_FALLBACKS=') !== -1);
+    assert.ok(html.indexOf('Colab has no G4 free right now. Retrying automatically.') !== -1);
     assert.strictEqual(envExample.indexOf('tskey-'), -1);
   });
 
@@ -415,16 +423,164 @@ describe('AR-92 co-resident Qwen and Hemmingway', function () {
         headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
         body: JSON.stringify({})
       });
-      assert.strictEqual(wake.status, 200);
-      const status = await fetch(baseUrl + '/abby-edge/api/qwen/status', {
-        headers: { Authorization: 'Bearer ' + TOKEN }
-      });
-      const body = await status.json();
+      assert.ok(wake.status === 200 || wake.status === 202);
+      let body = {};
+      for (let i = 0; i < 40; i += 1) {
+        const status = await fetch(baseUrl + '/abby-edge/api/qwen/status', {
+          headers: { Authorization: 'Bearer ' + TOKEN }
+        });
+        body = await status.json();
+        if (body.qwenHealthy && body.hemmingwayHealthy) break;
+        await new Promise(function (resolve) { setTimeout(resolve, 25); });
+      }
       assert.strictEqual(body.layout, 'coresident');
       assert.strictEqual(body.qwenHealthy, true);
       assert.strictEqual(body.hemmingwayHealthy, true);
       assert.strictEqual(body.activeMode, 'coresident');
       assert.strictEqual(body.alwaysOn, true);
     });
+  });
+
+  it('classifies Colab 503 assign failures as capacity_unavailable, not auth', function () {
+    assert.strictEqual(looksLikeColabCapacityFailure('HTTP 503 from POST /tun/m/assign'), true);
+    assert.strictEqual(sanitizeColabCliFailure({ stderr: '503 Service Unavailable /tun/m/assign', exitCode: 1 }).error, 'capacity_unavailable');
+    assert.strictEqual(sanitizeColabCliFailure({ stderr: 'oauth login required', exitCode: 1 }).error, 'colab_cli_failed');
+    assert.strictEqual(
+      qwenWakeFailureText({ lastError: 'capacity_unavailable' }),
+      'Colab has no G4 free right now. Retrying automatically.'
+    );
+    assert.strictEqual(qwenWakeFailureText({ error: 'Colab sign-in needed' }), 'Wake failed: Colab sign-in needed');
+  });
+
+  it('tries GPU fallbacks after G4 capacity failure and uses exclusive layout on a smaller card', async function () {
+    const calls = [];
+    const provisioner = createQwenProvisioner({
+      cfg: {
+        qwenBackend: 'colab',
+        colabGpu: 'G4',
+        qwenColabGpuFallbacks: 'A100,L4',
+        qwenG4Layout: 'coresident',
+        qwenWakeTimeoutMs: 900000,
+        quietLogs: true
+      },
+      execFileFn: async function (bin, args) {
+        calls.push(args.slice());
+        if (args.indexOf('new') !== -1) {
+          const gpu = args[args.indexOf('--gpu') + 1];
+          if (gpu === 'G4' || gpu === 'A100') {
+            const err = new Error('HTTP 503 POST /tun/m/assign');
+            err.stderr = 'HTTP 503 POST /tun/m/assign';
+            err.status = 503;
+            throw err;
+          }
+          return { stdout: 'created', stderr: '' };
+        }
+        return { stdout: 'ok', stderr: '' };
+      }
+    });
+    const result = await provisioner.provision();
+    assert.strictEqual(result.gpu, 'L4');
+    assert.strictEqual(result.layout, 'exclusive');
+    assert.ok(calls.some(function (args) { return args.indexOf('G4') !== -1; }));
+    assert.ok(calls.some(function (args) { return args.indexOf('L4') !== -1; }));
+    const newCall = calls.find(function (args) { return args.indexOf('new') !== -1 && args.indexOf('G4') !== -1; });
+    assert.ok(newCall);
+  });
+
+  it('retries capacity_unavailable on the co-resident watchdog while should-be-up stays set', async function () {
+    let provisions = 0;
+    let now = 5000;
+    const life = createQwenLifecycle({
+      cfg: {
+        qwenG4Layout: 'coresident',
+        qwenAutoRewake: true,
+        qwenRewakeBackoffMs: [40, 80],
+        qwenTailscaleHostname: 'colab-qwen-g4'
+      },
+      nowFn: function () { return now; },
+      provisioner: {
+        resolveBackendName: function () { return 'colab'; },
+        provision: async function () {
+          provisions += 1;
+          const err = new Error('capacity_unavailable');
+          err.error = 'capacity_unavailable';
+          err.code = 'capacity_unavailable';
+          throw err;
+        },
+        stop: async function () { return { ok: true }; },
+        listSessions: async function () { return ''; }
+      },
+      tailscaleStatusFn: async function () { return {}; },
+      fetchFn: async function () { return { status: 503 }; }
+    });
+    await assert.rejects(function () { return life.wake({ source: 'manual' }); });
+    assert.strictEqual(life.snapshot().lastError, 'capacity_unavailable');
+    assert.strictEqual(life.snapshot().shouldBeUp, true);
+    assert.strictEqual(provisions, 1);
+    await life.watchdogTick();
+    assert.strictEqual(provisions, 1);
+    now += 50;
+    await life.watchdogTick();
+    assert.strictEqual(provisions, 2);
+    assert.strictEqual(life.snapshot().lastLossReason, 'capacity_unavailable');
+    await life.sleep({ reason: 'manual' });
+    assert.strictEqual(life.snapshot().shouldBeUp, false);
+    now += 100;
+    await life.watchdogTick();
+    assert.strictEqual(provisions, 2);
+    life.dispose();
+  });
+
+  it('returns 202 waking from POST /api/qwen/wake without waiting for provision', async function () {
+    let release;
+    const gate = new Promise(function (resolve) { release = resolve; });
+    const mock = http.createServer(function (req, res) {
+      res.writeHead(404);
+      res.end();
+    });
+    const mockPort = await listenEphemeral(mock);
+    const app = createEdgeApp({
+      port: 0,
+      clientToken: TOKEN,
+      quietLogs: true,
+      qwenG4Layout: 'coresident',
+      vllmKey: 'vllm-k',
+      surrealRpcUrl: 'http://127.0.0.1:' + mockPort + '/rpc',
+      surrealPass: 'surreal-p',
+      qwenFetch: async function () { return { status: 200 }; },
+      tailscaleStatusFn: async function () {
+        return { Peer: { q: { HostName: 'colab-qwen-g4', TailscaleIPs: [QWEN_IP], Online: true } } };
+      },
+      qwenProvisioner: {
+        resolveBackendName: function () { return 'colab'; },
+        provision: async function () {
+          await gate;
+          return { ok: true, gpu: 'G4', layout: 'coresident' };
+        },
+        stop: async function () { return { ok: true }; }
+      }
+    });
+    const edgePort = await listenEphemeral(app.server);
+    const baseUrl = 'http://127.0.0.1:' + edgePort;
+    try {
+      const t0 = Date.now();
+      const wake = await fetch(baseUrl + '/api/qwen/wake', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      const elapsed = Date.now() - t0;
+      const body = await wake.json();
+      assert.strictEqual(wake.status, 202);
+      assert.ok(elapsed < 1000, 'wake HTTP must return before provision finishes, elapsed=' + elapsed);
+      assert.strictEqual(body.state, 'WAKING');
+      assert.strictEqual(body.waking, true);
+      release();
+      await app.qwenLifecycle.wake({ source: 'manual' });
+    } finally {
+      if (app.qwenLifecycle && app.qwenLifecycle.dispose) app.qwenLifecycle.dispose();
+      await closeServer(app.server);
+      await closeServer(mock);
+    }
   });
 });
