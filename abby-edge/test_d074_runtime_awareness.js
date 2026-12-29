@@ -198,7 +198,6 @@ describe('D-074 /query and shaper integration', function () {
     const json = await res.json();
     assert.ok(json.preQuery);
     assert.ok(Array.isArray(json.preQuery.shapedFactList));
-    assert.ok(json.preQuery.shapedFactList.length >= 1);
     assert.ok(json.todayLedger);
     const sent = (((openclawPayloads[0] || {}).messages || [])[0] || {}).content || '';
     assert.ok(String(sent).indexOf('RUNTIME_STATE') !== -1);

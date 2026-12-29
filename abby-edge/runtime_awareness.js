@@ -1,6 +1,6 @@
 'use strict';
 
-const { loadDisplayedSubjectFactRows } = require('./displayed_facts.js');
+const { loadDisplayedSubjectFactRows, deriveSubjectKeysFromQuery, dedupeFactLines } = require('./displayed_facts.js');
 
 const GRAVITY_ORDER = ['PINNED', 'DURABLE', 'EPHEMERAL', 'SESSION'];
 const PINNED_FACT_CAP = 16;
@@ -191,6 +191,9 @@ function createRuntimeAwareness(deps) {
     const tokens = keywordTokens(query);
     let retrievalMode = 'matched';
     let rows = [];
+    if (!deriveSubjectKeysFromQuery(query).length) {
+      return { shapedFactList: [], retrievalMode: 'no_subject_keys' };
+    }
     if ((typeof surrealQuery === 'function' && cfg.surrealPass) || loadActiveSubjectFacts) {
       try {
         rows = await loadDisplayedSubjectFactRows({
@@ -204,20 +207,9 @@ function createRuntimeAwareness(deps) {
       }
     }
     const matchedRows = rows.filter(function (row) { return rowMatchesQuery(row, tokens); });
-    let facts = factsFromRows(matchedRows);
-    if (!facts.length) {
-      retrievalMode = 'pinned_fallback';
-      const pinned = rows.filter(function (row) {
-        const g = String((row && (row.gravity || row.tier)) || '').toUpperCase();
-        return g === 'PINNED' || (!g && row && row.facet === 'subject_fact');
-      }).sort(function (a, b) {
-        return gravityRank(a && (a.gravity || a.tier)) - gravityRank(b && (b.gravity || b.tier));
-      });
-      facts = factsFromRows(pinned.length ? pinned : rows).sort(function (a, b) {
-        return gravityRank(a.gravity) - gravityRank(b.gravity);
-      }).slice(0, PINNED_FACT_CAP);
-    }
-    const shapedFactList = capFactLines(facts, FACT_TOKEN_CAP);
+    const facts = factsFromRows(matchedRows.length ? matchedRows : rows);
+    if (!facts.length) retrievalMode = 'no_match';
+    const shapedFactList = dedupeFactLines(capFactLines(facts, FACT_TOKEN_CAP));
     logFn({
       msg: 'reef.shaped_facts',
       shapedFactListLength: shapedFactList.length,

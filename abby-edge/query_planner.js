@@ -398,6 +398,7 @@ function createQueryPlanner(deps) {
   const invokeGrokCall = d.invokeGrokCall;
   const invokeQwenRaw = d.invokeQwenRaw;
   const isQwenCircuitOpen = typeof d.isQwenCircuitOpen === 'function' ? d.isQwenCircuitOpen : function () { return false; };
+  const isQwenReady = typeof d.isQwenReady === 'function' ? d.isQwenReady : null;
 
   function timeoutMs() {
     const n = Number(cfg.queryPlanTimeoutMs || PLAN_TIMEOUT_MS);
@@ -416,7 +417,8 @@ function createQueryPlanner(deps) {
     ].join('\n');
     const tMs = timeoutMs();
     const chain = [];
-    if (typeof invokeQwenRaw === 'function' && !isQwenCircuitOpen()) chain.push('qwen');
+    const qwenReady = isQwenReady ? await isQwenReady() : !isQwenCircuitOpen();
+    if (typeof invokeQwenRaw === 'function' && !isQwenCircuitOpen() && qwenReady) chain.push('qwen');
     if (typeof invokeGrokCall === 'function') chain.push('grok');
     if (typeof invokeGeminiCall === 'function') chain.push('gemini');
     for (let i = 0; i < chain.length; i += 1) {
