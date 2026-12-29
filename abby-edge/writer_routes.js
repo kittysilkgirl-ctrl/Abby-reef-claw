@@ -67,6 +67,9 @@ function createWriterRoutes(deps) {
       defaultTemperature: 1.0,
       modes: ['draft', 'rewrite', 'humanize', 'dialogue'],
       lifecycle_state: snap.state || 'STOPPED',
+      waking: Boolean(snap.waking),
+      lastError: snap.lastError || '',
+      lastWake: snap.lastWake || null,
       activeIp: snap.activeIp || '',
       comfyHost: 'comfy-render-1',
       comfyRole: 'comfyui-only',
@@ -106,6 +109,29 @@ function createWriterRoutes(deps) {
     sendJson(res, status, structuredWriterError(err, route + '_failed'), correlationId, startedAt, { route: route });
   }
 
+  function allowGpuWake(parsed) {
+    return !(parsed && (parsed.allowGpuWake === false || parsed.allowGpuWake === 'false'));
+  }
+
+  async function hemmingwayReadyWithoutWake() {
+    if (qwenLifecycle && typeof qwenLifecycle.refreshHealth === 'function') {
+      try { await qwenLifecycle.refreshHealth(); } catch (e) {}
+    }
+    const snap = qwenSnap();
+    if (String(snap.activeMode || '') !== 'hemmingway') return null;
+    const health = writer && typeof writer.probeHealth === 'function'
+      ? await writer.probeHealth()
+      : { ok: false };
+    if (!(health && health.ok) && !snap.healthy) return null;
+    return {
+      activeMode: 'hemmingway',
+      gpuMode: 'hemmingway',
+      hostname: snap.hostname || 'colab-qwen-g4',
+      activeIp: snap.activeIp || '',
+      backend: snap.backend
+    };
+  }
+
   async function writePrimaryOrFallback(parsed, correlationId) {
     const modelTarget = normaliseModelTarget(parsed.modelTarget || 'hemmingway-1.5');
     const spec = Object.assign({}, parsed, { correlationId: correlationId, modelTarget: modelTarget });
@@ -115,6 +141,17 @@ function createWriterRoutes(deps) {
         err.status = 503;
         err.fallbackEligible = true;
         throw err;
+      }
+      if (modelTarget !== 'gemma-4-31b' && !allowGpuWake(parsed)) {
+        const readyHost = await hemmingwayReadyWithoutWake();
+        if (!readyHost) {
+          const err = new Error('writer_primary_unavailable');
+          err.status = 503;
+          err.fallbackEligible = true;
+          throw err;
+        }
+        const written = await writer.write(spec);
+        return { host: readyHost, written: written };
       }
       const host = await ensureWriterHost(modelTarget, correlationId);
       const written = await writer.write(spec);

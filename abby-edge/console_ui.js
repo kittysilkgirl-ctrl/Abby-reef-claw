@@ -139,24 +139,71 @@ function writerUsedCloudFallback(payload) {
   return false;
 }
 
-function writerStatusLabel(data) {
+function writerOneLineReason(data) {
   const d = data || {};
-  if (d.activeMode === 'switching' || d.gpuMode === 'switching') return 'Switching models...';
-  if (d.lifecycle_state === 'WAKING' || d.lifecycle_state === 'STARTING') return 'Waking colab-qwen-g4...';
-  if (d.hemmingwayHealthy || d.activeMode === 'hemmingway' || d.gpuMode === 'hemmingway') return 'Hemmingway Ready';
-  if (d.activeMode === 'qwen') return 'Qwen loaded';
-  if (d.lifecycle_state === 'STOPPED' || d.activeMode === 'stopped' || !d.activeMode) return 'Asleep';
-  return 'Asleep';
+  const raw = String((d.lastWake && d.lastWake.error) || d.lastError || d.error || d.message || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!raw) return '';
+  if (/sign-in|oauth|auth|login|credential/i.test(raw)) return 'Colab sign-in needed';
+  return raw.replace(/\.$/, '');
 }
 
-function writerResultBadge(payload, statusData) {
-  if (writerUsedCloudFallback(payload)) return 'Gemini fallback';
-  const producedByHemmingway = payload && payload.ok !== false && !writerUsedCloudFallback(payload) &&
-    String((payload && (payload.modelTarget || payload.model)) || '').toLowerCase().indexOf('hemmingway') !== -1;
-  if (producedByHemmingway || (payload && payload.fallbackUsed !== true && String((payload && payload.license) || '') === 'CC-BY-NC-4.0')) {
-    return 'Hemmingway Ready';
+function writerIsWaking(data) {
+  const d = data || {};
+  const mode = String(d.activeMode || d.gpuMode || '').toLowerCase();
+  const life = String(d.lifecycle_state || d.state || '').toUpperCase();
+  return d.waking === true || mode === 'switching' || life === 'WAKING' || life === 'STARTING';
+}
+
+function writerIsAwake(data) {
+  const d = data || {};
+  if (writerIsWaking(d)) return false;
+  const mode = String(d.activeMode || d.gpuMode || '').toLowerCase();
+  return Boolean(d.hemmingwayHealthy || mode === 'hemmingway');
+}
+
+function writerStatusLabel(data) {
+  const d = data || {};
+  if (writerIsWaking(d)) return 'Hemmingway is waking up…';
+  if (writerIsAwake(d)) return 'Hemmingway is awake and ready.';
+  const wakeFailed = d.lastWake && d.lastWake.ok === false;
+  const reason = writerOneLineReason(d);
+  if (wakeFailed && reason) return "Couldn't wake Hemmingway: " + reason + '. Using Gemini.';
+  return 'Hemmingway is asleep. Your writing will use Gemini for now.';
+}
+
+function writerWriteButtonLabel(data) {
+  return writerIsAwake(data) ? 'Write with Hemmingway' : 'Write (uses Gemini — G4 stays asleep)';
+}
+
+function writerResultBadge(payload) {
+  if (writerUsedCloudFallback(payload)) return 'Written by Gemini (Hemmingway asleep)';
+  return 'Written by Hemmingway';
+}
+
+function writerIntensityLevel(choice) {
+  const raw = String(choice || '').trim().toLowerCase();
+  if (raw === 'light' || raw === 'low') return 'low';
+  if (raw === 'strong' || raw === 'xhigh' || raw === 'extra high') return 'xhigh';
+  if (raw === 'off') return 'off';
+  return 'medium';
+}
+
+function writerFriendlyError(payload) {
+  const body = payload && typeof payload === 'object' ? payload : {};
+  const raw = String(body.message || body.error || '').replace(/\s+/g, ' ').trim();
+  const code = String(body.error || raw).toLowerCase();
+  if (!raw) return 'Writing failed. Your text is still here.';
+  if (code.indexOf('gemini') !== -1 || raw.toLowerCase().indexOf('gemini') !== -1) {
+    return 'Gemini could not write just now. Your text is still here.';
   }
-  return writerStatusLabel(statusData || payload);
+  if (code === 'writer_fallback_not_configured') {
+    return 'Gemini is not configured on claw-vm yet. Your text is still here.';
+  }
+  if (code === 'prompt_required') return 'Add some text or a direction first.';
+  if (/^[a-z0-9_]+$/.test(raw)) return 'Writing failed. Your text is still here.';
+  return raw;
 }
 
 function shouldShowWriterSwitchingBanner(status, payload) {
@@ -262,8 +309,18 @@ function buildConsoleHtml(opts) {
     '.factPill,.searchChip{display:inline-flex;align-items:center;min-height:var(--tap);padding:8px 12px;border-radius:999px;border:1px solid var(--line);color:var(--cyan);background:#182131;text-decoration:none;overflow-wrap:anywhere}\n' +
     '.factCard{display:flex;flex-direction:column;gap:8px;border:1px solid var(--line);border-radius:14px;padding:10px;background:#101722}\n' +
     '#networkNodeList{display:flex;flex-direction:column;gap:8px}\n' +
-    '#writerCard,#writerOutputCard{display:flex;flex-direction:column;gap:10px}\n' +
-    '#writerModePills,#writerThinkPills,#writerModelPills{display:flex;flex-wrap:wrap;gap:8px}\n' +
+    '#writerCard,#writerOutputCard{display:flex;flex-direction:column;gap:10px;max-width:100%;overflow-x:hidden}\n' +
+    '#writerModePills,#writerThinkPills,#writerModelPills,.writerChoiceList{display:flex;flex-direction:column;gap:8px}\n' +
+    '.writerChoice{display:flex;flex-direction:column;align-items:flex-start;gap:4px;width:100%;text-align:left}\n' +
+    '.writerChoice strong{font-size:16px;color:var(--text)}\n' +
+    '.writerChoice[aria-pressed="true"]{border-color:var(--cyan);color:var(--cyan);background:#1C3340}\n' +
+    '.writerChoice[aria-pressed="true"] strong{color:var(--cyan)}\n' +
+    '.writerComposerRow{display:flex;flex-wrap:wrap;gap:8px;align-items:stretch}\n' +
+    '.writerComposerRow label{flex:1 1 220px;min-width:0}\n' +
+    '#writerPrompt{min-height:180px}\n' +
+    '#btnWriterVoice{flex:0 0 auto;align-self:stretch}\n' +
+    '#btnWriterSend{width:100%}\n' +
+    '#btnWriterGpuSwitch{align-self:flex-start}\n' +
     '.composerRow{display:flex;flex-wrap:nowrap;gap:8px;align-items:stretch}\n' +
     '.composerRow label{flex:1 1 auto;min-width:0}\n' +
     '#btnVoice,#btnPbVoice{flex:0 0 auto;align-self:stretch}\n' +
@@ -272,6 +329,7 @@ function buildConsoleHtml(opts) {
     '.pbOut{display:flex;flex-direction:column;gap:8px;border:1px solid var(--line);border-radius:14px;padding:10px;background:#101722}\n' +
     'video.preview{max-width:100%;border-radius:12px;border:1px solid var(--line);background:#0F1520}\n' +
     '@media (prefers-reduced-motion:reduce){*{animation:none !important;transition:none !important}}\n' +
+    '@media (max-width:412px){.writerComposerRow{flex-direction:column}#writerCard button,#writerCard .writerChoice,#btnWriterVoice,#btnWriterSend,#btnWriterGpuSwitch,#btnWriterCopy,#btnWriterSaveDrive{width:100%;max-width:100%}#writerCard,#writerOutputCard{overflow-wrap:anywhere}}\n' +
     '</style>\n' +
     '</head>\n' +
     '<body>\n' +
@@ -515,41 +573,41 @@ function buildConsoleHtml(opts) {
     '<p class="status" id="networkStatusLine"></p>\n' +
     '</section>\n' +
     '<section class="card hidden" id="writerCard">\n' +
-    '<h2>Writer (Hemmingway-1.5)</h2>\n' +
-    '<p class="badge" id="writerStatusPill">Asleep</p>\n' +
-    '<p class="badge" id="writerLicenceBadge">Hemmingway-1.5 • Personal / Non-Commercial (CC BY-NC 4.0)</p>\n' +
-    '<div class="row" id="writerModelPills"></div>\n' +
-    '<p class="muted">Personal drafting, rewriting, humanising, and dialogue on colab-qwen-g4. Temperature 1.0 is recommended for natural prose. comfy-render-1 stays ComfyUI only.</p>\n' +
-    '<div class="row" id="writerModePills"></div>\n' +
-    '<div class="row" id="writerThinkPills"></div>\n' +
-    '<label>Temperature <span id="writerTempValue">1.0</span><input id="writerTemp" type="range" min="0.1" max="1.5" step="0.1" value="1.0"></label>\n' +
-    '<p class="caption">1.0 recommended for natural prose</p>\n' +
-    '<label class="hidden" id="writerSourceWrap">Source Text<textarea id="writerSource" maxlength="16000" placeholder="Paste the passage to rewrite or humanise"></textarea></label>\n' +
-    '<div class="composerRow">\n' +
-    '<label class="grow">Prompt / Direction<textarea id="writerPrompt" maxlength="8000" placeholder="What should Hemmingway write, rewrite, or humanise?"></textarea></label>\n' +
-    '<button type="button" class="tap" id="btnWriterVoice">Mic / Voice</button>\n' +
+    '<p class="status" id="writerStatusLine" role="status">Hemmingway is asleep. Your writing will use Gemini for now.</p>\n' +
+    '<h2 id="writerModeHeading">What do you want to do?</h2>\n' +
+    '<div class="writerChoiceList" id="writerModePills" role="group" aria-labelledby="writerModeHeading"></div>\n' +
+    '<h2 id="writerChangeHeading">How much should it change?</h2>\n' +
+    '<div class="writerChoiceList" id="writerThinkPills" role="group" aria-labelledby="writerChangeHeading"></div>\n' +
+    '<div class="writerComposerRow">\n' +
+    '<label class="grow" for="writerPrompt">Your text or direction<textarea id="writerPrompt" maxlength="16000" placeholder="Paste text, or describe what you want written."></textarea></label>\n' +
+    '<button type="button" class="tap" id="btnWriterVoice">Dictate</button>\n' +
     '</div>\n' +
-    '<label class="row"><input id="writerSaveToggle" type="checkbox" style="width:auto;min-width:24px;min-height:24px"> Save to Drive</label>\n' +
-    '<label class="hidden" id="writerDrivePathWrap">Drive relative path<input id="writerDrivePath" type="text" placeholder="writing/draft.md" autocomplete="off"></label>\n' +
-    '<div class="row">\n' +
-    '<button type="button" class="primary" id="btnWriterSend">Write with Hemmingway</button>\n' +
-    '<button type="button" id="btnWriterGpuSwitch">Switch colab-qwen-g4 mode (Qwen / Hemmingway)</button>\n' +
-    '</div>\n' +
-    '<p class="warnBanner hidden" id="writerBusyBanner">colab-qwen-g4 is switching models. Your draft is still here. Writer falls back to Gemini until the card is free.</p>\n' +
-    '<p class="status" id="writerStatusLine"></p>\n' +
+    '<button type="button" class="primary" id="btnWriterSend">Write (uses Gemini — G4 stays asleep)</button>\n' +
+    '<p class="warnBanner hidden" id="writerBusyBanner">Hemmingway is waking up. Your text is still here. Write still uses Gemini until Hemmingway is ready.</p>\n' +
+    '<div class="legCard hidden" id="writerOutputCard">\n' +
+    '<h2>Result</h2>\n' +
+    '<p class="caption" id="writerAuthorLabel"></p>\n' +
+    '<pre id="writerProseOut"></pre>\n' +
     '<details id="writerThinkingWrap" class="hidden">\n' +
-    '<summary>Thinking Trace</summary>\n' +
+    '<summary>Thinking trace</summary>\n' +
     '<pre id="writerThinkingOut"></pre>\n' +
     '</details>\n' +
-    '<div class="legCard hidden" id="writerOutputCard">\n' +
-    '<h3>Prose</h3>\n' +
-    '<pre id="writerProseOut"></pre>\n' +
     '<div class="row">\n' +
-    '<button type="button" id="btnWriterCopy">Copy Prose</button>\n' +
-    '<button type="button" id="btnWriterRewrite">Send Back to Rewrite</button>\n' +
+    '<button type="button" id="btnWriterCopy">Copy</button>\n' +
     '<button type="button" id="btnWriterSaveDrive">Save to Drive</button>\n' +
     '</div>\n' +
+    '<p class="status" id="writerDriveStatus"></p>\n' +
     '</div>\n' +
+    '<button type="button" id="btnWriterGpuSwitch">Wake Hemmingway on the G4</button>\n' +
+    '<p class="caption" id="writerWakeWarning">This takes a few minutes and pauses Qwen while Hemmingway runs.</p>\n' +
+    '<details id="writerAdvanced">\n' +
+    '<summary>Advanced</summary>\n' +
+    '<p class="caption" id="writerModelHeading">Model</p>\n' +
+    '<div class="writerChoiceList" id="writerModelPills" role="group" aria-labelledby="writerModelHeading"></div>\n' +
+    '<div class="writerChoiceList" id="writerOffPills" role="group" aria-label="Optional intensity"></div>\n' +
+    '<label for="writerTemp">Temperature <span id="writerTempValue">1.0</span> (1.0 recommended)<input id="writerTemp" type="range" min="0.1" max="1.5" step="0.1" value="1.0"></label>\n' +
+    '<p class="caption" id="writerLicenceBadge">Hemmingway-1.5 is for personal, non-commercial use (CC BY-NC 4.0).</p>\n' +
+    '</details>\n' +
     '</section>\n' +
 
     '<section class="card hidden" id="driveCard">\n' +
@@ -654,10 +712,13 @@ function buildConsoleHtml(opts) {
     '    studioImageData: "",\n' +
     '    networkPollTimer: null,\n' +
     '    writerMode: "draft",\n' +
-    '    writerThink: "xhigh",\n' +
+    '    writerThink: "medium",\n' +
     '    writerModel: "hemmingway-1.5",\n' +
     '    writerGpuMode: "idle",\n' +
+    '    writerStatus: {},\n' +
     '    writerLastFallback: false,\n' +
+    '    writerWakePoll: null,\n' +
+    '    writerWakeTries: 0,\n' +
     '    qwenSnap: {},\n' +
     '    shaperOnReply: false,\n' +
     '    writerProse: ""\n' +
@@ -1106,7 +1167,7 @@ function buildConsoleHtml(opts) {
     '    if ($("listenPill")) $("listenPill").classList.toggle("hidden", !state.listening);\n' +
     '    if ($("btnVoice")) $("btnVoice").textContent = state.listening && state.voiceTarget === "composer" ? "Stop Voice" : "Mic / Voice";\n' +
     '    if ($("btnPbVoice")) $("btnPbVoice").textContent = state.listening && state.voiceTarget === "pbBrief" ? "Stop Voice" : "Mic / Voice";\n' +
-    '    if ($("btnWriterVoice")) $("btnWriterVoice").textContent = state.listening && state.voiceTarget === "writerPrompt" ? "Stop Voice" : "Mic / Voice";\n' +
+    '    if ($("btnWriterVoice")) $("btnWriterVoice").textContent = state.listening && state.voiceTarget === "writerPrompt" ? "Stop dictation" : "Dictate";\n' +
     '  }\n' +
     '  function stopVoice() {\n' +
     '    if (state.recognition) {\n' +
@@ -1528,16 +1589,16 @@ function buildConsoleHtml(opts) {
     '      var data = {};\n' +
     '      try { data = JSON.parse(ev.data); } catch (e) {}\n' +
     '      var toMode = data.to || data.gpuMode || "";\n' +
-    '      if ($("writerStatusLine") && state.surface === "writer") $("writerStatusLine").textContent = "ComfyUI wake is separate from Writer. Writer runs on colab-qwen-g4.";\n' +
+    '      if ($("writerStatusLine") && state.surface === "writer") $("writerStatusLine").textContent = writerStatusLabel(state.writerStatus || {});\n' +
     '    });\n' +
     '    state.sse.addEventListener("qwen.mode.switching", function (ev) {\n' +
     '      var data = {};\n' +
     '      try { data = JSON.parse(ev.data); } catch (e) {}\n' +
     '      var toMode = data.to || data.activeMode || "";\n' +
-    '      if ($("writerStatusPill")) {\n' +
-    '        $("writerStatusPill").textContent = toMode === "qwen" ? "Switching to Qwen..." : "Switching to Hemmingway...";\n' +
+    '      if (state.surface === "writer" && $("writerStatusLine")) {\n' +
+    '        $("writerStatusLine").textContent = toMode === "qwen" ? "Hemmingway is waking up…" : "Hemmingway is waking up…";\n' +
     '      }\n' +
-    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = "Switching colab-qwen-g4" + (toMode ? (" to " + toMode) : "") + ".";\n' +
+    '      if ($("writerBusyBanner") && state.surface === "writer") $("writerBusyBanner").classList.remove("hidden");\n' +
     '    });\n' +
 
     '    ["jira.issue.created", "jira.issue.commented", "jira.issue.transitioned", "jira.gem.reviewed"].forEach(function (evtName) {\n' +
@@ -1629,7 +1690,7 @@ function buildConsoleHtml(opts) {
     '      if ($("writerCard") && !writerOn) $("writerCard").classList.add("hidden");\n' +
     '      $("driveCard").classList.add("hidden");\n' +
     '      $("composerCard").classList.add("hidden");\n' +
-    '      if ($("ledgerCard")) $("ledgerCard").classList.toggle("hidden", pbOn);\n' +
+    '      if ($("ledgerCard")) $("ledgerCard").classList.toggle("hidden", pbOn || writerOn);\n' +
     '    } else if ($("ledgerCard")) {\n' +
     '      $("ledgerCard").classList.remove("hidden");\n' +
     '    }\n' +
@@ -1750,7 +1811,7 @@ function buildConsoleHtml(opts) {
     '      refreshNetworkStatus(false).catch(function () {});\n' +
     '      refreshGpuPower().catch(function () {});\n' +
     '    }));\n' +
-    '    surfaceHost.appendChild(pill("Writer (Hemmingway-1.5)", state.surface === "writer" && !state.promptBuilderOpen, function () {\n' +
+    '    surfaceHost.appendChild(pill("Writer", state.surface === "writer" && !state.promptBuilderOpen, function () {\n' +
     '      state.surface = "writer";\n' +
     '      state.promptBuilderOpen = false;\n' +
     '      state.jiraIssueKey = "";\n' +
@@ -2516,20 +2577,61 @@ function buildConsoleHtml(opts) {
     '  }\n' +
     '  ' + shouldShowWriterSwitchingBanner.toString().replace(/\n/g, '\n  ') + '\n' +
     '  ' + writerUsedCloudFallback.toString().replace(/\n/g, '\n  ') + '\n' +
+    '  ' + writerOneLineReason.toString().replace(/\n/g, '\n  ') + '\n' +
+    '  ' + writerIsWaking.toString().replace(/\n/g, '\n  ') + '\n' +
+    '  ' + writerIsAwake.toString().replace(/\n/g, '\n  ') + '\n' +
     '  ' + writerStatusLabel.toString().replace(/\n/g, '\n  ') + '\n' +
+    '  ' + writerWriteButtonLabel.toString().replace(/\n/g, '\n  ') + '\n' +
     '  ' + writerResultBadge.toString().replace(/\n/g, '\n  ') + '\n' +
+    '  ' + writerIntensityLevel.toString().replace(/\n/g, '\n  ') + '\n' +
+    '  ' + writerFriendlyError.toString().replace(/\n/g, '\n  ') + '\n' +
     '  ' + escapeHtml.toString().replace(/\n/g, '\n  ') + '\n' +
     '  ' + renderSafeMarkdown.toString().replace(/\n/g, '\n  ') + '\n' +
     '  ' + answerProviderLabel.toString().replace(/\n/g, '\n  ') + '\n' +
     '  ' + qwenCircuitCaption.toString().replace(/\n/g, '\n  ') + '\n' +
     '  ' + qwenWakeFailureText.toString().replace(/\n/g, '\n  ') + '\n' +
+    '  function writerChoiceButton(title, hint, pressed, onClick) {\n' +
+    '    var b = document.createElement("button");\n' +
+    '    b.type = "button";\n' +
+    '    b.className = "writerChoice tap";\n' +
+    '    b.setAttribute("aria-pressed", pressed ? "true" : "false");\n' +
+    '    var strong = document.createElement("strong");\n' +
+    '    strong.textContent = title;\n' +
+    '    b.appendChild(strong);\n' +
+    '    if (hint) {\n' +
+    '      var cap = document.createElement("span");\n' +
+    '      cap.className = "caption";\n' +
+    '      cap.textContent = hint;\n' +
+    '      b.appendChild(cap);\n' +
+    '    }\n' +
+    '    b.addEventListener("click", onClick);\n' +
+    '    return b;\n' +
+    '  }\n' +
+    '  function applyWriterStatus(data) {\n' +
+    '    var snap = data || {};\n' +
+    '    state.writerStatus = snap;\n' +
+    '    state.writerGpuMode = snap.activeMode || snap.gpuMode || "stopped";\n' +
+    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = writerStatusLabel(snap);\n' +
+    '    if ($("btnWriterSend")) $("btnWriterSend").textContent = writerWriteButtonLabel(snap);\n' +
+    '    if ($("btnWriterGpuSwitch")) {\n' +
+    '      var awake = writerIsAwake(snap);\n' +
+    '      $("btnWriterGpuSwitch").disabled = awake || writerIsWaking(snap);\n' +
+    '      $("btnWriterGpuSwitch").textContent = awake ? "Hemmingway is already awake" : "Wake Hemmingway on the G4";\n' +
+    '    }\n' +
+    '    if ($("writerBusyBanner")) $("writerBusyBanner").classList.toggle("hidden", !writerIsWaking(snap));\n' +
+    '  }\n' +
     '  function renderWriterChrome() {\n' +
     '    var modeHost = $("writerModePills");\n' +
     '    if (modeHost) {\n' +
     '      modeHost.innerHTML = "";\n' +
-    '      [["draft", "Draft"], ["rewrite", "Rewrite"], ["humanize", "Humanize"], ["dialogue", "Dialogue"]].forEach(function (pair) {\n' +
-    '        modeHost.appendChild(pill(pair[1], state.writerMode === pair[0], function () {\n' +
-    '          state.writerMode = pair[0];\n' +
+    '      [\n' +
+    '        ["draft", "Draft", "Write something new from your direction."],\n' +
+    '        ["rewrite", "Rewrite", "Improve text you paste in."],\n' +
+    '        ["humanize", "Humanise", "Make text sound more natural."],\n' +
+    '        ["dialogue", "Dialogue", "Write a conversation."]\n' +
+    '      ].forEach(function (row) {\n' +
+    '        modeHost.appendChild(writerChoiceButton(row[1], row[2], state.writerMode === row[0], function () {\n' +
+    '          state.writerMode = row[0];\n' +
     '          renderWriterChrome();\n' +
     '        }));\n' +
     '      });\n' +
@@ -2537,29 +2639,40 @@ function buildConsoleHtml(opts) {
     '    var thinkHost = $("writerThinkPills");\n' +
     '    if (thinkHost) {\n' +
     '      thinkHost.innerHTML = "";\n' +
-    '      [["off", "Off"], ["low", "Low"], ["medium", "Medium"], ["xhigh", "Extra High (Default)"]].forEach(function (pair) {\n' +
-    '        thinkHost.appendChild(pill(pair[1], state.writerThink === pair[0], function () {\n' +
-    '          state.writerThink = pair[0];\n' +
+    '      [\n' +
+    '        ["low", "Light", "Keep close to the original."],\n' +
+    '        ["medium", "Medium", "A balanced change."],\n' +
+    '        ["xhigh", "Strong", "Allow a freer rewrite."]\n' +
+    '      ].forEach(function (row) {\n' +
+    '        thinkHost.appendChild(writerChoiceButton(row[1], row[2], state.writerThink === row[0], function () {\n' +
+    '          state.writerThink = row[0];\n' +
     '          renderWriterChrome();\n' +
     '        }));\n' +
     '      });\n' +
     '    }\n' +
-    '    var modelHost = $("writerModelPills");\n' +
-    '    if (modelHost) {\n' +
-    '      modelHost.innerHTML = "";\n' +
-    '      modelHost.appendChild(pill("Hemmingway-1.5", state.writerModel === "hemmingway-1.5", function () {\n' +
-    '        state.writerModel = "hemmingway-1.5";\n' +
-    '        if ($("writerLicenceBadge")) $("writerLicenceBadge").textContent = "Hemmingway-1.5 • Personal / Non-Commercial (CC BY-NC 4.0)";\n' +
-    '        renderWriterChrome();\n' +
-    '      }));\n' +
-    '      modelHost.appendChild(pill("Gemma 4 31B", state.writerModel === "gemma-4-31b", function () {\n' +
-    '        state.writerModel = "gemma-4-31b";\n' +
-    '        if ($("writerLicenceBadge")) $("writerLicenceBadge").textContent = "Gemma 4 31B • Commercial-safe seam";\n' +
+    '    var offHost = $("writerOffPills");\n' +
+    '    if (offHost) {\n' +
+    '      offHost.innerHTML = "";\n' +
+    '      offHost.appendChild(writerChoiceButton("Off", "Leave the wording almost untouched.", state.writerThink === "off", function () {\n' +
+    '        state.writerThink = "off";\n' +
     '        renderWriterChrome();\n' +
     '      }));\n' +
     '    }\n' +
-    '    var needsSource = state.writerMode === "rewrite" || state.writerMode === "humanize";\n' +
-    '    if ($("writerSourceWrap")) $("writerSourceWrap").classList.toggle("hidden", !needsSource);\n' +
+    '    var modelHost = $("writerModelPills");\n' +
+    '    if (modelHost) {\n' +
+    '      modelHost.innerHTML = "";\n' +
+    '      modelHost.appendChild(writerChoiceButton("Hemmingway-1.5", "Personal, non-commercial drafts.", state.writerModel === "hemmingway-1.5", function () {\n' +
+    '        state.writerModel = "hemmingway-1.5";\n' +
+    '        if ($("writerLicenceBadge")) $("writerLicenceBadge").textContent = "Hemmingway-1.5 is for personal, non-commercial use (CC BY-NC 4.0).";\n' +
+    '        renderWriterChrome();\n' +
+    '      }));\n' +
+    '      modelHost.appendChild(writerChoiceButton("Gemma 4 31B", "Commercial-safe seam when it is configured.", state.writerModel === "gemma-4-31b", function () {\n' +
+    '        state.writerModel = "gemma-4-31b";\n' +
+    '        if ($("writerLicenceBadge")) $("writerLicenceBadge").textContent = "Gemma 4 31B is the commercial-safe seam. If it is not configured, writing uses Gemini.";\n' +
+    '        renderWriterChrome();\n' +
+    '      }));\n' +
+    '    }\n' +
+    '    applyWriterStatus(state.writerStatus || {});\n' +
     '  }\n' +
     '  async function refreshWriterStatus() {\n' +
     '    var r = await getJson("/v1/writer/status");\n' +
@@ -2567,92 +2680,110 @@ function buildConsoleHtml(opts) {
     '      if ($("writerStatusLine")) $("writerStatusLine").textContent = (r.json && r.json.error) || "Writer status failed.";\n' +
     '      return;\n' +
     '    }\n' +
-    '    var data = r.json || {};\n' +
-    '    state.writerGpuMode = data.activeMode || data.gpuMode || "stopped";\n' +
-    '    if ($("writerStatusPill")) $("writerStatusPill").textContent = state.writerLastFallback ? "Gemini fallback" : writerStatusLabel(data);\n' +
-    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "colab-qwen-g4 mode: " + (data.activeMode || data.gpuMode || "unknown") + (data.hemmingwayConfigured ? "" : " · Hemmingway is not configured on claw-vm.");\n' +
+    '    applyWriterStatus(r.json || {});\n' +
+    '  }\n' +
+    '  function writerRequestBody() {\n' +
+    '    var text = $("writerPrompt") ? $("writerPrompt").value : "";\n' +
+    '    var rewriteLike = state.writerMode === "rewrite" || state.writerMode === "humanize";\n' +
+    '    return {\n' +
+    '      mode: state.writerMode,\n' +
+    '      prompt: rewriteLike ? (state.writerMode === "humanize" ? "Humanise this text." : "Rewrite this text.") : text,\n' +
+    '      sourceText: rewriteLike ? text : "",\n' +
+    '      thinkingLevel: writerIntensityLevel(state.writerThink),\n' +
+    '      temperature: Number(($("writerTemp") && $("writerTemp").value) || 1.0),\n' +
+    '      modelTarget: state.writerModel,\n' +
+    '      allowGpuWake: false\n' +
+    '    };\n' +
     '  }\n' +
     '  async function sendWriterRequest() {\n' +
     '    state.writerLastFallback = false;\n' +
-    '    if ($("writerBusyBanner")) $("writerBusyBanner").classList.add("hidden");\n' +
-    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "Sending the writing request.";\n' +
-    '    var body = {\n' +
-    '      mode: state.writerMode,\n' +
-    '      prompt: $("writerPrompt") ? $("writerPrompt").value : "",\n' +
-    '      sourceText: $("writerSource") ? $("writerSource").value : "",\n' +
-    '      thinkingLevel: state.writerThink,\n' +
-    '      temperature: Number(($("writerTemp") && $("writerTemp").value) || 1.0),\n' +
-    '      modelTarget: state.writerModel\n' +
-    '    };\n' +
-    '    if ($("writerSaveToggle") && $("writerSaveToggle").checked) {\n' +
-    '      body.saveToDrive = { relativePath: ($("writerDrivePath") && $("writerDrivePath").value) || "writing/hemmingway-draft.md" };\n' +
-    '    }\n' +
-    '    var r = await postJson("/v1/writer/hemmingway", body, false);\n' +
-    '    if (shouldShowWriterSwitchingBanner(r.status, r.json || {})) {\n' +
-    '      if ($("writerBusyBanner")) $("writerBusyBanner").classList.remove("hidden");\n' +
-    '      if ($("writerStatusPill")) $("writerStatusPill").textContent = "Switching models...";\n' +
-    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = (r.json && (r.json.message || r.json.error)) || "colab-qwen-g4 is switching models. Your draft is still here.";\n' +
-    '      return;\n' +
-    '    }\n' +
+    '    if ($("writerDriveStatus")) $("writerDriveStatus").textContent = "";\n' +
+    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = writerIsAwake(state.writerStatus) ? "Writing with Hemmingway." : "Writing with Gemini. The G4 stays asleep.";\n' +
+    '    var r = await postJson("/v1/writer/hemmingway", writerRequestBody(), false);\n' +
     '    if (!r.ok) {\n' +
-    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = (r.json && (r.json.message || r.json.error)) || "Writer request failed.";\n' +
+    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = writerFriendlyError(r.json || {});\n' +
     '      return;\n' +
     '    }\n' +
     '    var data = r.json || {};\n' +
     '    state.writerProse = data.text || "";\n' +
     '    if ($("writerProseOut")) $("writerProseOut").textContent = state.writerProse;\n' +
     '    if ($("writerOutputCard")) $("writerOutputCard").classList.remove("hidden");\n' +
+    '    if ($("writerAuthorLabel")) $("writerAuthorLabel").textContent = writerResultBadge(data);\n' +
     '    if (data.thinking) {\n' +
     '      if ($("writerThinkingOut")) $("writerThinkingOut").textContent = data.thinking;\n' +
     '      if ($("writerThinkingWrap")) {\n' +
     '        $("writerThinkingWrap").classList.remove("hidden");\n' +
     '        $("writerThinkingWrap").open = false;\n' +
     '      }\n' +
+    '    } else if ($("writerThinkingWrap")) {\n' +
+    '      $("writerThinkingWrap").classList.add("hidden");\n' +
     '    }\n' +
     '    state.writerLastFallback = writerUsedCloudFallback(data);\n' +
-    '    if (state.writerLastFallback) {\n' +
-    '      if ($("writerStatusPill")) $("writerStatusPill").textContent = "Gemini fallback";\n' +
-    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = "Prose ready via Gemini fallback. Licence cloud-fallback.";\n' +
-    '      refreshWriterStatus().catch(function () {});\n' +
-    '    } else {\n' +
-    '      if ($("writerStatusPill")) $("writerStatusPill").textContent = writerResultBadge(data, data);\n' +
-    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = "Prose ready. Licence " + (data.license || "CC-BY-NC-4.0") + ".";\n' +
+    '    refreshWriterStatus().catch(function () {});\n' +
+    '  }\n' +
+    '  function pollWriterWake() {\n' +
+    '    if (state.writerWakePoll) clearTimeout(state.writerWakePoll);\n' +
+    '    state.writerWakeTries = Number(state.writerWakeTries || 0) + 1;\n' +
+    '    if (state.writerWakeTries > 45) {\n' +
+    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = "Couldn\'t wake Hemmingway: wake timed out. Using Gemini.";\n' +
+    '      if ($("btnWriterGpuSwitch")) $("btnWriterGpuSwitch").disabled = false;\n' +
+    '      return;\n' +
     '    }\n' +
+    '    state.writerWakePoll = setTimeout(function () {\n' +
+    '      refreshWriterStatus().then(function () {\n' +
+    '        if (writerIsAwake(state.writerStatus)) return;\n' +
+    '        if (state.writerStatus.lastWake && state.writerStatus.lastWake.ok === false) return;\n' +
+    '        pollWriterWake();\n' +
+    '      }).catch(function () { pollWriterWake(); });\n' +
+    '    }, 4000);\n' +
     '  }\n' +
     '  async function switchWriterGpuMode() {\n' +
-    '    var next = state.writerGpuMode === "hemmingway" ? "qwen" : "hemmingway";\n' +
-    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "Switching colab-qwen-g4 to " + next + ".";\n' +
-    '    var r = await postJson("/v1/gpu/mode", { mode: next, force: false }, false);\n' +
-    '    if (shouldShowWriterSwitchingBanner(r.status, r.json || {})) {\n' +
-    '      if ($("writerBusyBanner")) $("writerBusyBanner").classList.remove("hidden");\n' +
-    '      if ($("writerStatusPill")) $("writerStatusPill").textContent = "Switching models...";\n' +
-    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = (r.json && (r.json.message || r.json.error)) || "colab-qwen-g4 is switching models. Mode was left unchanged.";\n' +
-    '      return;\n' +
-    '    }\n' +
+    '    if (writerIsAwake(state.writerStatus)) return;\n' +
+    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "Hemmingway is waking up…";\n' +
+    '    if ($("writerBusyBanner")) $("writerBusyBanner").classList.remove("hidden");\n' +
+    '    if ($("btnWriterGpuSwitch")) $("btnWriterGpuSwitch").disabled = true;\n' +
+    '    state.writerWakeTries = 0;\n' +
+    '    var r = await postJson("/v1/gpu/mode", { mode: "hemmingway", force: false }, false);\n' +
     '    if (!r.ok) {\n' +
-    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = (r.json && r.json.error) || "GPU mode switch failed.";\n' +
+    '      var reason = writerOneLineReason(r.json || {}) || "the G4 did not start";\n' +
+    '      if ($("writerStatusLine")) $("writerStatusLine").textContent = "Couldn\'t wake Hemmingway: " + reason + ". Using Gemini.";\n' +
+    '      if ($("writerBusyBanner")) $("writerBusyBanner").classList.add("hidden");\n' +
+    '      if ($("btnWriterGpuSwitch")) $("btnWriterGpuSwitch").disabled = false;\n' +
+    '      if ($("btnWriterSend")) $("btnWriterSend").textContent = writerWriteButtonLabel({});\n' +
     '      return;\n' +
     '    }\n' +
-    '    state.writerGpuMode = (r.json && r.json.gpuMode) || next;\n' +
-    '    refreshWriterStatus().catch(function () {});\n' +
+    '    state.writerGpuMode = (r.json && r.json.gpuMode) || "hemmingway";\n' +
+    '    await refreshWriterStatus();\n' +
+    '    if (!writerIsAwake(state.writerStatus)) pollWriterWake();\n' +
     '  }\n' +
     '  function copyWriterProse() {\n' +
     '    var text = state.writerProse || (($("writerProseOut") && $("writerProseOut").textContent) || "");\n' +
     '    if (navigator.clipboard && navigator.clipboard.writeText) {\n' +
     '      navigator.clipboard.writeText(text).catch(function () {});\n' +
     '    }\n' +
-    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "Prose copied.";\n' +
-    '  }\n' +
-    '  function sendWriterBackToRewrite() {\n' +
-    '    state.writerMode = "rewrite";\n' +
-    '    if ($("writerSource")) $("writerSource").value = state.writerProse || "";\n' +
-    '    renderWriterChrome();\n' +
-    '    if ($("writerStatusLine")) $("writerStatusLine").textContent = "Prose copied into Source Text for rewrite.";\n' +
+    '    if ($("writerDriveStatus")) $("writerDriveStatus").textContent = "Copied.";\n' +
     '  }\n' +
     '  async function saveWriterProseToDrive() {\n' +
-    '    if ($("writerSaveToggle")) $("writerSaveToggle").checked = true;\n' +
-    '    if ($("writerDrivePathWrap")) $("writerDrivePathWrap").classList.remove("hidden");\n' +
-    '    await sendWriterRequest();\n' +
+    '    var text = state.writerProse || (($("writerProseOut") && $("writerProseOut").textContent) || "");\n' +
+    '    if (!text) {\n' +
+    '      if ($("writerDriveStatus")) $("writerDriveStatus").textContent = "Write something first.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    var relativePath = "writing/arc01-writer.md";\n' +
+    '    if ($("writerDriveStatus")) $("writerDriveStatus").textContent = "Saving to Drive.";\n' +
+    '    var r = await postJson("/v1/assets/drive", {\n' +
+    '      relativePath: relativePath,\n' +
+    '      mimeType: "text/markdown",\n' +
+    '      content: text,\n' +
+    '      sourceRoute: "arc01_writer"\n' +
+    '    }, true);\n' +
+    '    if (!r.ok) {\n' +
+    '      if ($("writerDriveStatus")) $("writerDriveStatus").textContent = (r.json && (r.json.error || r.json.message)) || "Could not save to Drive.";\n' +
+    '      return;\n' +
+    '    }\n' +
+    '    var savedPath = (r.json && (r.json.relativePath || (r.json.drive && r.json.drive.relativePath))) || relativePath;\n' +
+    '    var uri = (r.json && (r.json.driveUri || (r.json.drive && r.json.drive.driveUri))) || "";\n' +
+    '    if ($("writerDriveStatus")) $("writerDriveStatus").textContent = "Saved to Abby Reef — Assets: " + savedPath + (uri ? (" · " + uri) : "");\n' +
     '  }\n' +
     '  function renderNetworkCards(payload) {\n' +
     '    var data = payload || {};\n' +
@@ -3234,13 +3365,9 @@ function buildConsoleHtml(opts) {
     '  if ($("btnWriterSend")) $("btnWriterSend").addEventListener("click", function () { sendWriterRequest(); });\n' +
     '  if ($("btnWriterGpuSwitch")) $("btnWriterGpuSwitch").addEventListener("click", function () { switchWriterGpuMode(); });\n' +
     '  if ($("btnWriterCopy")) $("btnWriterCopy").addEventListener("click", function () { copyWriterProse(); });\n' +
-    '  if ($("btnWriterRewrite")) $("btnWriterRewrite").addEventListener("click", function () { sendWriterBackToRewrite(); });\n' +
     '  if ($("btnWriterSaveDrive")) $("btnWriterSaveDrive").addEventListener("click", function () { saveWriterProseToDrive(); });\n' +
     '  if ($("writerTemp")) $("writerTemp").addEventListener("input", function () {\n' +
     '    if ($("writerTempValue")) $("writerTempValue").textContent = String($("writerTemp").value || "1.0");\n' +
-    '  });\n' +
-    '  if ($("writerSaveToggle")) $("writerSaveToggle").addEventListener("change", function () {\n' +
-    '    if ($("writerDrivePathWrap")) $("writerDrivePathWrap").classList.toggle("hidden", !$("writerSaveToggle").checked);\n' +
     '  });\n' +
     '  if ($("btnVoice")) $("btnVoice").addEventListener("click", function () { toggleVoice("composer"); });\n' +
     '  if ($("btnPbVoice")) $("btnPbVoice").addEventListener("click", function () { toggleVoice("pbBrief"); });\n' +
@@ -3417,7 +3544,12 @@ module.exports = {
   shouldShowWriterSwitchingBanner: shouldShowWriterSwitchingBanner,
   writerUsedCloudFallback: writerUsedCloudFallback,
   writerStatusLabel: writerStatusLabel,
+  writerWriteButtonLabel: writerWriteButtonLabel,
   writerResultBadge: writerResultBadge,
+  writerIntensityLevel: writerIntensityLevel,
+  writerFriendlyError: writerFriendlyError,
+  writerIsAwake: writerIsAwake,
+  writerIsWaking: writerIsWaking,
   escapeHtml: escapeHtml,
   renderSafeMarkdown: renderSafeMarkdown,
   answerProviderLabel: answerProviderLabel,

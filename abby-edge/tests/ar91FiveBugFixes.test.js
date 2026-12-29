@@ -329,19 +329,19 @@ describe('Bug 3: Writer badge follows fallback vs Hemmingway', function () {
       fallbackUsed: true,
       license: 'cloud-fallback',
       modelTarget: 'hemmingway-1.5'
-    }, { activeMode: 'stopped' }), 'Gemini fallback');
-    assert.strictEqual(writerStatusLabel({ activeMode: 'stopped', lifecycle_state: 'STOPPED' }), 'Asleep');
+    }), 'Written by Gemini (Hemmingway asleep)');
+    assert.strictEqual(writerStatusLabel({ activeMode: 'stopped', lifecycle_state: 'STOPPED' }), 'Hemmingway is asleep. Your writing will use Gemini for now.');
     assert.strictEqual(writerResultBadge({
       ok: true,
       fallbackUsed: false,
       license: 'CC-BY-NC-4.0',
       modelTarget: 'hemmingway-1.5',
       activeMode: 'hemmingway'
-    }, { activeMode: 'hemmingway', hemmingwayHealthy: true }), 'Hemmingway Ready');
+    }), 'Written by Hemmingway');
     const html = buildConsoleHtml({ mountPrefix: '', manifestHref: '/ARC01/manifest.json' });
-    assert.ok(html.indexOf('Gemini fallback') !== -1);
+    assert.ok(html.indexOf('Written by Gemini (Hemmingway asleep)') !== -1);
     assert.ok(html.indexOf('writerUsedCloudFallback') !== -1);
-    assert.ok(html.indexOf('Hemmingway Ready') !== -1);
+    assert.ok(html.indexOf('Written by Hemmingway') !== -1);
   });
 });
 
