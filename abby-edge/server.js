@@ -716,7 +716,7 @@ function buildConfig(env, overrides) {
   return {
     host: o.host || '127.0.0.1',
     port: o.port !== undefined ? o.port : Number(e.ABBY_EDGE_PORT || 8790),
-    gatewayUrl: o.gatewayUrl || 'http://127.0.0.1:18789/v1/chat/completions',
+    gatewayUrl: o.gatewayUrl || e.OPENCLAW_GATEWAY_URL || 'http://127.0.0.1:18789/v1/chat/completions',
     vllmUrl: vllmBase + '/chat/completions',
     vllmHealthUrl: o.vllmHealthUrl || e.ABBY_QWEN_HEALTH_URL || (vllmParsed.origin + '/health'),
     vllmModelsUrl: vllmBase + '/models',
@@ -904,7 +904,7 @@ function buildConfig(env, overrides) {
     browserTimeoutMs: o.browserTimeoutMs || Number(e.ABBY_BROWSER_TIMEOUT_MS || 25000),
     fanoutTotalTimeoutMs: o.fanoutTotalTimeoutMs || Number(e.ABBY_FANOUT_TOTAL_TIMEOUT_MS || 480000),
     openWebFetchImpl: o.openWebFetchImpl || null,
-    gatewayTimeoutMs: o.gatewayTimeoutMs || 45000,
+    gatewayTimeoutMs: o.gatewayTimeoutMs || Number(e.OPENCLAW_GATEWAY_TIMEOUT_MS || 45000),
     surrealTimeoutMs: o.surrealTimeoutMs || 5000,
     driveTimeoutMs: o.driveTimeoutMs || Number(e.ABBY_DRIVE_TIMEOUT_MS || 30000),
     shapeTimeoutMs: o.shapeTimeoutMs || Number(e.ABBY_SHAPE_TIMEOUT_MS || 6000),
@@ -2502,6 +2502,52 @@ function createEdgeApp(overrides) {
     }
   }
 
+  async function qwenAlreadyReachable() {
+    if (cfg.nowFn() < qwenCircuit.openUntil) return false;
+    let healthUrl = cfg.vllmHealthUrl;
+    let modelsUrl = cfg.vllmModelsUrl;
+    let probe = await probeQwenHealth(healthUrl, modelsUrl, cfg.vllmKey, cfg.qwenConnectTimeoutMs);
+    if (!probe.ok && cfg.qwenTailscaleIp && (probe.code === 'ENOTFOUND' || probe.code === 'EAI_AGAIN' || String(probe.error || '').indexOf('qwen_dns_unresolved') !== -1)) {
+      healthUrl = rewriteUrlHost(cfg.vllmHealthUrl, cfg.qwenTailscaleIp);
+      modelsUrl = rewriteUrlHost(cfg.vllmModelsUrl, cfg.qwenTailscaleIp);
+      probe = await probeQwenHealth(healthUrl, modelsUrl, cfg.vllmKey, cfg.qwenConnectTimeoutMs);
+    }
+    return Boolean(probe && probe.ok);
+  }
+
+  async function runQueryCloudFallback(query, correlationId, opts) {
+    const o = opts || {};
+    const branchOpts = {
+      mode: o.mode || 'CHAT',
+      rawBypass: Boolean(o.rawBypass),
+      webSearch: o.webSearch === true,
+      shapedFactList: o.shapedFactList || [],
+      queryPlan: o.queryPlan || null
+    };
+    const spec = { prompt: query, mode: o.mode || 'CHAT', rawBypass: Boolean(o.rawBypass), maxTokens: o.maxTokens };
+    const gem = await runSingleLeg('gemini', spec, correlationId, o.maxTokens, branchOpts);
+    if (gem && gem.ok) {
+      return {
+        reply: gem.reply,
+        leg: 'gemini-fallback',
+        fallbackUsed: true,
+        fallbackProvider: 'gemini',
+        durationMs: gem.durationMs
+      };
+    }
+    const grok = await runSingleLeg('grok', spec, correlationId, o.maxTokens, branchOpts);
+    if (grok && grok.ok) {
+      return {
+        reply: grok.reply,
+        leg: 'grok-fallback',
+        fallbackUsed: true,
+        fallbackProvider: 'grok',
+        durationMs: grok.durationMs
+      };
+    }
+    return null;
+  }
+
   async function callOpenClawDirect(query, correlationId, sessionOpts) {
     const t0 = cfg.nowFn();
     const so = sessionOpts || {};
@@ -2530,30 +2576,21 @@ function createEdgeApp(overrides) {
 
   async function callOpenClawWithFallback(query, correlationId, opts) {
     const o = opts || {};
+    const allowFallback = o.allowGeminiFallback !== false;
+    const qwenUp = await qwenAlreadyReachable();
+    if (!qwenUp && allowFallback) {
+      const skipped = await runQueryCloudFallback(query, correlationId, o);
+      if (skipped) return skipped;
+      const err = new Error('openclaw_unavailable');
+      throw err;
+    }
     try {
       return await callOpenClawDirect(query, correlationId, o);
     } catch (e) {
-      if (!o.allowGeminiFallback) throw e;
-      const gem = await runSingleLeg(
-        'gemini',
-        { prompt: query, mode: o.mode || 'CHAT', rawBypass: Boolean(o.rawBypass), maxTokens: o.maxTokens },
-        correlationId,
-        o.maxTokens,
-        {
-          mode: o.mode || 'CHAT',
-          rawBypass: Boolean(o.rawBypass),
-          webSearch: o.webSearch === true,
-          shapedFactList: o.shapedFactList || [],
-          queryPlan: o.queryPlan || null
-        }
-      );
-      if (!gem || !gem.ok) throw e;
-      return {
-        reply: gem.reply,
-        leg: 'gemini-fallback',
-        fallbackUsed: true,
-        durationMs: gem.durationMs
-      };
+      if (!allowFallback) throw e;
+      const fallback = await runQueryCloudFallback(query, correlationId, o);
+      if (!fallback) throw e;
+      return fallback;
     }
   }
 
@@ -5122,7 +5159,7 @@ function createEdgeApp(overrides) {
           return;
         }
 
-        const allowGeminiFallback = postGate.mode === 'cookie' || parsed.allowGeminiFallback === true;
+        const allowGeminiFallback = parsed.allowGeminiFallback !== false;
         const queryWebSearch = resolveFanoutWebSearch(parsed, reqMode || 'CHAT');
         let turnCtx = {
           shapedFactList: [],
@@ -5145,7 +5182,7 @@ function createEdgeApp(overrides) {
           const pre = await prequeryFacts.runPreQuery({
             userPrompt: query,
             correlationId: correlationId,
-            skipPreQuery: parsed.skipPreQuery === true || (postGate.mode !== 'cookie' && parsed.allowGeminiFallback !== true)
+            skipPreQuery: parsed.skipPreQuery === true
           });
           if (pre && Array.isArray(pre.shapedFactList) && pre.shapedFactList.length) {
             queryPre = pre;
@@ -5227,7 +5264,7 @@ function createEdgeApp(overrides) {
             researchAugmentation = await webResearch.runBrowserResearchAugmentation({
               mode: reqMode || 'CHAT',
               userPrompt: researchUserPromptFromPlan(queryPlan, query),
-              legReturns: [{ leg: gw.fallbackUsed ? 'gemini-fallback' : 'openclaw', ok: true, status: 'ok', reply: gw.reply }],
+              legReturns: [{ leg: gw.fallbackUsed ? (gw.leg || 'gemini-fallback') : 'openclaw', ok: true, status: 'ok', reply: gw.reply }],
               correlationId: correlationId,
               maxTokens: cloudMaxTokens,
               timeoutMs: computeLlmTimeoutMs(cloudMaxTokens, cfg.llmTimeoutMs, cfg.llmMaxTimeoutMs, cfg.maxTokensCeiling),
@@ -5239,7 +5276,7 @@ function createEdgeApp(overrides) {
           }
         }
         const branchWrap = [{
-          leg: gw.fallbackUsed ? 'gemini-fallback' : 'openclaw',
+          leg: gw.fallbackUsed ? (gw.leg || 'gemini-fallback') : 'openclaw',
           ok: true,
           status: 'ok',
           timeoutMs: gw.fallbackUsed ? cfg.llmMaxTimeoutMs : cfg.gatewayTimeoutMs,

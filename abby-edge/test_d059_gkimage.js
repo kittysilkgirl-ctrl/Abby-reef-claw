@@ -35,6 +35,12 @@ async function runTests() {
       const raw = Buffer.concat(chunks).toString('utf8');
       const parsedUrl = new URL(req.url, 'http://127.0.0.1');
 
+      if (parsedUrl.pathname === '/health' || parsedUrl.pathname === '/v1/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok' }));
+        return;
+      }
+
       if (parsedUrl.pathname === '/openclaw/v1/chat/completions') {
         if (!openclawUp) {
           res.writeHead(503, { 'Content-Type': 'application/json' });
@@ -109,6 +115,8 @@ async function runTests() {
     gatewayToken: 'oc-gw-tok',
     geminiBaseUrl: 'http://127.0.0.1:' + upPort + '/models',
     geminiKey: 'gem-secret',
+    vllmBaseUrl: 'http://127.0.0.1:' + upPort + '/v1',
+    vllmKey: 'vllm-k',
     grokImageUrl: 'http://127.0.0.1:' + upPort + '/xai/v1/images/generations',
     xaiKey: XAI_SECRET,
     surrealRpcUrl: 'http://127.0.0.1:' + upPort + '/rpc',
@@ -141,10 +149,19 @@ async function runTests() {
       headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
       body: JSON.stringify({ correlationId: 'd059-abby-down', query: 'are you there' })
     });
-    assert.strictEqual(qDown.status, 502);
+    assert.strictEqual(qDown.status, 200);
     const qDownJson = await qDown.json();
-    assert.strictEqual(qDownJson.error, 'openclaw_unavailable');
-    assert.strictEqual(geminiCalls, 0, 'Abbey route must never silently substitute raw Gemini');
+    assert.strictEqual(qDownJson.fallbackUsed, true);
+    assert.ok(geminiCalls >= 1, 'OpenClaw timeout or outage must fall back to Gemini by default');
+
+    const qStrict = await fetch(baseUrl + '/query', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ correlationId: 'd059-abby-strict', query: 'are you there', allowGeminiFallback: false })
+    });
+    assert.strictEqual(qStrict.status, 502);
+    const qStrictJson = await qStrict.json();
+    assert.strictEqual(qStrictJson.error, 'openclaw_unavailable');
 
     const imgRes = await fetch(baseUrl + '/v1/images/grok', {
       method: 'POST',

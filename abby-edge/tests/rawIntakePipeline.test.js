@@ -396,9 +396,10 @@ describe('D-085 Slice 6 feature-flagged server cutover', function () {
       gatewayUrl: 'http://127.0.0.1:' + upstreamPort + '/openclaw/v1/chat/completions',
       surrealRpcUrl: 'http://127.0.0.1:' + upstreamPort + '/rpc',
       surrealPass: 'test-pass',
+      vllmBaseUrl: 'http://127.0.0.1:' + upstreamPort + '/v1',
       geminiKey: '',
       xaiKey: '',
-      vllmKey: ''
+      vllmKey: 'vllm-k'
     });
     const port = await listenEphemeral(app.server);
     try {
