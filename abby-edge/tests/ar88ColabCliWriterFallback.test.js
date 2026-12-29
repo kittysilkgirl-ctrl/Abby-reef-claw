@@ -310,7 +310,7 @@ describe('AR-88 / D-086 colab-cli HOME, switching rollback, Gemini fallback', fu
     assert.strictEqual(shouldShowWriterSwitchingBanner(503, { error: 'switching_to_hemmingway' }), true);
     const html = buildConsoleHtml({ mountPrefix: '/abby-edge', manifestHref: '/ARC01/manifest.json' });
     assert.ok(html.indexOf('shouldShowWriterSwitchingBanner') !== -1);
-    assert.ok(html.indexOf('Writer falls back to Gemini until the card is free.') !== -1);
+    assert.ok(html.indexOf('Write still uses Gemini until Hemmingway is ready.') !== -1);
     assert.strictEqual(html.indexOf('Qwen chat falls back to Gemini or Grok until the card is free.'), -1);
     assert.strictEqual(html.indexOf('r.status === 409 || r.status === 503'), -1);
     assert.strictEqual(html.indexOf('<table'), -1);
