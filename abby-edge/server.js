@@ -27,6 +27,7 @@ const {
   validateJiraBaseUrl,
   parseAllowedProjects,
   parseIssueKey,
+  canonicalIssueKey,
   createJiraBridge,
   textToAdfDoc
 } = require('./jira_bridge.js');
@@ -743,6 +744,7 @@ function buildConfig(env, overrides) {
     qwenVllmExtraArgs: o.qwenVllmExtraArgs !== undefined ? o.qwenVllmExtraArgs : (e.QWEN_VLLM_EXTRA_ARGS || '--enable-prefix-caching'),
     qwenBootstrapScript: o.qwenBootstrapScript || e.QWEN_BOOTSTRAP_SCRIPT || '',
     qwenWakeTimeoutMs: o.qwenWakeTimeoutMs || Number(e.QWEN_WAKE_TIMEOUT_MS || 180000),
+    qwenWakeFailCooldownMs: o.qwenWakeFailCooldownMs || Number(e.QWEN_WAKE_FAIL_COOLDOWN_MS || 300000),
     qwenBootstrapTimeoutMs: o.qwenBootstrapTimeoutMs || Number(e.QWEN_BOOTSTRAP_TIMEOUT_MS || 900000),
     qwenHealthPath: o.qwenHealthPath || e.QWEN_HEALTH_PATH || '/health',
     qwenInitialMode: o.qwenInitialMode || e.QWEN_INITIAL_MODE || 'qwen',
@@ -900,6 +902,7 @@ function buildConfig(env, overrides) {
     llmTimeoutMs: baseLlmTimeout,
     llmMaxTimeoutMs: Math.max(baseLlmTimeout, maxLlmTimeout),
     browserTimeoutMs: o.browserTimeoutMs || Number(e.ABBY_BROWSER_TIMEOUT_MS || 25000),
+    fanoutTotalTimeoutMs: o.fanoutTotalTimeoutMs || Number(e.ABBY_FANOUT_TOTAL_TIMEOUT_MS || 480000),
     openWebFetchImpl: o.openWebFetchImpl || null,
     gatewayTimeoutMs: o.gatewayTimeoutMs || 45000,
     surrealTimeoutMs: o.surrealTimeoutMs || 5000,
@@ -956,7 +959,7 @@ function buildConfig(env, overrides) {
     jiraEmail: o.jiraEmail !== undefined ? o.jiraEmail : (e.JIRA_EMAIL || ''),
     jiraApiToken: o.jiraApiToken !== undefined ? o.jiraApiToken : (e.JIRA_API_TOKEN || ''),
     jiraAllowedProjects: parseAllowedProjects(
-      o.jiraAllowedProjects !== undefined ? o.jiraAllowedProjects : (e.JIRA_ALLOWED_PROJECTS || 'GW')
+      o.jiraAllowedProjects !== undefined ? o.jiraAllowedProjects : (e.JIRA_ALLOWED_PROJECTS || 'AR')
     ),
     jiraTimeoutMs: o.jiraTimeoutMs || Number(e.ABBY_JIRA_TIMEOUT_MS || 15000),
     jiraFetch: o.jiraFetch || null,
@@ -1822,7 +1825,7 @@ function createEdgeApp(overrides) {
     const now = cfg.nowFn();
     if (now < qwenCircuit.openUntil) {
       const retrySec = Math.max(1, Math.ceil((qwenCircuit.openUntil - now) / 1000));
-      if (qwenLifecycle) qwenLifecycle.triggerBackgroundWake();
+      if (extra.allowWake === true && qwenLifecycle) qwenLifecycle.triggerBackgroundWake();
       return {
         leg: 'qwen',
         ok: false,
@@ -1853,7 +1856,7 @@ function createEdgeApp(overrides) {
       broadcastQwenCircuitIfChanged(prev);
       if (qwenLifecycle) {
         qwenLifecycle.markUnhealthy(qwenCircuit.lastError);
-        qwenLifecycle.triggerBackgroundWake();
+        if (extra.allowWake === true) qwenLifecycle.triggerBackgroundWake();
       }
       return {
         leg: 'qwen',
@@ -2259,7 +2262,8 @@ function createEdgeApp(overrides) {
       if (leg === 'qwen') {
         const qRes = await invokeQwenRaw(promptWithFacts, qwenTokens, timeoutMs, correlationId, 0.6, 0.95, {
           systemInstruction: sysPrompt,
-          model: usedModel
+          model: usedModel,
+          allowWake: true
         });
         qRes.model = usedModel;
         if (!qRes.ok) return qRes;
@@ -2553,6 +2557,14 @@ function createEdgeApp(overrides) {
     }
   }
 
+  let reefSlicerRef = null;
+  function loadActiveSubjectFactsBound(scope) {
+    if (reefSlicerRef && typeof reefSlicerRef.loadActiveSubjectFacts === 'function') {
+      return reefSlicerRef.loadActiveSubjectFacts(scope);
+    }
+    return Promise.resolve([]);
+  }
+
   const webResearch = createWebResearchAugmenter({
     cfg: cfg,
     nowFn: cfg.nowFn,
@@ -2573,6 +2585,7 @@ function createEdgeApp(overrides) {
     invokeGeminiCall: invokeGeminiCall,
     surrealQuery: surrealQuery,
     isQwenCircuitOpen: function () { return cfg.nowFn() < qwenCircuit.openUntil; },
+    loadActiveSubjectFacts: loadActiveSubjectFactsBound,
     logFn: function (entry) {
       if (cfg.quietLogs) return;
       console.log(JSON.stringify(Object.assign({ ts: new Date(cfg.nowFn()).toISOString() }, entry || {})));
@@ -2637,6 +2650,7 @@ function createEdgeApp(overrides) {
       console.log(JSON.stringify(Object.assign({ ts: new Date(cfg.nowFn()).toISOString() }, entry || {})));
     }
   });
+  reefSlicerRef = reefSlicer;
 
   const reefHydrator = (overrides && overrides.reefHydrator) || createReefHydrator({
     cfg: cfg,
@@ -2653,6 +2667,7 @@ function createEdgeApp(overrides) {
     surrealQuery: surrealQuery,
     getComfyStatus: function () { return comfyRender.getStatus(); },
     getDriveConfigured: function () { return driveSink.isConfigured(); },
+    loadActiveSubjectFacts: loadActiveSubjectFactsBound,
     logFn: function (entry) {
       if (cfg.quietLogs) return;
       console.log(JSON.stringify(Object.assign({ ts: new Date(cfg.nowFn()).toISOString() }, entry || {})));
@@ -3183,7 +3198,7 @@ function createEdgeApp(overrides) {
   }
 
   async function postCrJiraReceipt(jiraIssueKey, wfResult, correlationId) {
-    const parsed = parseIssueKey(jiraIssueKey);
+    const parsed = canonicalIssueKey(jiraIssueKey);
     if (!parsed.ok) return { ok: false, error: parsed.error };
     if (cfg.jiraAllowedProjects.indexOf(parsed.projectKey) === -1) {
       return { ok: false, error: 'jira_project_forbidden' };
@@ -3560,7 +3575,7 @@ function createEdgeApp(overrides) {
           }
           try {
             if (qwenMatch.kind === 'wake') {
-              const woke = await qwenLifecycle.wake();
+              const woke = await qwenLifecycle.wake({ source: 'manual' });
               sendJson(res, 200, Object.assign({ ok: true }, woke), hdrCid, startedAt, { route: 'qwen_wake' });
               return;
             }
@@ -3810,7 +3825,7 @@ function createEdgeApp(overrides) {
       }
 
       if (req.method === 'GET' && jiraMatch.kind === 'collection') {
-        const projectKey = url.searchParams.get('project') || cfg.jiraAllowedProjects[0] || 'GW';
+        const projectKey = url.searchParams.get('project') || cfg.jiraAllowedProjects[0] || 'AR';
         const statusCategory = url.searchParams.get('statusCategory') || url.searchParams.get('category') || '';
         const limit = url.searchParams.get('limit');
         const nextPageToken = url.searchParams.get('nextPageToken') || '';
@@ -4529,7 +4544,7 @@ function createEdgeApp(overrides) {
         }
         let crJiraIssueKey = '';
         if (parsed.jiraIssueKey) {
-          const parsedKey = parseIssueKey(parsed.jiraIssueKey);
+          const parsedKey = canonicalIssueKey(parsed.jiraIssueKey);
           if (!parsedKey.ok) {
             sendJson(res, 400, { error: parsedKey.error }, correlationId, startedAt);
             return;
@@ -4584,7 +4599,8 @@ function createEdgeApp(overrides) {
                 opts.timeoutMs,
                 opts.correlationId,
                 opts.temperature,
-                opts.topP
+                opts.topP,
+                { allowWake: true }
               );
             },
             callFallbackCoder: async function (opts) {
@@ -4757,6 +4773,72 @@ function createEdgeApp(overrides) {
             return;
           }
 
+          const fanoutTimeoutMs = Number(cfg.fanoutTotalTimeoutMs) > 0 ? Number(cfg.fanoutTotalTimeoutMs) : 480000;
+          const fanoutDeadlineAt = startedAt + fanoutTimeoutMs;
+          const completedByLeg = {};
+          let fanoutResponded = false;
+          let fanoutTimedOut = false;
+          function fanoutTimedOutCard(leg) {
+            return {
+              leg: leg,
+              ok: false,
+              status: 'timeout',
+              timeoutMs: fanoutTimeoutMs,
+              durationMs: cfg.nowFn() - startedAt,
+              error: 'timed out',
+              timedOut: true
+            };
+          }
+          function remainingFanoutMs() {
+            return Math.max(0, fanoutDeadlineAt - cfg.nowFn());
+          }
+          function withFanoutDeadline(promise, onTimeout) {
+            const remaining = remainingFanoutMs();
+            if (remaining <= 0) return Promise.resolve(onTimeout());
+            let timer = null;
+            const timeoutPromise = new Promise(function (resolve) {
+              timer = setTimeout(function () { resolve(onTimeout()); }, remaining);
+              if (timer && typeof timer.unref === 'function') timer.unref();
+            });
+            return Promise.race([
+              Promise.resolve(promise).then(function (value) {
+                if (timer) clearTimeout(timer);
+                return value;
+              }, function (err) {
+                if (timer) clearTimeout(timer);
+                throw err;
+              }),
+              timeoutPromise
+            ]);
+          }
+          function sendFanoutJson(status, payload, extra) {
+            if (fanoutResponded) return;
+            fanoutResponded = true;
+            sendJson(res, status, payload, correlationId, startedAt, extra);
+          }
+          const fanoutWatchdog = setTimeout(function () {
+            if (fanoutResponded) return;
+            fanoutTimedOut = true;
+            const branches = legs.map(function (leg) {
+              return completedByLeg[leg] || fanoutTimedOutCard(leg);
+            });
+            const anyOk = branches.some(function (b) { return b && b.ok; });
+            const stitched = branches.map(function (b) {
+              return '[' + b.leg + ':' + b.status + ':' + b.durationMs + 'ms] ' + (b.ok ? b.reply : b.error);
+            }).join('\n');
+            sendFanoutJson(anyOk ? 200 : 502, {
+              correlationId: correlationId,
+              totalDurationMs: cfg.nowFn() - startedAt,
+              timedOut: true,
+              branches: branches,
+              reply: stitched,
+              reef: { committed: false, reason: 'fanout_timed_out' },
+              researchAugmentation: { ran: false, reason: 'timed_out' },
+              qwenCircuit: snapshotQwenCircuit(qwenCircuit, cfg.nowFn())
+            }, { route: 'fanout', timedOut: true });
+          }, fanoutTimeoutMs);
+          if (fanoutWatchdog && typeof fanoutWatchdog.unref === 'function') fanoutWatchdog.unref();
+
           let preQuery = {
             ran: false,
             reason: 'skip_requested',
@@ -4828,7 +4910,13 @@ function createEdgeApp(overrides) {
 
           async function runLegNamed(leg, extra) {
             const spec = (parsed.branches && parsed.branches[leg]) ? parsed.branches[leg] : query;
-            return runSingleLeg(leg, spec, correlationId, explicitTopMaxTokens, Object.assign({}, legCallOpts, extra || {}));
+            const branch = await withFanoutDeadline(
+              runSingleLeg(leg, spec, correlationId, explicitTopMaxTokens, Object.assign({}, legCallOpts, extra || {})),
+              function () { return fanoutTimedOutCard(leg); }
+            );
+            if (branch && branch.leg) completedByLeg[branch.leg] = branch;
+            else completedByLeg[leg] = branch;
+            return branch;
           }
 
           let branches;
@@ -4893,7 +4981,7 @@ function createEdgeApp(overrides) {
 
           let researchAugmentation = { ran: false, reason: 'not_fanout' };
           try {
-            researchAugmentation = await webResearch.runBrowserResearchAugmentation({
+            researchAugmentation = await withFanoutDeadline(webResearch.runBrowserResearchAugmentation({
               mode: reqMode,
               userPrompt: researchUserPromptFromPlan(queryPlan, query),
               spellCorrectedQuery: queryPlan.spellCorrectedQuery || query,
@@ -4916,6 +5004,8 @@ function createEdgeApp(overrides) {
                 skipBrowserAugmentation: parsed.skipBrowserAugmentation === true,
                 webSearch: webSearch
               }
+            }), function () {
+              return { ran: false, reason: 'timed_out' };
             });
           } catch (researchErr) {
             researchAugmentation = {
@@ -4995,7 +5085,18 @@ function createEdgeApp(overrides) {
             reef = { committed: false, orphanCleaned: orphanCleaned, error: String((re && re.message) || 'reef_commit_failed') };
           }
 
-          sendJson(res, anyOk ? 200 : 502, {
+          if (fanoutWatchdog) clearTimeout(fanoutWatchdog);
+          const unfinished = legs.filter(function (leg) { return !completedByLeg[leg]; });
+          if (unfinished.length) {
+            unfinished.forEach(function (leg) {
+              const card = fanoutTimedOutCard(leg);
+              completedByLeg[leg] = card;
+              branches.push(card);
+            });
+            fanoutTimedOut = true;
+          }
+          if (branches.some(function (b) { return b && b.timedOut; })) fanoutTimedOut = true;
+          sendFanoutJson(anyOk || branches.some(function (b) { return b && b.ok; }) ? 200 : 502, {
             correlationId: correlationId,
             totalDurationMs: cfg.nowFn() - startedAt,
             maxTokens: explicitTopMaxTokens !== undefined ? cloudMaxTokens : 'qwen:unconstrained|cloud:' + cloudMaxTokens,
@@ -5011,18 +5112,16 @@ function createEdgeApp(overrides) {
             preQuery: compactPreQuery(preQuery),
             geminiApiMode: geminiApiMode,
             geminiUseAntigravity: geminiUseAntigravity,
+            timedOut: fanoutTimedOut,
             antigravity: (function () {
               const gem = branches.find(function (b) { return b && b.leg === 'gemini'; });
               return gem && gem.antigravity ? gem.antigravity : null;
             })(),
             qwenCircuit: snapshotQwenCircuit(qwenCircuit, cfg.nowFn())
-          }, correlationId, startedAt, { route: 'fanout', reefCommitted: reef.committed });
+          }, { route: 'fanout', reefCommitted: reef.committed, timedOut: fanoutTimedOut });
           return;
         }
 
-        if (qwenLifecycle && (cfg.nowFn() < qwenCircuit.openUntil)) {
-          qwenLifecycle.triggerBackgroundWake();
-        }
         const allowGeminiFallback = postGate.mode === 'cookie' || parsed.allowGeminiFallback === true;
         const queryWebSearch = resolveFanoutWebSearch(parsed, reqMode || 'CHAT');
         let turnCtx = {

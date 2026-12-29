@@ -138,7 +138,7 @@ describe('D-068 /v1/fanout prequery, research, Gemini options, and facts seed', 
           Object.keys(vars).forEach(function (k) {
             if (vars[k] && typeof vars[k] === 'object') rpcDocs.push(vars[k]);
           });
-          if (sql.indexOf('SELECT subject, facts') !== -1) {
+          if (vars.facet === 'subject_fact' || sql.indexOf('subject_fact') !== -1 || sql.indexOf('SELECT subject, facts') !== -1) {
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({
               id: 1,

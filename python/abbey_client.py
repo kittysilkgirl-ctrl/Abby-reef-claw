@@ -218,7 +218,7 @@ def parse_cli_args(raw_args: list[str], default_persona: str = "aiall") -> Parse
             image_model = a.split("=", 1)[1].strip()
         elif a == "--jira":
             if i + 1 >= len(raw_args):
-                raise ValueError("--jira requires an issue key such as GW-6")
+                raise ValueError("--jira requires an issue key such as AR-6")
             jira_issue_key = raw_args[i + 1].strip().upper()
             i += 1
         elif a.startswith("--jira="):
@@ -254,7 +254,7 @@ def parse_cli_args(raw_args: list[str], default_persona: str = "aiall") -> Parse
     if jira_issue_key and persona != "Gem":
         raise ValueError("--jira belongs to Gem")
     if (jira_post or jira_note) and not jira_issue_key:
-        raise ValueError("--post and --note require Gem --jira GW-X")
+        raise ValueError("--post and --note require Gem --jira AR-X")
     if jira_list and persona != "Abbey":
         raise ValueError("--jira-list belongs to Abbey")
 
@@ -428,7 +428,7 @@ def run_cli(
     # 1. Abbey — Strictly OpenClaw Abby (/query), zero AI fan-out or fallback
     if args.persona == "Abbey":
         if args.jira_list:
-            status, raw_body = get_fn(f"{base_url}/v1/jira/issues?project=GW&limit=25", token, 30)
+            status, raw_body = get_fn(f"{base_url}/v1/jira/issues?project=AR&limit=25", token, 30)
             try:
                 data = json.loads(raw_body)
             except json.JSONDecodeError:
@@ -442,10 +442,10 @@ def run_cli(
                 return 1
             issues = data.get("issues") or []
             if not issues:
-                print("- No active GW tickets.")
+                print("- No active AR tickets.")
                 return 0
             for issue in issues:
-                key = issue.get("key") or "GW-?"
+                key = issue.get("key") or "AR-?"
                 status_name = issue.get("status") or "Unknown"
                 summary = issue.get("summary") or ""
                 print(f"- {key} [{status_name}] {summary}")

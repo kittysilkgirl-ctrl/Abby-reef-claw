@@ -41,16 +41,31 @@ function validateJiraBaseUrl(raw) {
   return { ok: true, empty: false, url: stripped };
 }
 
+const PROJECT_ALIASES = { GW: 'AR' };
+
+function canonicalProjectKey(raw) {
+  const key = String(raw || '').trim().toUpperCase();
+  return PROJECT_ALIASES[key] || key;
+}
+
+function canonicalIssueKey(raw) {
+  const parsed = parseIssueKey(raw);
+  if (!parsed.ok) return parsed;
+  const projectKey = canonicalProjectKey(parsed.projectKey);
+  const number = parsed.issueKey.split('-')[1];
+  return { ok: true, issueKey: projectKey + '-' + number, projectKey: projectKey, aliasedFrom: parsed.issueKey };
+}
+
 function parseAllowedProjects(raw) {
-  const src = String(raw == null || raw === '' ? 'GW' : raw);
+  const src = String(raw == null || raw === '' ? 'AR' : raw);
   const out = [];
   src.split(',').forEach(function (part) {
-    const key = String(part || '').trim().toUpperCase();
+    const key = canonicalProjectKey(part);
     if (!key) return;
     if (!PROJECT_KEY_RE.test(key)) return;
     if (out.indexOf(key) === -1) out.push(key);
   });
-  return out.length ? out : ['GW'];
+  return out.length ? out : ['AR'];
 }
 
 function parseIssueKey(raw) {
@@ -63,8 +78,8 @@ function parseIssueKey(raw) {
 }
 
 function projectIsAllowed(projectKey, allowedProjects) {
-  const allowed = Array.isArray(allowedProjects) ? allowedProjects : ['GW'];
-  return allowed.indexOf(String(projectKey || '').toUpperCase()) !== -1;
+  const allowed = parseAllowedProjects(Array.isArray(allowedProjects) ? allowedProjects.join(',') : allowedProjects);
+  return allowed.indexOf(canonicalProjectKey(projectKey)) !== -1;
 }
 
 function adfContainsTable(node) {
@@ -328,7 +343,7 @@ function createJiraBridge(opts) {
   }
 
   function assertIssueKey(rawKey) {
-    const parsed = parseIssueKey(rawKey);
+    const parsed = canonicalIssueKey(rawKey);
     if (!parsed.ok) throw JiraBridgeError(400, parsed.error);
     if (!projectIsAllowed(parsed.projectKey, allowedProjects)) {
       throw JiraBridgeError(403, 'jira_project_forbidden');
@@ -337,7 +352,7 @@ function createJiraBridge(opts) {
   }
 
   function assertProjectKey(rawProject) {
-    const key = String(rawProject || allowedProjects[0] || 'GW').trim().toUpperCase();
+    const key = canonicalProjectKey(rawProject || allowedProjects[0] || 'AR');
     if (!PROJECT_KEY_RE.test(key)) throw JiraBridgeError(400, 'jira_project_invalid');
     if (!projectIsAllowed(key, allowedProjects)) throw JiraBridgeError(403, 'jira_project_forbidden');
     return key;
@@ -466,7 +481,7 @@ function createJiraBridge(opts) {
 
   async function createIssue(spec) {
     const s = spec || {};
-    const projectKey = assertProjectKey(s.projectKey || 'GW');
+    const projectKey = assertProjectKey(s.projectKey || 'AR');
     const summary = String(s.summary || '').trim();
     if (!summary || summary.length > 255) throw JiraBridgeError(400, 'jira_summary_invalid');
     const issueType = String(s.issueType || 'Task').trim() || 'Task';
@@ -576,6 +591,8 @@ module.exports = {
   validateJiraBaseUrl: validateJiraBaseUrl,
   parseAllowedProjects: parseAllowedProjects,
   parseIssueKey: parseIssueKey,
+  canonicalProjectKey: canonicalProjectKey,
+  canonicalIssueKey: canonicalIssueKey,
   projectIsAllowed: projectIsAllowed,
   adfContainsTable: adfContainsTable,
   textToAdfDoc: textToAdfDoc,

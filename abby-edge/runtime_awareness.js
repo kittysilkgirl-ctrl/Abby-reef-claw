@@ -1,5 +1,7 @@
 'use strict';
 
+const { loadDisplayedSubjectFactRows } = require('./displayed_facts.js');
+
 const GRAVITY_ORDER = ['PINNED', 'DURABLE', 'EPHEMERAL', 'SESSION'];
 const PINNED_FACT_CAP = 16;
 const LEDGER_JOB_LIMIT = 10;
@@ -160,6 +162,7 @@ function createRuntimeAwareness(deps) {
   const logFn = typeof d.logFn === 'function' ? d.logFn : function () {};
   const getComfyStatus = d.getComfyStatus;
   const getDriveConfigured = typeof d.getDriveConfigured === 'function' ? d.getDriveConfigured : function () { return false; };
+  const loadActiveSubjectFacts = typeof d.loadActiveSubjectFacts === 'function' ? d.loadActiveSubjectFacts : null;
 
   async function probeSurreal(label) {
     if (typeof surrealQuery !== 'function' || !cfg.surrealPass) {
@@ -188,13 +191,14 @@ function createRuntimeAwareness(deps) {
     const tokens = keywordTokens(query);
     let retrievalMode = 'matched';
     let rows = [];
-    if (typeof surrealQuery === 'function' && cfg.surrealPass) {
+    if ((typeof surrealQuery === 'function' && cfg.surrealPass) || loadActiveSubjectFacts) {
       try {
-        const stmts = await surrealQuery(
-          'SELECT subject, facts, keywords, searchText, gravity, tier, facet, quarantined, portRole FROM adhesive_token WHERE facet = $facet AND (quarantined IS NONE OR quarantined = false) LIMIT 80;',
-          { facet: 'subject_fact' }
-        );
-        rows = lastSurrealRows(stmts);
+        rows = await loadDisplayedSubjectFactRows({
+          cfg: cfg,
+          surrealQuery: surrealQuery,
+          loadActiveSubjectFacts: loadActiveSubjectFacts,
+          queryText: query
+        });
       } catch (e) {
         rows = [];
       }
