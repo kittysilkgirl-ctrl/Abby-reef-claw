@@ -357,9 +357,18 @@ async function runTests() {
     const bearerDown = await fetch(baseUrl + '/query', {
       method: 'POST',
       headers: bearer,
-      body: JSON.stringify({ correlationId: 'd064-bearer-strict', query: 'Abbey stays OpenClaw only' })
+      body: JSON.stringify({ correlationId: 'd064-bearer-fallback', query: 'Abbey falls back when OpenClaw is down' })
     });
-    assert.strictEqual(bearerDown.status, 502);
+    assert.strictEqual(bearerDown.status, 200);
+    const bearerDownJson = await bearerDown.json();
+    assert.strictEqual(bearerDownJson.fallbackUsed, true);
+
+    const bearerStrict = await fetch(baseUrl + '/query', {
+      method: 'POST',
+      headers: bearer,
+      body: JSON.stringify({ correlationId: 'd064-bearer-strict', query: 'Abbey stays OpenClaw only', allowGeminiFallback: false })
+    });
+    assert.strictEqual(bearerStrict.status, 502);
     openclawUp = true;
 
     const gemReviewSrc = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
