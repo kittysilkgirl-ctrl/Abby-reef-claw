@@ -302,8 +302,10 @@ function createNetworkStatus(deps) {
       } else if (key === 'colab-qwen-g4') {
         node.activeMode = qwenSnap.activeMode || 'stopped';
         node.gpuMode = qwenSnap.activeMode || 'stopped';
-        node.qwenHealthy = Boolean(qwenSnap.healthy && qwenSnap.activeMode === 'qwen');
-        node.hemmingwayHealthy = Boolean(qwenSnap.healthy && qwenSnap.activeMode === 'hemmingway');
+        node.layout = qwenSnap.layout || 'coresident';
+        node.qwenHealthy = Boolean(qwenSnap.qwenHealthy || (qwenSnap.healthy && qwenSnap.activeMode === 'qwen'));
+        node.hemmingwayHealthy = Boolean(qwenSnap.hemmingwayHealthy || (qwenSnap.healthy && qwenSnap.activeMode === 'hemmingway'));
+        node.alwaysOn = Boolean(qwenSnap.alwaysOn || qwenSnap.layout === 'coresident');
         node.lifecycle_state = qwenSnap.state || 'STOPPED';
         node.activeIp = qwenSnap.activeIp || node.tailscale_ip || '';
       } else if (key === 'claw-vm' || node.is_self) {

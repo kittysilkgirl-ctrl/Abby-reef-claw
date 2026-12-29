@@ -51,14 +51,23 @@ function createWriterRoutes(deps) {
       : { ok: false };
     const configured = writer && typeof writer.isConfigured === 'function' ? writer.isConfigured() : false;
     const activeMode = snap.activeMode || 'stopped';
+    const layout = snap.layout || String(cfg.qwenG4Layout || 'coresident');
+    const hemmingwayHealthy = Boolean(
+      health.ok
+      || snap.hemmingwayHealthy
+      || activeMode === 'hemmingway'
+      || (layout === 'coresident' && snap.hemmingwayHealthy)
+    );
     return {
       ok: true,
       activeMode: activeMode,
       gpuMode: activeMode,
+      layout: layout,
       hostname: snap.hostname || 'colab-qwen-g4',
       backend: snap.backend || String(cfg.qwenBackend || 'colab'),
       hemmingwayConfigured: Boolean(configured),
-      hemmingwayHealthy: Boolean(health.ok || activeMode === 'hemmingway'),
+      hemmingwayHealthy: hemmingwayHealthy,
+      qwenHealthy: Boolean(snap.qwenHealthy || (activeMode === 'qwen' && snap.healthy)),
       license: 'CC-BY-NC-4.0',
       modelTarget: 'hemmingway-1.5',
       commercialSafeSeam: 'gemma-4-31b',
@@ -118,14 +127,27 @@ function createWriterRoutes(deps) {
       try { await qwenLifecycle.refreshHealth(); } catch (e) {}
     }
     const snap = qwenSnap();
-    if (String(snap.activeMode || '') !== 'hemmingway') return null;
+    const layout = String(snap.layout || cfg.qwenG4Layout || 'coresident');
     const health = writer && typeof writer.probeHealth === 'function'
       ? await writer.probeHealth()
       : { ok: false };
+    if (layout === 'coresident') {
+      if (!(health && health.ok) && !snap.hemmingwayHealthy) return null;
+      return {
+        activeMode: 'coresident',
+        gpuMode: 'coresident',
+        layout: 'coresident',
+        hostname: snap.hostname || 'colab-qwen-g4',
+        activeIp: snap.activeIp || '',
+        backend: snap.backend
+      };
+    }
+    if (String(snap.activeMode || '') !== 'hemmingway') return null;
     if (!(health && health.ok) && !snap.healthy) return null;
     return {
       activeMode: 'hemmingway',
       gpuMode: 'hemmingway',
+      layout: 'exclusive',
       hostname: snap.hostname || 'colab-qwen-g4',
       activeIp: snap.activeIp || '',
       backend: snap.backend

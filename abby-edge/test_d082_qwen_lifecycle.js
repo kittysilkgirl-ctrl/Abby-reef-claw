@@ -185,7 +185,7 @@ describe('D-082 Qwen Colab auto-wake, self-healing, routes, and /ARC01 card', fu
   it('runs colab stop after the idle timeout', async function () {
     let stops = 0;
     const life = createQwenLifecycle({
-      cfg: { qwenIdleTimeoutMs: 40, qwenAutoWake: true },
+      cfg: { qwenIdleTimeoutMs: 40, qwenAutoWake: true, qwenG4Layout: 'exclusive' },
       provisioner: {
         resolveBackendName: function () { return 'colab'; },
         provision: async function () { return { ok: true }; },
@@ -373,10 +373,18 @@ describe('D-082 Qwen Colab auto-wake, self-healing, routes, and /ARC01 card', fu
         headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
         body: JSON.stringify({})
       });
-      assert.strictEqual(wake.status, 200);
+      assert.ok(wake.status === 200 || wake.status === 202);
       const woke = await wake.json();
       assert.strictEqual(woke.ok, true);
-      assert.strictEqual(woke.activeIp, '100.88.9.10');
+      let wokeSnap = woke;
+      for (let i = 0; i < 40 && wokeSnap.activeIp !== '100.88.9.10'; i += 1) {
+        await new Promise(function (resolve) { setTimeout(resolve, 25); });
+        const status = await fetch(baseUrl + '/api/qwen/status', {
+          headers: { Authorization: 'Bearer ' + TOKEN }
+        });
+        wokeSnap = await status.json();
+      }
+      assert.strictEqual(wokeSnap.activeIp, '100.88.9.10');
 
       const sleep = await fetch(baseUrl + '/abby-edge/api/qwen/sleep', {
         method: 'POST',

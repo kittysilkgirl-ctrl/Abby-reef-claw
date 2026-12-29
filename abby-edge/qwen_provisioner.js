@@ -5,8 +5,36 @@ const fs = require('fs');
 const path = require('path');
 const {
   prepareColabCliSpawn,
-  sanitizeColabCliFailure
+  sanitizeColabCliFailure,
+  looksLikeColabCapacityFailure
 } = require('./colab_cli_env.js');
+
+const LARGE_COLAB_GPUS = {
+  G4: true,
+  H100: true,
+  'A100-80GB': true,
+  A100_80GB: true,
+  A10080: true
+};
+
+function parseGpuFallbacks(raw) {
+  return String(raw || '')
+    .split(/[,\s]+/)
+    .map(function (part) { return String(part || '').trim(); })
+    .filter(Boolean);
+}
+
+function gpuFitsCoresident(gpu) {
+  const key = String(gpu || '').trim().toUpperCase();
+  return Boolean(LARGE_COLAB_GPUS[key]);
+}
+
+function isCapacityError(err) {
+  if (!err) return false;
+  if (err.error === 'capacity_unavailable' || err.code === 'capacity_unavailable') return true;
+  if (err.structured && err.structured.error === 'capacity_unavailable') return true;
+  return looksLikeColabCapacityFailure([err.stderr, err.stdout, err.message].filter(Boolean).join('\n'));
+}
 
 const SECRET_PATTERNS = [
   /tskey-[0-9A-Za-z_-]{8,}/g,
@@ -64,7 +92,9 @@ function defaultExecFile(bin, args, opts) {
     let stdout = '';
     let stderr = '';
     const timeoutMs = Number(options.timeout) > 0 ? Number(options.timeout) : 120000;
+    let timedOut = false;
     const timer = setTimeout(function () {
+      timedOut = true;
       try { child.kill('SIGTERM'); } catch (e) {}
     }, timeoutMs);
     child.stdout.on('data', function (chunk) { stdout += String(chunk); });
@@ -78,11 +108,16 @@ function defaultExecFile(bin, args, opts) {
     child.on('close', function (code) {
       clearTimeout(timer);
       if (code !== 0) {
+        const combined = redactSecrets(stderr + '\n' + stdout + (timedOut ? '\ncolab_cli_timeout' : ''));
         const structured = sanitizeColabCliFailure({
-          stderr: redactSecrets(stderr),
+          stderr: combined,
           stdout: redactSecrets(stdout),
           exitCode: code
         });
+        if (timedOut && structured.error !== 'capacity_unavailable' && looksLikeColabCapacityFailure(combined)) {
+          structured.error = 'capacity_unavailable';
+          structured.message = 'capacity_unavailable';
+        }
         const err = new Error(structured.message);
         err.code = structured.error;
         err.error = structured.error;
@@ -153,14 +188,49 @@ function createColabBackend(deps) {
     }
   }
 
+  async function assignRuntime() {
+    const fallbacks = parseGpuFallbacks(cfg.qwenColabGpuFallbacks);
+    const candidates = [gpu].concat(fallbacks.filter(function (item) {
+      return String(item).toUpperCase() !== String(gpu).toUpperCase();
+    }));
+    const timeout = Number(cfg.qwenWakeTimeoutMs) > 0 ? Number(cfg.qwenWakeTimeoutMs) : 900000;
+    let lastCapacity = null;
+    for (let i = 0; i < candidates.length; i += 1) {
+      const candidate = candidates[i];
+      const newArgs = ['new', '-s', sessionName, '--gpu', candidate];
+      if (extraNewArgs) {
+        extraNewArgs.split(/\s+/).forEach(function (part) {
+          if (part) newArgs.push(part);
+        });
+      }
+      try {
+        await runCli(newArgs, { timeout: timeout });
+        return candidate;
+      } catch (err) {
+        if (!isCapacityError(err)) throw err;
+        lastCapacity = err;
+        logFn({ msg: 'qwen_colab_capacity_unavailable', gpu: candidate, fallbackRemaining: candidates.length - i - 1 });
+      }
+    }
+    const failed = lastCapacity || new Error('capacity_unavailable');
+    failed.error = 'capacity_unavailable';
+    failed.code = 'capacity_unavailable';
+    failed.status = 503;
+    throw failed;
+  }
+
   async function provision() {
-    const newArgs = ['new', '-s', sessionName, '--gpu', gpu];
-    if (extraNewArgs) {
-      extraNewArgs.split(/\s+/).forEach(function (part) {
-        if (part) newArgs.push(part);
+    const assignedGpu = await assignRuntime();
+    const requestedLayout = String(cfg.qwenG4Layout || 'coresident').trim().toLowerCase() === 'exclusive' ? 'exclusive' : 'coresident';
+    let layout = requestedLayout;
+    if (requestedLayout === 'coresident' && !gpuFitsCoresident(assignedGpu)) {
+      layout = 'exclusive';
+      logFn({
+        msg: 'qwen_layout_fallback_exclusive',
+        gpu: assignedGpu,
+        reason: 'gpu_memory_below_coresident_budget'
       });
     }
-    await runCli(newArgs, { timeout: Number(cfg.qwenWakeTimeoutMs) > 0 ? Number(cfg.qwenWakeTimeoutMs) : 180000 });
 
     const remoteScript = '/content/qwen-colab-bootstrap.sh';
     if (fs.existsSync(bootstrapPath)) {
@@ -185,6 +255,12 @@ function createColabBackend(deps) {
     const qwenGcs = String(cfg.qwenGcsUri || '');
     const modeToken = String(cfg.qwenModeDaemonToken || cfg.gpuModeDaemonToken || '');
     const hemmingwayKey = String(cfg.hemmingwayApiKey || '');
+    const qwenQuant = String(cfg.qwenQuantization || 'fp8');
+    const hemmingwayQuant = String(cfg.hemmingwayQuantization || 'fp8');
+    const qwenMaxLen = String(cfg.qwenMaxModelLen || 32768);
+    const hemmingwayMaxLen = String(cfg.hemmingwayMaxModelLen || 32768);
+    const qwenMem = String(cfg.qwenGpuMemFraction || 0.46);
+    const hemmingwayMem = String(cfg.hemmingwayGpuMemFraction || 0.46);
 
     const remoteCmd = [
       'IFS= read -r TAILSCALE_AUTHKEY_QWEN',
@@ -203,6 +279,13 @@ function createColabBackend(deps) {
       'export HEMMINGWAY_GCS_URI=' + JSON.stringify(hemmingwayGcs),
       'export QWEN_GCS_URI=' + JSON.stringify(qwenGcs),
       'export QWEN_MODE_DAEMON_PY=/content/qwen-mode-daemon.py',
+      'export QWEN_G4_LAYOUT=' + JSON.stringify(layout),
+      'export QWEN_QUANTIZATION=' + JSON.stringify(qwenQuant),
+      'export HEMMINGWAY_QUANTIZATION=' + JSON.stringify(hemmingwayQuant),
+      'export QWEN_MAX_MODEL_LEN=' + JSON.stringify(qwenMaxLen),
+      'export HEMMINGWAY_MAX_MODEL_LEN=' + JSON.stringify(hemmingwayMaxLen),
+      'export QWEN_GPU_MEM_FRACTION=' + JSON.stringify(qwenMem),
+      'export HEMMINGWAY_GPU_MEM_FRACTION=' + JSON.stringify(hemmingwayMem),
       'bash ' + remoteScript
     ].join('; ');
 
@@ -211,7 +294,14 @@ function createColabBackend(deps) {
       stdin: authKey + '\n' + hemmingwayKey + '\n' + modeToken + '\n'
     });
 
-    return { ok: true, backend: 'colab', sessionName: sessionName, hostname: hostname };
+    return {
+      ok: true,
+      backend: 'colab',
+      sessionName: sessionName,
+      hostname: hostname,
+      gpu: assignedGpu,
+      layout: layout
+    };
   }
 
   async function stop() {
@@ -219,10 +309,16 @@ function createColabBackend(deps) {
     return { ok: true, backend: 'colab', stopped: true };
   }
 
+  async function listSessions() {
+    const result = await runCli(['sessions'], { timeout: 30000 });
+    return String((result && result.stdout) || '');
+  }
+
   return {
     name: 'colab',
     provision: provision,
-    stop: stop
+    stop: stop,
+    listSessions: listSessions
   };
 }
 
@@ -276,11 +372,18 @@ function createQwenProvisioner(deps) {
     return getBackend().stop();
   }
 
+  async function listSessions() {
+    const backend = getBackend();
+    if (backend && typeof backend.listSessions === 'function') return backend.listSessions();
+    return '';
+  }
+
   return {
     resolveBackendName: resolveBackendName,
     getBackend: getBackend,
     provision: provision,
     stop: stop,
+    listSessions: listSessions,
     firstTailscaleIpv4: firstTailscaleIpv4,
     redactSecrets: redactSecrets
   };
@@ -294,5 +397,8 @@ module.exports = {
   redactSecrets: redactSecrets,
   defaultExecFile: defaultExecFile,
   prepareColabCliSpawn: prepareColabCliSpawn,
-  sanitizeColabCliFailure: sanitizeColabCliFailure
+  sanitizeColabCliFailure: sanitizeColabCliFailure,
+  parseGpuFallbacks: parseGpuFallbacks,
+  gpuFitsCoresident: gpuFitsCoresident,
+  isCapacityError: isCapacityError
 };

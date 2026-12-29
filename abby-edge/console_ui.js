@@ -124,7 +124,12 @@ function qwenCircuitCaption(circuit, qwenSnap) {
 }
 
 function qwenWakeFailureText(payload) {
-  const raw = String((payload && (payload.error || payload.message || payload.lastError)) || '');
+  const body = payload && typeof payload === 'object' ? payload : {};
+  const status = body.status && typeof body.status === 'object' ? body.status : {};
+  const raw = String(body.error || body.message || body.lastError || status.lastError || body.lastErrorCode || status.lastErrorCode || '');
+  if (/capacity_unavailable|no G4 free|\/tun\/m\/assign/i.test(raw)) {
+    return 'Colab has no G4 free right now. Retrying automatically.';
+  }
   if (/sign-in|oauth|auth|login|credential/i.test(raw)) return 'Wake failed: Colab sign-in needed';
   if (raw) return 'Wake failed: ' + raw;
   return 'Wake failed.';
@@ -160,6 +165,8 @@ function writerIsAwake(data) {
   const d = data || {};
   if (writerIsWaking(d)) return false;
   const mode = String(d.activeMode || d.gpuMode || '').toLowerCase();
+  const layout = String(d.layout || '').toLowerCase();
+  if (layout === 'coresident' || mode === 'coresident') return Boolean(d.hemmingwayHealthy);
   return Boolean(d.hemmingwayHealthy || mode === 'hemmingway');
 }
 
@@ -562,7 +569,9 @@ function buildConsoleHtml(opts) {
     '<p class="caption" id="qwenIdleCaption">Idle sleep: idle</p>\n' +
     '<p class="caption" id="qwenCircuitCaption">Circuit breaker: closed</p>\n' +
     '<p class="caption" id="qwenModeCaption">Active mode: stopped</p>\n' +
-    '<p class="caption">Hosts Qwen and Hemmingway one at a time on the 96 GB card.</p>\n' +
+    '<p class="caption" id="qwenLayoutCaption">Layout: coresident</p>\n' +
+    '<p class="caption" id="qwenModelHealthCaption">Qwen: unknown · Hemmingway: unknown</p>\n' +
+    '<p class="caption" id="qwenHostCaption">Qwen and Hemmingway share the 96 GB card. Co-resident layout keeps both awake.</p>\n' +
     '<div class="row">\n' +
     '<button type="button" class="primary" id="btnQwenWake">Wake Qwen</button>\n' +
     '<button type="button" class="danger" id="btnQwenSleep">Stop Qwen</button>\n' +
@@ -599,7 +608,7 @@ function buildConsoleHtml(opts) {
     '<p class="status" id="writerDriveStatus"></p>\n' +
     '</div>\n' +
     '<button type="button" id="btnWriterGpuSwitch">Wake Hemmingway on the G4</button>\n' +
-    '<p class="caption" id="writerWakeWarning">This takes a few minutes and pauses Qwen while Hemmingway runs.</p>\n' +
+    '<p class="caption" id="writerWakeWarning">Hemmingway runs alongside Qwen. Wake takes a few minutes if the G4 is asleep.</p>\n' +
     '<details id="writerAdvanced">\n' +
     '<summary>Advanced</summary>\n' +
     '<p class="caption" id="writerModelHeading">Model</p>\n' +
@@ -2619,6 +2628,12 @@ function buildConsoleHtml(opts) {
     '      $("btnWriterGpuSwitch").textContent = awake ? "Hemmingway is already awake" : "Wake Hemmingway on the G4";\n' +
     '    }\n' +
     '    if ($("writerBusyBanner")) $("writerBusyBanner").classList.toggle("hidden", !writerIsWaking(snap));\n' +
+    '    if ($("writerWakeWarning")) {\n' +
+    '      var layout = String(snap.layout || "coresident").toLowerCase();\n' +
+    '      $("writerWakeWarning").textContent = layout === "exclusive"\n' +
+    '        ? "This takes a few minutes and pauses Qwen while Hemmingway runs."\n' +
+    '        : "Hemmingway runs alongside Qwen. Wake takes a few minutes if the G4 is asleep.";\n' +
+    '    }\n' +
     '  }\n' +
     '  function renderWriterChrome() {\n' +
     '    var modeHost = $("writerModePills");\n' +
@@ -2821,7 +2836,10 @@ function buildConsoleHtml(opts) {
     '      if (node.hostname === "colab-qwen-g4") {\n' +
     '        var qwenModeLine = document.createElement("p");\n' +
     '        qwenModeLine.className = "caption";\n' +
-    '        qwenModeLine.textContent = "Active mode: " + (node.activeMode || node.gpuMode || "stopped") + " · Qwen and Hemmingway share this card one at a time.";\n' +
+    '        var layout = String(node.layout || "coresident");\n' +
+    '        qwenModeLine.textContent = layout === "exclusive"\n' +
+    '          ? ("Active mode: " + (node.activeMode || node.gpuMode || "stopped") + " · Qwen and Hemmingway share this card one at a time.")\n' +
+    '          : ("Layout: co-resident · Qwen " + (node.qwenHealthy ? "healthy" : "down") + " · Hemmingway " + (node.hemmingwayHealthy ? "healthy" : "down") + " · Always on (no idle sleep)");\n' +
     '        card.appendChild(qwenModeLine);\n' +
     '      }\n' +
     '      if (node.hostname === "comfy-render-1") {\n' +
@@ -2906,13 +2924,30 @@ function buildConsoleHtml(opts) {
     '    if ($("qwenBackendCaption")) $("qwenBackendCaption").textContent = "Backend: " + (data.backend || "colab");\n' +
     '    if ($("qwenStateCaption")) $("qwenStateCaption").textContent = asleep ? "State: asleep" : ("State: " + state + (data.waking ? " · waking" : ""));\n' +
     '    if ($("qwenIpCaption")) $("qwenIpCaption").textContent = "Tailscale IP: " + (data.activeIp || "none");\n' +
+    '    var layout = String(data.layout || "coresident");\n' +
     '    if ($("qwenIdleCaption")) {\n' +
-    '      var idle = Number(data.idleRemainingSec || 0);\n' +
-    '      $("qwenIdleCaption").textContent = idle > 0 ? ("Idle sleep in " + idle + " s") : "Idle sleep: idle";\n' +
+    '      if (layout !== "exclusive") {\n' +
+    '        $("qwenIdleCaption").textContent = "Always on (no idle sleep)";\n' +
+    '      } else {\n' +
+    '        var idle = Number(data.idleRemainingSec || 0);\n' +
+    '        $("qwenIdleCaption").textContent = idle > 0 ? ("Idle sleep in " + idle + " s") : "Idle sleep: idle";\n' +
+    '      }\n' +
     '    }\n' +
     '    var circuit = data.circuitBreaker || {};\n' +
     '    if ($("qwenCircuitCaption")) $("qwenCircuitCaption").textContent = "Circuit breaker: " + (circuit.state || "closed");\n' +
     '    if ($("qwenModeCaption")) $("qwenModeCaption").textContent = "Active mode: " + (data.activeMode || "stopped");\n' +
+    '    if ($("qwenLayoutCaption")) $("qwenLayoutCaption").textContent = "Layout: " + layout;\n' +
+    '    if ($("qwenModelHealthCaption")) {\n' +
+    '      $("qwenModelHealthCaption").textContent = "Qwen: " + (data.qwenHealthy ? "healthy" : "down") + " · Hemmingway: " + (data.hemmingwayHealthy ? "healthy" : "down");\n' +
+    '    }\n' +
+    '    if ($("qwenHostCaption")) {\n' +
+    '      $("qwenHostCaption").textContent = layout === "exclusive"\n' +
+    '        ? "Hosts Qwen and Hemmingway one at a time on the 96 GB card."\n' +
+    '        : "Qwen and Hemmingway run together on the 96 GB card.";\n' +
+    '    }\n' +
+    '    if ($("qwenPowerStatus") && (data.lastErrorCode === "capacity_unavailable" || data.lastError === "capacity_unavailable" || data.lastLossReason === "capacity_unavailable")) {\n' +
+    '      $("qwenPowerStatus").textContent = "Colab has no G4 free right now. Retrying automatically.";\n' +
+    '    }\n' +
     '  }\n' +
     '  async function refreshQwenPower() {\n' +
     '    var r = await getJson("/api/qwen/status");\n' +
@@ -2927,13 +2962,14 @@ function buildConsoleHtml(opts) {
     '  async function wakeQwen() {\n' +
     '    if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = "Waking colab-qwen-g4.";\n' +
     '    var r = await postJson("/api/qwen/wake", {}, true);\n' +
-    '    if (!r.ok) {\n' +
+    '    if (!r.ok && r.status !== 202) {\n' +
     '      if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = qwenWakeFailureText(r.json || {});\n' +
     '      refreshQwenPower().catch(function () {});\n' +
     '      return;\n' +
     '    }\n' +
     '    renderQwenPower(r.json || {});\n' +
-    '    if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = "Wake accepted. State " + ((r.json && r.json.state) || "") + ".";\n' +
+    '    if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = "Wake accepted. State " + ((r.json && r.json.state) || "WAKING") + ".";\n' +
+    '    refreshQwenPower().catch(function () {});\n' +
     '  }\n' +
     '  async function sleepQwen() {\n' +
     '    if ($("qwenPowerStatus")) $("qwenPowerStatus").textContent = "Stopping colab-qwen-g4.";\n' +
